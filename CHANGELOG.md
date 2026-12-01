@@ -4,6 +4,13 @@ All notable changes to Salacious Harness. Versions are the `VERSION` in `install
 new version with `./hx update`. Before the first public release the harness was developed privately, so the
 entries below are grouped by day and area rather than listed one version at a time.
 
+## 1.0.254
+- Install needs no project: `python3 install.py` with no options inside a clone sets up the clone (local
+  branch, `CLAUDE.md`) and installs the harness into it; then `./hx console` and **New project** make the
+  first project. `--project-dir` still adds the harness to an existing project.
+- A clone's `git status` stays clean after setup: `.gitignore`, `docs/RESUME.md` and `__pycache__/` are
+  excluded locally.
+
 ## 1.0.253 - first public release
 
 ### Public release preparation

@@ -2,6 +2,7 @@
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -108,12 +109,15 @@ class PublicClone(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), '9.9.9')
 
 
-EXCLUDE_LINES = ['CLAUDE.md', '.claude/', 'hx', 'docs/inbox/']
+EXCLUDE_LINES = ['CLAUDE.md', '.claude/', 'hx', 'docs/inbox/', '.gitignore', 'docs/RESUME.md', '__pycache__/']
 
 
 def read_exclude(clone):
     p = os.path.join(clone, '.git', 'info', 'exclude')
-    return open(p).read() if os.path.exists(p) else ''
+    if not os.path.exists(p):
+        return ''
+    with open(p) as f:
+        return f.read()
 
 
 def has_branch(clone, name):
@@ -231,6 +235,80 @@ class SetupClone(unittest.TestCase):
         self.assertGreaterEqual(len(rules), 2)
         for rule, _cat, rx in rules:
             self.assertIsNone(rx.search(text), rule)
+
+
+# files the private repository tracks that the public tree does not ship
+PRIVATE_ONLY = {'.gitignore', 'CLAUDE.md', 'docs/RESUME.md'}
+
+
+def make_full_clone(tmp):
+    """Bare origin holding the tracked tree as on disk (minus PRIVATE_ONLY, plus PUBLIC_RELEASE), cloned."""
+    origin = os.path.join(tmp, 'origin.git')
+    seed = os.path.join(tmp, 'seed')
+    clone = os.path.join(tmp, 'clone')
+    os.makedirs(seed)
+    files = subprocess.run(['git', '-C', SKILL, 'ls-files', '-z'], capture_output=True, text=True,
+                           check=True).stdout.split('\0')
+    for rel in files:
+        src = os.path.join(SKILL, rel)
+        if not rel or rel in PRIVATE_ONLY or not os.path.isfile(src):
+            continue
+        dst = os.path.join(seed, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    open(os.path.join(seed, 'PUBLIC_RELEASE'), 'w').close()
+    git(tmp, 'init', '-q', '--bare', '--initial-branch=main', origin)
+    git(seed, 'init', '-q', '--initial-branch=main')
+    git(seed, 'add', '-A')
+    git(seed, 'commit', '-q', '-m', 'initial')
+    git(seed, 'push', '-q', origin, 'main:main')
+    git(tmp, 'clone', '-q', '--branch', 'main', origin, clone)
+    return clone
+
+
+class BareInstall(unittest.TestCase):
+    """python3 install.py with no --project-dir inside a public clone installs the harness into the clone."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = self._tmp.name
+
+    def run_install(self, cwd, *args):
+        home = os.path.join(self.tmp, 'home')
+        os.makedirs(home, exist_ok=True)
+        env = dict(os.environ, HOME=home)
+        return subprocess.run([sys.executable, 'install.py'] + list(args), cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=300)
+
+    def test_bare_run_self_hosts_clean(self):
+        clone = make_full_clone(self.tmp)
+        r = self.run_install(clone)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertIn('New project', r.stdout)
+        self.assertTrue(os.path.exists(os.path.join(clone, '.claude', 'harness', 'config.json')))
+        self.assertTrue(os.path.exists(os.path.join(clone, 'hx')))
+        self.assertTrue(os.path.exists(os.path.join(clone, 'CLAUDE.md')))
+        self.assertEqual(git(clone, 'rev-parse', '--abbrev-ref', 'HEAD').strip(), 'local')
+        self.assertEqual(git(clone, 'status', '--porcelain').strip(), '')
+        # a second bare run updates in place and stays clean
+        r = self.run_install(clone)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertEqual(git(clone, 'status', '--porcelain').strip(), '')
+
+    def test_bare_run_stops_on_skip(self):
+        clone = make_full_clone(self.tmp)
+        git(clone, 'checkout', '-q', '-b', 'other')
+        r = self.run_install(clone)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('on branch other', r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(clone, '.claude', 'harness', 'config.json')))
+
+    def test_explicit_project_dir_into_clone_refused(self):
+        clone = make_full_clone(self.tmp)
+        r = self.run_install(clone, '--project-dir', clone)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('refusing to install into the skill folder', r.stderr)
 
 
 if __name__ == '__main__':

@@ -6,9 +6,24 @@ dev console.
 
 ## Install
 
+You do not need a project ready. The clone is its own first project: the harness installs into it.
+
 ```bash
 git clone https://github.com/Salacious-Claude/salacious-harness.git
 cd salacious-harness
+python3 install.py
+./hx verify
+./hx console
+```
+
+`python3 install.py` with no options sets up the clone: a `local` branch for your own changes, a
+`CLAUDE.md` for the session that works on the harness, and the harness itself. `./hx verify` is a self-test
+(about a minute). `./hx console` opens Mission Control; click **New project** to make a project folder and
+start its first Claude Code session there.
+
+### Add the harness to an existing project (optional)
+
+```bash
 python3 install.py --project-dir /path/to/your/project --name YourProject \
     --layout "one line on what is where" --check "your test command"
 ```
@@ -26,6 +41,18 @@ A new install uses Claude only. To let the router send slices to other models, o
 ```
 
 `./hx provider off codex|gemini` turns one off again. Each needs its own CLI installed and logged in.
+
+## Local data
+
+Route runs keep their results in each project's `.claude/harness/state/route/` (`route_log.jsonl`,
+`tried.jsonl`). `tried.jsonl` records failed attempts, so a later run of the same slice is told what did not
+work. `./hx route learn collect` runs only when you type it: it merges those logs from every project under
+your home folder into `~/.claude/harness-learn/outcomes.jsonl`. Nothing of this is uploaded, and no
+model-training code ships.
+
+Data leaves your machine only through the model CLIs you use (Claude Code, and Codex or Gemini if you turn
+them on) and, if you set the optional Gemini free-tier key in `.env`, through `./hx explore` and
+`./hx digest`. Google may use content sent on that free-tier key.
 
 ## Console voice
 

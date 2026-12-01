@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install or update the agent harness in a project. Standard library only; safe to run again.
 
+  python3 install.py                      (inside a public clone: set up the harness in the clone itself)
   python3 install.py --project-dir DIR --name NAME --layout "one line on what is where" \
       --check "CMD" [--check "CMD" ...] [--window 200000|1000000] [--ceiling-tokens 150000]
       [--resume docs/RESUME.md] [--no-codex] [--codex-rule "TEXT" ...] [--auto-tabs] [--no-wrapper]
@@ -35,7 +36,7 @@ import time
 
 SKILL = os.path.dirname(os.path.abspath(__file__))
 TPL = os.path.join(SKILL, 'templates')
-VERSION = '1.0.253'
+VERSION = '1.0.254'
 
 
 def clone_version(skill):
@@ -220,7 +221,7 @@ def voice_files_note(home):
                      + ['  ~/%s  (%s)' % (rel, how) for rel, how in missing])
 
 
-CLONE_EXCLUDE = ('CLAUDE.md', '.claude/', 'hx', 'docs/inbox/')
+CLONE_EXCLUDE = ('CLAUDE.md', '.claude/', 'hx', 'docs/inbox/', '.gitignore', 'docs/RESUME.md', '__pycache__/')
 
 
 def setup_clone(skill, self_host=True):
@@ -277,7 +278,8 @@ def setup_clone(skill, self_host=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--project-dir', default=os.getcwd())
+    ap.add_argument('--project-dir', help='the project to install into (default: the current folder; '
+                    'with no --project-dir inside a public clone, the clone itself)')
     ap.add_argument('--name')
     ap.add_argument('--layout')
     ap.add_argument('--check', action='append', default=[])
@@ -308,6 +310,22 @@ def main():
             print(note)
         sys.exit(0)
 
+    bare_clone = False
+    if a.project_dir is None:
+        cwd = os.path.abspath(os.getcwd())
+        if os.path.commonpath([cwd, SKILL]) == SKILL and os.path.exists(os.path.join(SKILL, 'PUBLIC_RELEASE')):
+            # A bare run inside a public clone: the clone is the first project. Set it up (local branch,
+            # excludes, CLAUDE.md), then install the harness into it as a self-host.
+            notes = setup_clone(SKILL, self_host=False)
+            for note in notes:
+                print(note)
+            if any('skipped' in n for n in notes):
+                sys.exit('install stopped; fix the note above and run python3 install.py again')
+            a.self_host = True
+            a.project_dir = SKILL
+            bare_clone = True
+        else:
+            a.project_dir = cwd
     root = os.path.abspath(a.project_dir)
     if not os.path.isdir(root):
         sys.exit('no such directory: ' + root)
@@ -599,6 +617,9 @@ def main():
     n = sum(1 for k, _ in log if k in ('CONFLICT', 'LEGACY'))
     print('%sharness %s: %d to resolve by hand%s' % ('DRY RUN, nothing written. ' if a.dry_run else '', VERSION, n,
                                                      '' if a.dry_run else '; next: ./hx verify'))
+    if bare_clone and not a.dry_run:
+        print('the harness is installed in this clone. Next: ./hx verify, then ./hx console and click New project '
+              'to make your first project and session')
     if not a.dry_run and not a.self_host and os.path.exists(os.path.join(SKILL, 'PUBLIC_RELEASE')):
         for note in setup_clone(SKILL):
             print(note)
