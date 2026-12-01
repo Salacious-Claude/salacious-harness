@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+const src=await readFile(new URL('./mc_project_actions.js',import.meta.url),'utf8');
+const m=await import('data:text/javascript;base64,'+Buffer.from(src).toString('base64'));
+assert.equal(m.deleteEnabled('project','project'),true);
+for(const typed of ['Project','project ','','proj'])assert.equal(m.deleteEnabled(typed,'project'),false);
+assert.equal(m.deleteEnabled('',''),false);
+assert.deepEqual(m.warningLines({warnings:['dirty','stash']}),['dirty','stash']);
+assert.deepEqual(m.warningLines({}),[]);
+assert.equal(m.closeNeedsConfirm({state:'working'}),true);
+assert.equal(m.closeNeedsConfirm({dataset:{state:'working'}}),true);
+assert.equal(m.closeNeedsConfirm(true),true);
+assert.equal(m.closeNeedsConfirm({state:'idle'}),false);
+assert.equal(m.closeNeedsConfirm(null),false);
+assert.equal(m.mount({}),null);
+console.log('PASS project actions helpers (13 assertions)');

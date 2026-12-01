@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Salacious Harness</title>
+<link rel="stylesheet" href="vendor/xterm/xterm.css"><link rel="stylesheet" href="console.css"></head>
+<body>
+<div class="boot" id="boot" role="status" aria-live="polite"><div class="boot-core"><i></i><i></i><i></i><b></b></div><div class="boot-msg" id="boot-msg">Starting up</div></div>
+
+<div id="app">
+  <header class="glass">
+    <div class="orb" id="orb" title="Jarvis"></div>
+    <div class="brand"><b>Mission Control</b>
+      <div class="ticker"><span id="ticker"></span></div></div>
+    <div class="layouts" id="layouts"><div class="pill"></div>
+      <button data-l="focus">Terminal</button><button data-l="ops">Ops</button><button data-l="voice">Voice</button><button data-l="night">Night watch</button></div>
+    <button class="viewbtn" id="routebtn" type="button" aria-pressed="false">Route</button>
+    <div class="gauges" id="gauges"></div>
+    <span class="kbd bell" id="bell">Alerts<i id="bellN" hidden></i></span>
+    <span class="kbd" id="kbtn">Ctrl K</span>
+  </header>
+
+  <main>
+    <aside class="sessions" id="sessions"></aside>
+    <section class="ws" id="ws"><div id="terminal"></div></section>
+  </main>
+  <section class="routeview" id="routeview" hidden></section>
+
+  <footer class="glass">
+    <div class="dock" id="dock"></div>
+    <div class="keyhints" id="keyhints" aria-hidden="true" title="Press ? outside the terminal for every key"><span><kbd>Alt+1-9</kbd> session</span><span><kbd>Ctrl+Tab</kbd> pane</span><span><kbd>Ctrl+K</kbd> palette</span><span><kbd>Ctrl+Shift+F</kbd> search</span><span><kbd>Ctrl+=/-</kbd> zoom</span><span><kbd>Ctrl+,</kbd> settings</span><span><kbd>?</kbd> all keys</span></div>
+    <div class="tray" id="tray"></div>
+    <div class="conn" id="conn"></div>
+  </footer>
+</div>
+
+<!-- Renderer hosts: console.js draws into these; panes and left-column panels move them where they are shown. -->
+<div id="hx-hosts" hidden>
+<div id="banners" hidden aria-live="polite"></div>
+<div id="ld-body"></div>
+<section id="core" class="feed" hidden aria-label="Jarvis activity visualization"><p class="core-state" role="status">Loading Jarvis…</p><div class="voice-bar"><span class="voice-mic" data-state="mic-off" role="status">mic off</span><button class="voice-mute" type="button" aria-pressed="false" title="Mute the microphone for this visit">Mute</button><span class="voice-state" data-tone="ok" data-pulse="false">IDLE</span><span class="voice-text"></span></div><p class="voice-caption" role="status" aria-live="polite"></p><span class="voice-esc" hidden></span></section>
+<section id="comfy" class="feed" hidden><div id="comfy-state">stopped</div>
+<div class="comfy-step"><span id="comfy-node"></span><progress id="comfy-progress" max="1" value="0"></progress><span id="comfy-step">0/0</span></div>
+<p id="comfy-prompt"></p><img id="comfy-image" alt="ComfyUI preview"></section>
+<div id="logterm"></div>
+<div id="allow-bars"><div class="muted">No data yet.</div></div><div id="allow-guard" class="allow-guard"></div><p id="allow-asof" class="muted asof"></p>
+<div id="fleet"></div>
+<div id="alert-list"><div class="muted">No alerts.</div></div>
+<span id="alerts-count"></span><button id="alerts-clear" type="button" hidden>Clear</button>
+<div id="git"></div>
+<div id="ai"></div>
+<div id="system"></div>
+</div>
+
+<div id="palette" class="overlay" hidden role="dialog" aria-modal="true" aria-label="Command palette">
+<div class="overlay-card pal glass"><input id="palette-filter" aria-label="Filter commands" placeholder="Filter sessions, panes and commands" autocomplete="off"><div id="palette-list" role="listbox" aria-label="Commands"></div><p id="palette-target"></p></div></div>
+<div id="help" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="help-title">
+<div class="overlay-card glass"><h2 id="help-title">Keyboard</h2><dl class="help-keys">
+<dt>Alt+1 .. Alt+9</dt><dd>Switch to session 1 to 9</dd>
+<dt>Ctrl+Tab / Ctrl+Shift+Tab</dt><dd>Next / previous pane</dd>
+<dt>Ctrl+K / Ctrl+Shift+P</dt><dd>Command palette</dd>
+<dt>Ctrl+,</dt><dd>Settings</dd>
+<dt>Ctrl+C</dt><dd>Copy the selection (no selection: ^C to the terminal)</dd>
+<dt>Ctrl+V</dt><dd>Paste text or a screenshot</dd>
+<dt>Ctrl+Shift+F</dt><dd>Search scrollback</dd>
+<dt>Ctrl+= / Ctrl+- / Ctrl+0</dt><dd>Zoom</dd>
+<dt>Click</dt><dd>Open a URL</dd>
+<dt>Ctrl+Shift+R</dt><dd>Reload the console</dd>
+<dt>Ctrl+B n / p / 0-9 / z / d</dt><dd>tmux: next, previous, window, zoom, detach</dd>
+<dt>?</dt><dd>Toggle this help (not inside the terminal or an input)</dd><dt>Esc</dt><dd>Close</dd></dl>
+<button type="button" class="btn" id="help-close">Close</button></div></div>
+<div id="settings" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="settings-title">
+<div class="overlay-card glass"><h2 id="settings-title">Settings</h2><label>Font size <input id="settings-font" type="number" min="8" max="32" step="1"></label><label><input id="settings-core-chromatic" type="checkbox"> Jarvis chromatic aberration</label><fieldset id="settings-sections"><legend>Left column sections</legend></fieldset><fieldset id="settings-notify"><legend>Notifications</legend></fieldset><button type="button" class="btn" id="settings-close">Close</button></div></div>
+<script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.min.js","three/addons/":"./vendor/three/examples/jsm/"}}</script>
+<link rel="stylesheet" href="mc_permissions.css"><link rel="stylesheet" href="mc_compose.css"><script src="vendor/xterm/xterm.js"></script><script src="vendor/addon-webgl/addon-webgl.js"></script><script src="science_quotes.js"></script><script src="title_quotes.js"></script><script src="console.js"></script><script type="module" src="mc_boot.js"></script></body></html>

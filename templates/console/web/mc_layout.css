@@ -1,0 +1,219 @@
+/* mc_layout: 12x6 tiling workspace grid (#ws), pane chrome (.pane), resizable dividers (.mc-split) and tray chips (#tray .chip).
+   All colours, radii, motion and fonts come from the mockup tokens in console.css. */
+
+#ws {
+  position: relative;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-rows: repeat(6, minmax(0, 1fr));
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Defence in depth: hidden panes never render inside the grid. */
+.pane.hidden,
+.pane[hidden] {
+  display: none !important;
+}
+
+/* Resizable dividers between panes (mc_layout.js placeSplits). */
+.mc-splits {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.mc-split {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+  border-radius: var(--r);
+}
+
+.mc-split-col {
+  width: 10px;
+  margin-left: -5px;
+  cursor: col-resize;
+}
+
+.mc-split-row {
+  height: 10px;
+  margin-top: -5px;
+  cursor: row-resize;
+}
+
+.mc-split::after {
+  content: "";
+  position: absolute;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity 120ms var(--ease);
+}
+
+.mc-split-col::after {
+  left: 4px;
+  width: 2px;
+  top: 20%;
+  bottom: 20%;
+}
+
+.mc-split-row::after {
+  top: 4px;
+  height: 2px;
+  left: 20%;
+  right: 20%;
+}
+
+.mc-split:hover::after,
+.mc-split:focus-visible::after,
+body.mc-resizing .mc-split::after {
+  opacity: 0.7;
+}
+
+.mc-split:focus-visible {
+  outline: none;
+}
+
+body.mc-resizing {
+  user-select: none;
+}
+
+body.mc-resizing-col,
+body.mc-resizing-col * {
+  cursor: col-resize !important;
+}
+
+body.mc-resizing-row,
+body.mc-resizing-row * {
+  cursor: row-resize !important;
+}
+
+body.mc-resizing .pane > .body {
+  pointer-events: none;
+}
+
+/* Pane frame refinements on top of console.css .pane / .glass rules. */
+.pane > h3:active {
+  cursor: grabbing;
+}
+
+.pane > h3 .live {
+  flex: none;
+}
+
+.pane > h3 .live[data-state="idle"] {
+  background: var(--faint);
+  box-shadow: none;
+  animation: none;
+}
+
+.pane > h3 .live[data-state="wait"] {
+  background: transparent;
+  border: 1px solid var(--faint);
+  box-shadow: none;
+  animation: none;
+}
+
+.pane > h3 .pane-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.pane > h3 .act button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  font: 12px/1 var(--sans);
+}
+
+.pane > h3 .act button[aria-pressed="true"] {
+  background: var(--glass-hi);
+  border-color: var(--edge-hi);
+  color: var(--ink);
+}
+
+.pane > h3 .act button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.pane > .body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.pane > .body:has(> #terminal),
+.pane > .body:has(> .feed),
+.pane[data-pane="terminal"] > .body,
+.pane[data-pane="core"] > .body {
+  padding: 0;
+  overflow: hidden;
+}
+
+.pane > .body > .feed,
+.pane > .body > #terminal {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.pane-wait,
+.pane-note {
+  margin: auto;
+  padding: 12px;
+  color: var(--dim);
+  font: 12px var(--sans);
+  text-align: center;
+}
+
+.pane-note p {
+  margin: 0 0 8px;
+}
+
+/* Footer tray chips (#tray .chip). */
+#tray {
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+#tray .chip {
+  flex: none;
+  background: transparent;
+  white-space: nowrap;
+  /* Owner 2026-11-23: chip text brighter (console.css default is --dim). */
+  color: var(--ink);
+}
+
+#tray .chip.fresh {
+  border-color: var(--amber);
+  color: var(--ink);
+}
+
+#tray .chip.flash {
+  animation: flash .9s var(--ease);
+}
+
+#tray .chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pane,
+  .pane.flash,
+  .pane > h3 .live,
+  .pane > h3 .act button,
+  #tray .chip,
+  #tray .chip.flash,
+  .mc-split::after {
+    transition: none;
+    animation: none;
+  }
+}

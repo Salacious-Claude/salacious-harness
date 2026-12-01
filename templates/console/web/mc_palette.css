@@ -1,0 +1,125 @@
+/* Ctrl+K command palette (.pal.glass) and Help/Settings overlays on console.css mockup tokens only.
+   #palette keeps its hidden attribute while open so console.js leaves key handling to mc_palette.js. */
+
+body.mc-pal-open #palette[hidden] {
+  display: grid !important;
+}
+
+body.mc-pal-open #palette .pal {
+  animation: mc-pal-in 360ms var(--spring) both;
+}
+
+#help:not([hidden]) .overlay-card,
+#settings:not([hidden]) .overlay-card {
+  animation: mc-pal-in 320ms var(--spring) both;
+}
+
+@keyframes mc-pal-in {
+  from {
+    opacity: 0;
+    transform: translateY(-20px) scale(0.96);
+  }
+}
+
+#palette-list .mc-pal-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--dim);
+  font: 13px var(--sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background 150ms var(--ease), color 150ms var(--ease), transform 200ms var(--spring);
+}
+
+#palette-list .mc-pal-row:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+#palette-list .mc-pal-row.active,
+#palette-list .mc-pal-row.sel {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 20%, transparent), transparent);
+  color: var(--ink);
+  transform: translateX(4px);
+}
+
+#palette-list .mc-pal-group {
+  flex: none;
+  width: 64px;
+  font: 700 9px var(--sans);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#palette-list .mc-pal-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-pal-label mark {
+  background: none;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+#palette-list .mc-pal-hint {
+  margin-left: auto;
+  font: 10px var(--mono);
+  color: var(--faint);
+  white-space: nowrap;
+  flex: none;
+}
+
+#palette-list .mc-pal-enter {
+  margin-left: auto;
+  font: 10px var(--mono);
+  color: var(--faint);
+  flex: none;
+}
+
+#palette-list .mc-pal-hint + .mc-pal-enter {
+  margin-left: 8px;
+}
+
+#palette-list .mc-pal-row.active .mc-pal-enter,
+#palette-list .mc-pal-row.sel .mc-pal-enter {
+  color: var(--accent);
+}
+
+.mc-pal-empty {
+  margin: 0;
+  padding: 12px 14px;
+  color: var(--dim);
+  font: 12px var(--sans);
+}
+
+#palette-target {
+  border-top: 1px solid var(--edge);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.mc-pal-open #palette .pal,
+  #help:not([hidden]) .overlay-card,
+  #settings:not([hidden]) .overlay-card,
+  #palette-list .mc-pal-row {
+    animation: none;
+    transition: none;
+  }
+
+  #palette-list .mc-pal-row.active,
+  #palette-list .mc-pal-row.sel {
+    transform: none;
+  }
+}

@@ -1,0 +1,754 @@
+/* mc_panes: pane content styles on mockup tokens only.
+   Feed bodies are scoped as #<id> .feed-body (plus #comfy); non-feed panes live in .mc-host-*. */
+
+.mc-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.mc-host [hidden] {
+  display: none !important;
+}
+
+.mc-pane-note {
+  margin: auto;
+  padding: 12px;
+  color: var(--dim);
+  font: 12px var(--sans);
+  text-align: center;
+}
+
+.mc-pane-note p {
+  margin: 0 0 8px;
+}
+
+/* Pane header tools (Alerts count/clear, Agents orbit toggle). */
+.mc-pane-head-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+#alerts-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--red);
+  color: var(--ink);
+  font: 700 10px/18px var(--sans);
+  letter-spacing: 0;
+  text-align: center;
+  box-shadow: 0 0 10px color-mix(in srgb, var(--red) 60%, transparent);
+}
+
+#alerts-count:empty {
+  display: none;
+}
+
+.mc-pane-tool,
+#alerts-clear {
+  flex: none;
+  padding: 0 7px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  background: var(--glass-hi);
+  color: var(--dim);
+  font: 600 10px/20px var(--sans);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: border-color 200ms var(--ease), color 200ms var(--ease), background 200ms var(--ease);
+}
+
+.mc-pane-tool:hover,
+.mc-pane-tool:focus-visible,
+#alerts-clear:hover,
+#alerts-clear:focus-visible {
+  border-color: var(--edge-hi);
+  color: var(--ink);
+}
+
+/* ---------- Alerts (#alert-list) ---------- */
+.mc-host-alerts > #alert-list {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: auto;
+}
+
+.mc-host-alerts .alert-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border-left: 3px solid var(--amber);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  font: 11.5px var(--mono);
+}
+
+.mc-host-alerts .alert-row + .alert-row {
+  margin-top: 0;
+}
+
+.mc-host-alerts .alert-row.spend,
+.mc-host-alerts .alert-row.permission {
+  border-left-color: var(--red);
+  background: color-mix(in srgb, var(--red) 8%, transparent);
+}
+
+.mc-host-alerts .alert-time {
+  color: var(--faint);
+  font: 11px var(--mono);
+}
+
+.mc-host-alerts .alert-text {
+  color: var(--ink);
+  font: 12px/1.4 var(--sans);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Checkpoint timeline (borrowed #ld-body timeline nodes) ---------- */
+.mc-host-cptimeline {
+  gap: 6px;
+}
+
+.mc-host-cptimeline > .cp-since {
+  flex: none;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--ink);
+  font: 11.5px var(--mono);
+}
+
+.mc-host-cptimeline > .cp-since.warn {
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: var(--amber);
+}
+
+.mc-host-cptimeline > .cp-list {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-y: auto;
+}
+
+.mc-host-cptimeline .cp-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border-bottom: 0;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  font: 11.5px var(--mono);
+}
+
+.mc-host-cptimeline .cp-title {
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-host-cptimeline .cp-row .muted {
+  flex: none;
+  color: var(--faint);
+  font: 11px var(--mono);
+}
+
+/* ---------- Logs (#logterm) ---------- */
+.pane[data-pane="logs"] > .body {
+  padding: 0;
+  overflow: hidden;
+}
+
+.mc-host-logs {
+  overflow: hidden;
+}
+
+.mc-host-logs > #logterm {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
+/* ---------- Runs (#runs .feed-body: mockup .list / .item + mono tail) ---------- */
+#runs .feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+#runs .feed-body .runs-list {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 45%;
+  overflow: auto;
+}
+
+#runs .feed-body .runs-list p {
+  margin: 0;
+  color: var(--dim);
+  font: 12px var(--sans);
+}
+
+#runs .feed-body .runs-list button {
+  display: block;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--ink);
+  font: 11.5px/1.45 var(--mono);
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  transition: border-color 200ms var(--ease), background 200ms var(--ease);
+}
+
+#runs .feed-body .runs-list button:hover {
+  border-color: var(--edge-hi);
+  background: var(--glass-hi);
+}
+
+#runs .feed-body .runs-list button.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+#runs .feed-body #runs-log {
+  flex: 1;
+  min-height: 80px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+  color: var(--ink);
+  font: 11.5px/1.5 var(--mono);
+}
+
+/* ---------- Codex queue (#codexqueue .feed-body: mockup .kan / .col / .card) ---------- */
+#codexqueue .feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+#codexqueue .feed-body .kanban {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+#codexqueue .feed-body .kan-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-height: 0;
+  padding: 8px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg) 45%, transparent);
+}
+
+#codexqueue .feed-body .kan-col h3 {
+  margin: 0 0 2px;
+  font: 600 10px var(--sans);
+  letter-spacing: 0.14em;
+  color: var(--faint);
+  text-transform: uppercase;
+}
+
+#codexqueue .feed-body .kan-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+#codexqueue .feed-body .kan-card {
+  position: relative;
+  flex-shrink: 0; /* overflow:hidden drops the min-height floor: without this, a full list squashes cards instead of scrolling */
+  overflow: hidden;
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: var(--glass-hi);
+  border: 1px solid var(--edge);
+  font: 11px var(--mono);
+  transition: transform 300ms var(--spring), border-color 300ms var(--ease);
+}
+
+#codexqueue .feed-body .kan-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--edge-hi);
+}
+
+#codexqueue .feed-body .kan-head b {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+#codexqueue .feed-body .kan-state {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font: 700 9px var(--sans);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+#codexqueue .feed-body .kan-title {
+  color: var(--ink);
+  font: 12px/1.35 var(--sans);
+}
+
+#codexqueue .feed-body .kan-bar {
+  height: 3px;
+  margin: 6px 0 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  overflow: hidden;
+}
+
+#codexqueue .feed-body .kan-bar > div {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--accent2));
+  transition: width 1s var(--ease);
+}
+
+#codexqueue .feed-body .kan-bar.red > div {
+  background: var(--red);
+}
+
+#codexqueue .feed-body .kan-empty {
+  color: var(--faint);
+  font: 11px var(--sans);
+}
+
+.pane .kan-card.mc-card-in {
+  animation: mc-card-in 420ms var(--ease) 1;
+}
+
+@keyframes mc-card-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---------- Codex diff (#codexdiff .feed-body: mockup .diff) ---------- */
+#codexdiff .feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+#codexdiff .feed-body > button {
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font: 600 11px var(--sans);
+}
+
+#codexdiff .feed-body .diff-stat {
+  flex: none;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--dim);
+  font: 11px/1.45 var(--mono);
+}
+
+#codexdiff .feed-body select {
+  flex: none;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  color: var(--ink);
+  font: 11.5px var(--mono);
+}
+
+#codexdiff .feed-body .diff-code {
+  flex: 1;
+  min-height: 120px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+  font: 11.5px/1.5 var(--mono);
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+#codexdiff .feed-body .diff-add {
+  color: var(--lime);
+}
+
+#codexdiff .feed-body .diff-remove {
+  color: var(--red);
+}
+
+#codexdiff .feed-body .diff-hunk {
+  color: var(--cyan);
+}
+
+/* ---------- Review (#review .feed-body: mockup .thumbs) ---------- */
+#review .feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+#review .feed-body select {
+  flex: none;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  color: var(--ink);
+  font: 11.5px var(--sans);
+}
+
+#review .feed-body .image-strip {
+  display: flex;
+  gap: 7px;
+  overflow-x: auto;
+  flex: none;
+  padding: 4px 2px;
+}
+
+#review .feed-body .image-strip button {
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  overflow: hidden;
+  transition: transform 350ms var(--spring), border-color 200ms var(--ease);
+}
+
+#review .feed-body .image-strip button:hover {
+  transform: scale(1.06) rotate(-1.5deg);
+  border-color: var(--edge-hi);
+}
+
+#review .feed-body .image-strip button.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+#review .feed-body .image-strip img {
+  display: block;
+  border-radius: 7px;
+  object-fit: cover;
+}
+
+#review .feed-body .image-caption {
+  color: var(--dim);
+  font: 11px var(--mono);
+}
+
+#review .feed-body .image-large {
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg) 50%, transparent);
+}
+
+/* ---------- LLM (#llm .feed-body: mockup .list / .item / .tag) ---------- */
+#llm .feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#llm .feed-body h3 {
+  margin: 4px 0 0;
+  font: 700 10px var(--sans);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+#llm .feed-body p,
+#llm .feed-body > div:not(.llm-slot) {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--ink);
+  font: 11.5px var(--mono);
+}
+
+#llm .feed-body .llm-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  font: 11.5px var(--mono);
+}
+
+#llm .feed-body .llm-slot pre {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  color: var(--dim);
+  font: 11px/1.45 var(--mono);
+}
+
+/* ---------- Hunyuan (#hunyuan .feed-body: mockup .mini + mono tail) ---------- */
+#hunyuan .feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+#hunyuan .feed-body .hunyuan-meta {
+  flex: none;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--dim);
+  font: 11.5px/1.55 var(--mono);
+}
+
+#hunyuan .feed-body #hunyuan-log {
+  flex: 1;
+  min-height: 80px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+  color: var(--ink);
+  font: 11.5px/1.5 var(--mono);
+}
+
+/* ---------- ComfyUI (#comfy: mockup .mini / .prog) ---------- */
+#comfy {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+#comfy #comfy-state {
+  color: var(--dim);
+  font: 11.5px var(--mono);
+}
+
+#comfy .comfy-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink);
+  font: 11px var(--mono);
+}
+
+#comfy #comfy-progress {
+  flex: 1;
+  min-width: 0;
+  height: 8px;
+  border: 0;
+  border-radius: 5px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  accent-color: var(--accent);
+}
+
+#comfy #comfy-progress::-webkit-progress-bar {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  border-radius: 5px;
+}
+
+#comfy #comfy-progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--accent), var(--accent2));
+  border-radius: 5px;
+  transition: width 600ms var(--ease);
+}
+
+#comfy #comfy-prompt {
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--dim);
+  font: 11.5px/1.45 var(--mono);
+}
+
+#comfy #comfy-image {
+  border-radius: 10px;
+}
+
+/* ---------- Agents (#agenttree .feed-body + orbit overlay) ---------- */
+#agenttree .feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#agenttree .feed-body .tree-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  font: 11.5px var(--mono);
+}
+
+#agenttree .feed-body .tree-row + .tree-row {
+  margin-top: 0;
+}
+
+#agenttree .feed-body .tree-row.depth1 {
+  margin-left: 14px;
+  padding-left: 10px;
+  border-left: 2px solid var(--edge);
+}
+
+#agenttree .feed-body .tree-row:hover {
+  background: var(--glass-hi);
+}
+
+#agenttree .feed-body .tree-row b {
+  font: 600 12px var(--sans);
+  color: var(--ink);
+}
+
+#agenttree .feed-body .tree-row .tree-tool {
+  color: var(--dim);
+}
+
+#agenttree .feed-body .tree-row .tree-time {
+  margin-left: auto;
+  color: var(--faint);
+}
+
+.pane.mc-orbit-on > .body > #agenttree {
+  visibility: hidden;
+}
+
+.mc-orbit {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: transparent;
+}
+
+.mc-orbit-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.mc-orbit-none {
+  display: none;
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  height: 1.4em;
+  color: var(--dim);
+  font: 12px var(--sans);
+  text-align: center;
+}
+
+.mc-orbit.mc-orbit-empty .mc-orbit-none {
+  display: block;
+}
+
+/* ---------- Tail arbitration veil ---------- */
+.mc-tail-claim {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  color: var(--dim);
+  font: 12px var(--sans);
+  cursor: pointer;
+}
+
+.mc-tail-claim b {
+  padding: 4px 12px;
+  border: 1px solid var(--edge-hi);
+  border-radius: 8px;
+  background: var(--glass-hi);
+  color: var(--ink);
+}
+
+.mc-tail-claim:hover b,
+.mc-tail-claim:focus-visible b {
+  border-color: var(--accent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+/* ---------- Title live dot pulse on activity ---------- */
+.pane > h3 .live.mc-pulse {
+  animation: mc-dot-pulse 900ms var(--ease) 1;
+}
+
+@keyframes mc-dot-pulse {
+  0% { box-shadow: 0 0 0 0 var(--accent); }
+  60% { box-shadow: 0 0 0 5px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pane .kan-card.mc-card-in,
+  .pane > h3 .live.mc-pulse {
+    animation: none;
+  }
+  #codexqueue .feed-body .kan-card,
+  #review .feed-body .image-strip button {
+    transition: none;
+  }
+  #codexqueue .feed-body .kan-card:hover,
+  #review .feed-body .image-strip button:hover {
+    transform: none;
+  }
+}

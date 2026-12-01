@@ -1,0 +1,30 @@
+.mc-compose{display:flex;flex-direction:column;gap:.5rem;height:100%;min-height:0;padding:.6rem;overflow:auto}.mc-compose textarea{width:100%;resize:vertical;min-height:2rem}.compose-stream{flex:1;min-height:3rem;overflow:auto;white-space:pre-wrap}.compose-stream summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.compose-queue>div{border:1px dashed currentColor;padding:.4rem;margin:.3rem 0}.compose-chips{display:flex;gap:.3rem;flex-wrap:wrap}.mc-compose pre{white-space:pre-wrap;overflow-wrap:anywhere}.mc-compose.compact textarea{height:2rem;resize:none}.mc-compose.compact .compose-chips{display:none}
+/* Match console controls without changing the pane's arrangement. */
+.mc-compose{color:var(--ink);font:14px/1.4 var(--sans)}
+.mc-compose .compose-button{appearance:none;border:1px solid var(--edge);background:var(--glass-hi);color:var(--ink);border-radius:11px;padding:8px 13px;font:600 12px var(--sans);cursor:pointer;transition:border-color .25s var(--ease),background .25s var(--ease)}
+.mc-compose .compose-button:hover{border-color:var(--edge-hi)}
+.mc-compose .compose-button:active{background:var(--bg)}
+.mc-compose .compose-button:disabled{opacity:.45;cursor:default}
+.mc-compose .compose-button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.mc-compose textarea{box-sizing:border-box;background:var(--bg);color:var(--ink);border:1px solid var(--edge);border-radius:10px;padding:10px 12px;font:14px/1.4 var(--sans);transition:border-color .25s var(--ease)}
+.mc-compose textarea::placeholder{color:var(--faint)}
+.mc-compose textarea:focus{border-color:var(--edge-hi)}
+.mc-compose :is(button,textarea,input):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.mc-compose input[type=checkbox]{appearance:none;width:1rem;height:1rem;vertical-align:middle;border:1px solid var(--edge-hi);border-radius:4px;background:var(--bg);cursor:pointer}
+.mc-compose input[type=checkbox]:checked{background:var(--accent);border-color:var(--accent)}
+.mc-compose input[type=checkbox]:checked::after{content:'✓';display:block;color:var(--bg);font:bold 12px/1 var(--sans);text-align:center}
+.mc-compose label,.mc-compose>div:first-child>span{color:var(--dim)}
+.mc-compose pre,.mc-compose code{font-family:var(--mono)}
+.mc-compose .compose-markdown{white-space:normal;overflow-wrap:anywhere}
+.compose-markdown p{margin:.4rem 0}
+.compose-markdown pre{padding:.6rem;background:var(--bg);border:1px solid var(--edge);border-radius:7px}
+.compose-markdown :not(pre)>code{background:var(--glass-hi);padding:.1rem .25rem;border-radius:4px}
+.compose-markdown a{color:var(--accent)}
+.compose-markdown :is(ul,ol){padding-left:1.5rem}
+.compose-markdown :is(h1,h2,h3,h4,h5,h6){margin:.6rem 0;font-family:var(--sans)}
+.compose-foot{display:flex;align-items:center;flex-wrap:wrap;gap:.4rem 1rem;font-size:12px}
+.compose-foot p{margin:0;flex:1;min-width:8rem;color:var(--amber)}
+.compose-foot summary{cursor:pointer;color:var(--dim)}
+.compose-foot details[open]{flex-basis:100%;order:9}
+.compose-foot .compose-send{margin-left:auto;padding:8px 22px}
+.compose-foot label{display:flex;align-items:center;gap:.4rem}

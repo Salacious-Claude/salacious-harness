@@ -1,0 +1,371 @@
+/* Left column refinements on top of console.css mockup rules (.sessions, .sess, .side-h, .mini, .spark).
+   All colours, radii, motion and fonts come from console.css :root tokens only. */
+
+#sessions {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 2px 4px 6px 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+}
+
+.rail-sec,
+.rail-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Session cards (.sess.glass) */
+.sess {
+  min-width: 0;
+  touch-action: none;
+  user-select: none;
+}
+
+.sess.working {
+  border-color: color-mix(in srgb, var(--cyan) 60%, transparent);
+}
+
+.sess.need {
+  border-color: var(--amber);
+}
+
+.sess.stale {
+  opacity: 0.65;
+}
+
+.sess.stale .ring .dot {
+  background: var(--faint);
+  box-shadow: none;
+  animation: none;
+}
+
+.sess.dragging {
+  opacity: 0.7;
+  cursor: grabbing;
+}
+
+.sess:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sess-text {
+  min-width: 0;
+}
+
+.sess b,
+.sess small {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sess .ring-track,
+.sess .ring-arc {
+  fill: none;
+  stroke-width: 3;
+}
+
+.sess .ring-track {
+  stroke: color-mix(in srgb, var(--ink) 10%, transparent);
+}
+
+.sess .ring-arc {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transition: stroke-dashoffset .6s var(--ease), stroke .3s var(--ease);
+}
+
+.sess[data-tone="amber"] .ring-arc {
+  stroke: var(--amber);
+}
+
+.sess[data-tone="red"] .ring-arc {
+  stroke: var(--red);
+}
+
+.sess[data-tone="none"] .ring-arc {
+  stroke: transparent;
+}
+
+.rail-empty {
+  padding: 8px 12px;
+  color: var(--dim);
+  font: 12px var(--sans);
+}
+
+/* Floating hover peek */
+.rail-peek {
+  position: fixed;
+  z-index: 60;
+  width: 340px;
+  max-width: calc(100vw - 260px);
+  padding: 10px 12px;
+  font: 11px/1.5 var(--mono);
+  color: var(--dim);
+  background: var(--glass-hi);
+  border-color: var(--edge-hi);
+  pointer-events: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rail-peek-line.sans {
+  font-family: var(--sans);
+  color: var(--ink);
+}
+
+/* System & Git .mini.glass panels */
+.mini .row {
+  gap: 8px;
+  align-items: baseline;
+}
+
+.mini .row > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mini .row > b {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.spark-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.spark-fill {
+  fill: color-mix(in srgb, var(--accent) 18%, transparent);
+  stroke: none;
+}
+
+.mini .row[data-tone="amber"] > b {
+  color: var(--amber);
+}
+
+.mini .row[data-tone="red"] > b {
+  color: var(--red);
+}
+
+.mini .row[data-state="running"] > b {
+  color: var(--lime);
+}
+
+.mini .row[data-state="idle"] > b {
+  color: var(--amber);
+}
+
+.mini .row[data-state="stopped"] > b,
+.mini .row[data-state="absent"] > b {
+  color: var(--faint);
+}
+
+.mini .row.ai-log {
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 2px 4px;
+  margin: 0 -4px;
+}
+
+.mini .row.ai-log:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.mini .row.guard-ok > b {
+  color: var(--lime);
+}
+
+.mini .row.guard-tripped > b {
+  color: var(--red);
+}
+
+.mini.no-repo .row.git-stat {
+  display: none;
+}
+
+/* Collapsible Details area (HX.fleet + HX.allowance) */
+.rail-details {
+  padding: 8px 12px;
+}
+
+.rail-details > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0;
+}
+
+.rail-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.rail-details > summary::after {
+  content: "▸";
+  color: var(--dim);
+  font: 11px var(--sans);
+}
+
+.rail-details[open] > summary::after {
+  content: "▾";
+}
+
+.rail-details[open] > summary {
+  margin-bottom: 8px;
+}
+
+.rail-sub-h {
+  margin: 8px 0 4px;
+  font: 600 10px var(--sans);
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.rail-sub-h:first-of-type {
+  margin-top: 2px;
+}
+
+.rail-fleet-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.rail-fleet-item:hover,
+.rail-fleet-item.on {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.rail-fleet-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font: 12px var(--sans);
+  color: var(--ink);
+}
+
+.rail-fleet-top > b {
+  font: 600 11px var(--mono);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.rail-fleet-meta {
+  font: 10px var(--mono);
+  color: var(--dim);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.rail-allow-group {
+  margin-top: 6px;
+}
+
+.rail-allow-h {
+  font: 600 10px var(--sans);
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--dim);
+  margin-bottom: 2px;
+}
+
+.rail-allow-bar {
+  height: 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  overflow: hidden;
+  margin: 2px 0 3px;
+}
+
+.rail-allow-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--accent);
+}
+
+.rail-allow-bar.amber > i {
+  background: var(--amber);
+}
+
+.rail-allow-bar.red > i {
+  background: var(--red);
+}
+
+.rail-allow-reset {
+  font: 10px var(--mono);
+  color: var(--faint);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sess,
+  .sess.need,
+  .sess .ring .dot,
+  .sess .ring-arc,
+  .rail-peek {
+    transition: none;
+    animation: none;
+  }
+
+  .sess.need {
+    box-shadow: 0 0 0 2px var(--amber);
+  }
+}
+
+/* Right-click menu on a session card (Rename / Reset name) and the inline rename field. */
+.rail-menu {
+  position: fixed;
+  z-index: 70;
+  min-width: 150px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--glass-hi);
+  border-color: var(--edge-hi);
+}
+.rail-menu-item {
+  all: unset;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font: 12px/1.3 var(--sans);
+  color: var(--text, inherit);
+  cursor: pointer;
+}
+.rail-menu-item:hover,
+.rail-menu-item:focus-visible {
+  background: var(--edge-hi);
+}
+.sess-rename {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--edge-hi);
+  border-radius: 4px;
+  padding: 1px 4px;
+}

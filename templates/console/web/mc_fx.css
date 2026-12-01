@@ -1,0 +1,157 @@
+/* mc_fx: button ripple/magnetic/spotlight for .btn and .kbd, flying toasts and boot overlay refinements.
+   All colours, radii, motion and fonts come from console.css mockup tokens only. */
+
+/* .kbd gets the same magnetic pull and spotlight as .btn in console.css, without overflow:hidden
+   so #bellN (positioned outside the top-right corner of #bell) is never clipped. */
+.kbd {
+  --mx: 0px;
+  --my: 0px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  transform: translate(var(--mx), var(--my));
+  transition:
+    transform 350ms var(--spring),
+    border-color 250ms var(--ease),
+    box-shadow 250ms var(--ease),
+    color 250ms var(--ease);
+}
+
+.kbd:hover {
+  border-color: var(--edge-hi);
+  color: var(--ink);
+  box-shadow:
+    0 0 0 1px var(--edge-hi),
+    0 8px 24px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.kbd:active {
+  transform: translate(var(--mx), var(--my)) scale(0.94);
+  transition-duration: 80ms;
+}
+
+.kbd::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    96px circle at var(--hx, 50%) var(--hy, 50%),
+    color-mix(in srgb, var(--accent) 22%, transparent),
+    transparent 60%
+  );
+  opacity: 0;
+  transition: opacity 300ms var(--ease);
+}
+
+.kbd:hover::before {
+  opacity: 1;
+}
+
+/* Fixed click-ripple overlay (never alters target overflow or layout). */
+.mc-ripple {
+  position: fixed;
+  z-index: 2147483000;
+  overflow: hidden;
+  pointer-events: none;
+  contain: strict;
+}
+
+.mc-ripple-wave {
+  position: absolute;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  transform: scale(0);
+  opacity: 1;
+  animation: mc-ripple 600ms var(--ease) forwards;
+}
+
+@keyframes mc-ripple {
+  to {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+/* Toasts and pane-bound flyers (refining console.css .toasts / .toast / .flyer). */
+.toast {
+  max-width: 360px;
+  color: var(--ink);
+}
+
+.toast i {
+  flex: none;
+}
+
+.toast span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast.warn i,
+.flyer.warn {
+  background: var(--amber);
+  box-shadow: 0 0 12px var(--amber);
+}
+
+.toast.err i,
+.flyer.err {
+  background: var(--red);
+  box-shadow: 0 0 12px var(--red);
+}
+
+.flyer.mc-flying {
+  left: 0;
+  top: 0;
+  transition: none;
+  will-change: transform, opacity;
+}
+
+/* Boot overlay backdrop glow and exit transition on mockup tokens. */
+html #boot {
+  background:
+    radial-gradient(ellipse at 30% 35%, color-mix(in srgb, var(--cyan) 26%, transparent), transparent 60%),
+    radial-gradient(ellipse at 70% 65%, color-mix(in srgb, var(--violet) 22%, transparent), transparent 65%),
+    var(--bg);
+  backdrop-filter: blur(6px);
+}
+
+html #boot.gone {
+  animation: mc-boot-exit 450ms var(--ease) forwards;
+}
+
+@keyframes mc-boot-exit {
+  from {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.04);
+    filter: blur(8px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-ripple,
+  .mc-ripple-wave,
+  .flyer {
+    display: none;
+    animation: none;
+  }
+
+  .kbd,
+  .btn,
+  .toast,
+  .toast.out,
+  html #boot,
+  html #boot.gone {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+}

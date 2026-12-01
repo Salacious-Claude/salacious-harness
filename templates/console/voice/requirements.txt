@@ -1,0 +1,7 @@
+faster-whisper==1.2.1
+ctranslate2==4.9.0
+numpy==2.5.5
+websockets==17.4
+onnxruntime==1.32.0
+piper-tts==1.8.0
+f5-tts==1.1.22

@@ -1,0 +1,16 @@
+.mc-new-session{color:var(--ink);background:var(--bg);border:1px solid var(--edge-hi);border-radius:var(--r);padding:20px;width:min(560px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;box-sizing:border-box;font:14px var(--sans)}
+.mc-new-session::backdrop{background:rgba(0,0,0,.7)}
+.mc-new-session header,.mc-new-session .ns-tabs,.mc-new-session .ns-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mc-new-session header{justify-content:space-between}.mc-new-session h2{margin:0 0 12px;font-size:20px}
+.mc-new-session button{color:var(--ink);background:var(--glass-hi);border:1px solid var(--edge);border-radius:8px;padding:9px;cursor:pointer;font:inherit;white-space:normal;overflow-wrap:anywhere}
+.mc-new-session button[aria-selected=true],.mc-new-session button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.mc-new-session button:disabled{opacity:.5;cursor:default}.mc-new-session .ns-live{color:var(--dim)}
+.mc-new-session fieldset{border:0;margin:12px 0;padding:0;min-width:0}.mc-new-session label{display:block;margin:12px 0;color:var(--dim)}
+.mc-new-session input,.mc-new-session textarea,.mc-new-session select{display:block;box-sizing:border-box;width:100%;margin-top:6px;padding:9px;border:1px solid var(--edge);border-radius:8px;background:var(--glass);color:var(--ink);font:inherit}.mc-new-session textarea{resize:vertical}
+.mc-new-session .ns-folders{display:grid;gap:6px;max-height:220px;overflow:auto}.mc-new-session .ns-error{color:var(--red);overflow-wrap:anywhere}.mc-new-session .ns-step{padding:4px 0}.mc-new-session [data-state=done]{color:var(--lime)}.mc-new-session [data-state=failed]{color:var(--red)}
+.mc-new-session [data-state=running]{color:var(--accent)}.mc-new-session [hidden]{display:none!important}
+.rail-new-session{width:100%;margin-top:8px;padding:9px;border:1px solid var(--edge);border-radius:var(--r);background:var(--glass);color:var(--accent);font:inherit;cursor:pointer}
+
+.mc-new-session .ns-target{margin-top:6px;color:var(--dim);font-size:12px;overflow-wrap:anywhere}.mc-new-session select{min-width:0;max-width:100%}
+
+.mc-new-session .ns-blocked{padding:10px;border:1px solid var(--accent);border-radius:8px;overflow-wrap:anywhere}

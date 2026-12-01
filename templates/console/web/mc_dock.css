@@ -1,0 +1,135 @@
+/* Dock (#dock) and connection line (#conn) refinements on top of console.css footer rules.
+   No hover magnification or scaling (owner 2026-11-20). All tokens come from console.css :root. */
+
+#dock {
+  flex: 0 1 auto;
+  min-width: 0;
+  align-items: center;
+  padding: 4px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+#dock .dk {
+  flex: none;
+  border: 1px solid transparent;
+  background: transparent;
+  white-space: nowrap;
+  transition: color .2s var(--ease), background .2s var(--ease), border-color .2s var(--ease);
+}
+
+#dock .dk:hover,
+#dock .dk:focus-visible {
+  color: var(--ink);
+  background: var(--glass-hi);
+  border-color: var(--edge);
+}
+
+#dock .dk.current {
+  color: var(--ink);
+  background: var(--glass-hi);
+  border-color: var(--edge-hi);
+}
+
+#dock .dk:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#dock .dk .lb {
+  line-height: 1.15;
+  /* Owner 2026-11-23: tile labels brighter. */
+  color: var(--ink);
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#dock .dk .st[data-state="alert"] {
+  background: var(--amber);
+  box-shadow: 0 0 8px var(--amber);
+}
+
+#conn {
+  flex: 0 1 auto;
+  min-width: 0;
+  /* Owner 2026-11-23: connection text brighter (console.css default is --dim). */
+  color: var(--ink);
+  padding-left: 8px;
+  border-left: 1px solid var(--edge);
+}
+
+#conn .conn-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #dock .dk {
+    transition: none;
+  }
+}
+
+/* Brand logos (vendor/icons, owner 2026-11-22). The glyph span stays as the fallback when the image fails. */
+#dock .dk .ic.logo {
+  background: var(--glass-hi);
+  overflow: hidden;
+  padding: 0;
+}
+#dock .dk .ic.logo .gl {
+  display: none;
+}
+#dock .dk .ic img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: inherit;
+  display: block;
+}
+
+/* Glyph tiles (agent roles, Logs): owner 2026-11-23 "make the icons bigger". 13px mono glyph in console.css read too small. */
+#dock .dk .ic:not(.logo) {
+  font-size: 20px;
+  line-height: 1;
+}
+
+/* Owner 2026-11-23: hotkey hints in the empty footer space right of the dock. Static text; '?' opens the full list.
+   Items that do not fit are clipped from the right; hidden on narrow windows. */
+.keyhints {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  /* Owner 2026-11-23: key boxes were clipped at the bottom by overflow:hidden; room for the box border. */
+  padding: 4px 0;
+  line-height: 22px;
+  white-space: nowrap;
+  font: 13px var(--sans);
+  color: var(--ink);
+  user-select: none;
+}
+
+.keyhints > span {
+  flex: none;
+}
+
+.keyhints kbd {
+  margin-right: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--edge-hi);
+  border-radius: 5px;
+  font: 600 12px var(--mono);
+  color: var(--ink);
+  background: rgba(140,190,255,.14);
+}
+
+@media (max-width: 1180px) {
+  .keyhints {
+    display: none;
+  }
+}

@@ -1,0 +1,200 @@
+/* Live header refinements on top of console.css mockup header rules. All tokens come from console.css :root. */
+
+header.glass {
+  position: relative;
+  z-index: 30;
+}
+
+/* Ticker line and last-decision popover appended inside .brand .ticker. */
+/* Owner 2026-11-23: the ticker line runs up to the layout buttons (Focus), not a fixed 420px. */
+header.glass > .brand {
+  flex: 1 1 auto;
+}
+
+.brand .ticker {
+  max-width: none;
+  position: relative;
+  overflow: visible;
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+#ticker {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  animation: none;
+  cursor: pointer;
+  transition: color .2s var(--ease);
+}
+
+#ticker:hover,
+#ticker[aria-expanded="true"] {
+  color: var(--ink);
+}
+
+.ld-pop {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 10px);
+  width: min(640px, 80vw);
+  max-height: 60vh;
+  overflow: auto;
+  padding: 12px 14px;
+  white-space: normal;
+  font: 12px/1.45 var(--sans);
+  color: var(--ink);
+  background: var(--glass-hi);
+  border-color: var(--edge-hi);
+  z-index: 60;
+}
+
+.ld-pop[hidden] {
+  display: none !important;
+}
+
+.ld-pop #ld-body {
+  max-height: none;
+  overflow: visible;
+  padding: 0;
+}
+
+.ld-pop #ld-body:empty::after {
+  content: "No decision yet.";
+  color: var(--faint);
+  font-size: 11px;
+}
+
+/* Allowance gauges: 5x2 grid from console.css .gauges; tone colours on console.css tokens.
+   Owner 2026-11-20: "slightly too small looking make them slightly bigger and add the timer resets".
+   Larger type and bar than the mockup, and a third line (.sub) with the reset countdown; the header row is 84px. */
+#gauges {
+  flex: none;
+  grid-template-columns: repeat(5, 132px);
+  gap: 7px 18px;
+}
+
+.gauge .row {
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.gauge .row b {
+  font-size: 12px;
+}
+
+.gauge .trk {
+  height: 7px;
+}
+
+.gauge .sub {
+  margin-top: 3px;
+  min-height: 11px;
+  font: 500 10px var(--mono);
+  /* Owner 2026-11-23: reset lines brighter. */
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge .row {
+  gap: 4px;
+}
+
+.gauge .row > span {
+  /* Owner 2026-11-23: gauge labels brighter. */
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.gauge .row > b {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge .val {
+  color: var(--accent);
+}
+
+.gauge.tone-amber .val {
+  color: var(--amber);
+}
+
+.gauge.tone-red .val {
+  color: var(--red);
+}
+
+.gauge.tone-red .row b {
+  color: var(--red);
+}
+
+.gauge.tone-none .val {
+  color: var(--faint);
+  box-shadow: none;
+}
+
+.gauge.tone-none .row b {
+  color: var(--faint);
+}
+
+/* Alerts chip (#bell, #bellN) and command palette button (#kbtn). */
+#bell,
+#kbtn {
+  flex: none;
+  white-space: nowrap;
+  transition: color .2s var(--ease), border-color .2s var(--ease);
+}
+
+#bell:hover,
+#kbtn:hover {
+  color: var(--ink);
+  border-color: var(--edge-hi);
+}
+
+#bell.has-alerts {
+  border-color: var(--amber);
+  color: var(--ink);
+}
+
+#bellN {
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1180px) {
+  #gauges {
+    grid-template-columns: repeat(5, 112px);
+    gap: 5px 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gauge .val,
+  .gauge.hot .val,
+  #ticker,
+  #bell,
+  #kbtn {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* Owner 2026-11-23: the second gauge row's reset line was cut off at the bottom of the 84px header row
+   (two rows of label + bar + reset line need about 90px). Header row 98px; the maximised pane and toasts move down with it. */
+#app {
+  grid-template-rows: 98px 1fr 74px;
+}
+
+.pane.max {
+  top: 98px !important;
+}
+
+.toasts {
+  top: 98px;
+}
