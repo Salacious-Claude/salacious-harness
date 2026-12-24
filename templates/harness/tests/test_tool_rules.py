@@ -101,7 +101,7 @@ def run(resume, custom):
             'agent_tier')
     allowed(tool('Agent', subagent_type='planner', model='opus', prompt='x'))
     for st in ('explorer', 'tester', 'planner', 'Explore',
-               'claude-code-guide', 'web-fetch'):
+               'claude-code-guide'):
         allowed(tool('Agent', subagent_type=st, prompt='x'))
     allowed(tool('Agent', subagent_type='worker',
                  prompt='intro\nROUTE RUN BLOCKED: route run crashed\nrest'))
@@ -256,6 +256,8 @@ def run(resume, custom):
     allowed(bash('./hx console --check'))
     allowed(bash('./hx console --verbose --check'))
     allowed(bash('./hx console update'))
+    allowed(bash('./hx console view route'))
+    allowed(bash('./hx console shot /tmp/x.png --view colab'))
     allowed(bash('./hx console --help'))
     allowed(bash('./hx console -h'))
     allowed(bash('./hx status'))
@@ -338,6 +340,18 @@ def run(resume, custom):
     allowed(tool('Write', file_path='graphify-out/g.json'),
             {'tool_rules': {'off': ['generated_file']}})
 
+    # ---- 9 web_route
+    refused(tool('WebFetch', url='https://x.test', prompt='p'), 'web_route',
+            './hx route web', 'DIRECT WEB: <why>', 'https://x.test')
+    refused(tool('WebSearch', query='q'), 'web_route', '--search')
+    refused(tool('Agent', subagent_type='web-fetch', prompt='x'), 'web_route')
+    allowed(tool('WebFetch', url='u',
+                 prompt='x\nDIRECT WEB: login page needs my session'))
+    allowed(tool('WebSearch', query='q DIRECT WEB: search is down'))
+    refused(tool('WebFetch', url='u', prompt='DIRECT WEB: ab'), 'web_route')
+    allowed(tool('WebFetch', url='u', prompt='p'),
+            {'tool_rules': {'off': ['web_route']}})
+
     # ---- general behaviour
     allowed(bash('ls -la'))
     allowed(bash('git status'))
@@ -375,7 +389,8 @@ def run(resume, custom):
         tool_rules.RULES[:] = saved
     assert [n for n, _ in tool_rules.RULES] == [
         'agent_tier', 'secret_read', 'installed_copy', 'resume_append_only',
-        'bare_console', 'discard_work', 'new_dependency', 'generated_file']
+        'bare_console', 'discard_work', 'new_dependency', 'generated_file',
+        'web_route']
     refused(tool('Agent', subagent_type='worker', prompt='x'), 'agent_tier')
     # Heredoc bodies are data (CP206): a note naming ./hx console must not be refused.
     allowed(bash("cat >> docs/RESUME.md <<'EOF'\n- bare ./hx console denied.\nEOF\nls"))

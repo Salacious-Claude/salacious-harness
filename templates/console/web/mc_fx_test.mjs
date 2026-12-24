@@ -84,6 +84,8 @@ await check('toastPath, bezierPoint, toastTarget, isTransientConn and bootText',
   assert.equal(toastTarget({kind:'permission'}),'terminal');
   assert.equal(toastTarget('input'),'terminal');
   assert.equal(toastTarget({kind:'spend'}),'alerts');
+  assert.equal(toastTarget({kind:'jobqueue'}),'jobqueue');
+  assert.equal(toastTarget({type:'jobqueue'}),'jobqueue');
   assert.equal(toastTarget({type:'core_activity'}),'core');
   assert.equal(toastTarget({type:'logs'}),'logs');
   assert.equal(toastTarget({kind:'nope',type:'whatever'}),'alerts');
@@ -281,8 +283,8 @@ await check('mc_fx.css uses mockup tokens only, no hex colour, no legacy variabl
   assert.match(plain,/prefers-reduced-motion:\s*reduce/);
 });
 
-await check('MANIFEST equals [fx, layout, header, rail, panes, review, route, compose, dock, palette, new_session, project_actions, backdrop]',()=>{
-  assert.deepEqual([...boot.MANIFEST],['fx','layout','header','rail','panes','review','route','compose','dock','palette','new_session','project_actions','backdrop']);
+await check('MANIFEST equals [fx, layout, header, rail, panes, review, route, colab, tickets, office, queue, compose, session_view, session_input, dock, palette, new_session, project_actions, backdrop]',()=>{
+  assert.deepEqual([...boot.MANIFEST],['fx','layout','header','rail','panes','review','route','colab','tickets','office','queue','compose','session_view','session_input','dock','palette','new_session','project_actions','backdrop']);
 });
 
 await check('bootModules skips a failing import, mounts the rest in order and warns',async()=>{
@@ -297,7 +299,7 @@ await check('bootModules skips a failing import, mounts the rest in order and wa
     return mod(name);
   };
   const mounted=await boot.bootModules(boot.MANIFEST,{importer,addStyle:n=>styles.push(n),warn:(...a)=>warns.push(a.join(' ')),hx});
-  assert.deepEqual(mounted,['fx','layout','panes','review','route','compose','palette','new_session','project_actions','backdrop']);
+  assert.deepEqual(mounted,['fx','layout','panes','review','route','colab','tickets','office','queue','compose','session_view','session_input','palette','new_session','project_actions','backdrop']);
   assert.deepEqual(order,mounted);
   assert.deepEqual(styles,[...boot.MANIFEST]);
   assert.equal(warns.length,3);

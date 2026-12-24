@@ -162,7 +162,7 @@ class SessionSendTests(unittest.TestCase):
         r = s.send('hg', 'fix the\r\nbug\x1b[31m', harness_dir=self.hdir, run=fake, aug=aug)
         self.assertTrue(r['ok'])
         sent = fake.sent()
-        self.assertEqual(sent[0], (['tmux', 'load-buffer', '-b', 'hxaug', '-'], 'fix the\nbug[31m'))
+        self.assertEqual(sent[0], (['tmux', 'load-buffer', '-b', 'hxaug', '-'], b'fix the\nbug[31m'))
         self.assertEqual(sent[1][0], ['tmux', 'paste-buffer', '-p', '-d', '-b', 'hxaug', '-t', '%7'])
         self.assertEqual(sent[2][0], ['tmux', 'send-keys', '-t', '%7', 'Enter'])
 
@@ -249,6 +249,13 @@ class SessionSendTests(unittest.TestCase):
         rows = s.list_sessions(run=FakeTmux())
         self.assertEqual([r['name'] for r in rows], ['hg', 'my proj'])
         self.assertEqual(rows[0]['state'], 'ready')
+
+    def test_tmux_default_goes_through_session_api(self):
+        result = SimpleNamespace(returncode=0, stdout=b'test output\n')
+        with mock.patch.object(s.subprocess, 'run', side_effect=AssertionError('unexpected process launch')):
+            with mock.patch.object(s._session_api(), 'raw_bytes', return_value=result) as raw_bytes:
+                self.assertEqual(s.tmux('display-message', '-p', 'test output'), 'test output\n')
+        raw_bytes.assert_called_once_with('display-message', '-p', 'test output', run=None)
 
     def test_cli_json_and_stdin(self):
         fake = FakeTmux()

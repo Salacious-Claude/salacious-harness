@@ -6,17 +6,24 @@ claude is the main AI llm we use so it needs to always be on." A provider turned
 `./hx route` and `./hx codex add|run|resume` refuses; turning it off counts as the owner's fallback approval
 (owner "yes", docs/STANDING.md Model routing), so its work moves to the next model with no Fallback ask.
 
-  ./hx provider off codex|gemini   turn it off
-  ./hx provider on codex|gemini    turn it back on
+  ./hx provider off codex|gemini|gemini_free   turn it off
+  ./hx provider on codex|gemini|gemini_free    turn it back on
   ./hx provider [status]           show the switch (exit 0)
 
 codex = the Codex CLI (OpenAI: Sol, Luna, Astra). gemini = the Gemini CLI agy on the Pro plan (Neon, Hydrogen,
-Carbon). The free lane (gemini_free: digest, explore, scout) stays on. Claude can never be turned off.
+Carbon). The free lane (gemini_free: Flash-Lite on the API key for the route router, scout, checks and web reading,
+plus ./hx digest and ./hx explore) has its own switch (owner 2026-12-03, "Separate switch"): `gemini off` leaves it
+on; `gemini_free off` stops it everywhere (route falls to Haiku/Luna or skips the free-only check with a note;
+digest and explore exit 2). Claude can never be turned off.
 """
 import json, os, sys, time
 
 FILE = os.path.expanduser(os.environ.get('HARNESS_PROVIDERS_FILE') or '~/.claude/harness-providers-off.json')
-NAMES = {'codex': 'openai', 'gemini': 'gemini'}     # switch name -> route.py provider
+NAMES = {'codex': 'openai', 'gemini': 'gemini', 'gemini_free': 'gemini_free'}   # switch name -> route.py provider
+# Machine-wide switches that are not model lanes: same file and same off|on path as codex, never in off_providers().
+# proposer = the always-on proposer daemon (docs/specs/2026-12-16-proposer-always-on-design.md Goal 7); default on.
+EXTRA = ('proposer',)
+SWITCHES = tuple(NAMES) + EXTRA
 ALWAYS_ON = ('claude', 'anthropic', 'opus', 'fable', 'sonnet', 'haiku')
 # Project config: a public install (PUBLIC_RELEASE marker) writes "labs": {"codex": false, "gemini": false}, so a
 # new user's project runs on Claude only until they turn a lab on (./hx provider on codex|gemini).
@@ -45,18 +52,28 @@ def state():
             d = json.load(f)
     except (OSError, ValueError):
         return {}
-    return {k: v if isinstance(v, dict) else {} for k, v in d.items() if k in NAMES} if isinstance(d, dict) else {}
+    return {k: v if isinstance(v, dict) else {} for k, v in d.items() if k in SWITCHES} if isinstance(d, dict) else {}
 
 
 def off_providers():
-    """The route.py provider ids turned off, e.g. {'openai'}."""
-    return {NAMES[k] for k in set(state()) | labs_off()}
+    """The route.py provider ids turned off, e.g. {'openai'}. Never 'proposer' (not a model lane)."""
+    return {NAMES[k] for k in set(state()) | labs_off() if k in NAMES}
+
+
+def proposer_enabled():
+    """False only when the proposer switch is off (./hx provider off proposer); True otherwise (default on)."""
+    return 'proposer' not in state()
+
+
+def free_lane_off():
+    """True when the owner turned the free lane off (./hx provider off gemini_free)."""
+    return 'gemini_free' in off_providers()
 
 
 def why(provider):
     """'' or the reason a route.py provider is off."""
     for name, row in state().items():
-        if NAMES[name] == provider:
+        if NAMES.get(name) == provider:
             return 'turned off by the owner since %s (./hx provider on %s)' % (row.get('since') or '?', name)
     for name in labs_off():
         if NAMES[name] == provider:
@@ -98,7 +115,8 @@ def set_off(name, off, by=''):
 def line():
     d = state()
     return ', '.join('%s %s' % (n, 'OFF since %s' % d[n].get('since', '?') if n in d else 'on')
-                     for n in NAMES) + ', claude on (always)'
+                     for n in NAMES) + ', claude on (always)' + ''.join(
+        ', %s %s' % (n, 'OFF since %s' % d[n].get('since', '?') if n in d else 'on') for n in EXTRA)
 
 
 def main(argv):
@@ -110,7 +128,7 @@ def main(argv):
         if name in ALWAYS_ON:
             print('provider switch: claude is the main model and is always on; it cannot be turned off.')
             return 2
-        if name in NAMES:
+        if name in SWITCHES:
             set_off(name, argv[0] == 'off')
             print('providers: ' + line())
             return 0

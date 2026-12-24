@@ -9,6 +9,38 @@
   min-height: 0;
 }
 
+/* Main hosts three sibling views in its second column: #ws (workspace), #routeview (Route) and #colabview (Colab).
+   Each fills main; only the shown one takes space. mc_route.js / mc_colab.js show a view by clearing its hidden
+   attribute and adding body.route-on / body.colab-on; the global [hidden] rule hides the others. main itself stays
+   visible in every mode so aside#sessions keeps its column (overrides the older "hide main" rules). */
+html body.route-on #app > main,
+html body.colab-on #app > main {
+  display: grid;
+}
+
+#app > main {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+main > #ws,
+main > #routeview,
+main > #colabview {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+body.route-on main > #ws,
+body.colab-on main > #ws {
+  display: none;
+}
+
+main > #routeview[hidden],
+main > #colabview[hidden] {
+  display: none !important;
+}
+
 /* Defence in depth: hidden panes never render inside the grid. */
 .pane.hidden,
 .pane[hidden] {
@@ -178,6 +210,8 @@ body.mc-resizing .pane > .body {
 
 /* Footer tray chips (#tray .chip). */
 #tray {
+  /* Owner 2026-12-16: chips were cut under the connection line; the tray keeps its width, #conn ellipsizes. */
+  flex: none;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
@@ -217,3 +251,15 @@ body.mc-resizing .pane > .body {
     animation: none;
   }
 }
+
+/* Phase 3: Panes popover (the tray opens upward from #panes-btn). */
+footer.glass { position: relative; }
+#tray { display: none; margin-left: 0; }
+#tray.open {
+  display: flex; flex-direction: column; align-items: stretch; gap: 4px; position: absolute; right: 40px; bottom: 36px;
+  min-width: 190px; max-height: 60vh; overflow-y: auto; padding: 8px; border-radius: 10px;
+  background: var(--glass-hi); border: 1px solid var(--edge-hi); box-shadow: 0 8px 24px rgba(0,0,0,.45); z-index: 40;
+}
+#tray.open .chip { text-align: left; }
+#tray .tray-reset { margin-top: 4px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--edge); background: transparent; color: var(--dim); font: 11px var(--sans); cursor: pointer; }
+#tray .tray-reset:hover { color: var(--ink); border-color: var(--edge-hi); }

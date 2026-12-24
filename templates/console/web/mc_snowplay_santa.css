@@ -1,0 +1,44 @@
+/* Santa's sleigh crossing the upper part of Mission Control panes. */
+
+.mc-santa-layer {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+html.mc-snow .mc-santa-layer { display: block; }
+
+/* console.css leaves the pane static; the layer needs it as its containing block. */
+html.mc-snow .pane { position: relative; }
+
+/* As wide as the pane, so translate(100%) is exactly one pane width. */
+.mc-santa-sleigh {
+  position: absolute;
+  top: 12%;
+  left: 0;
+  width: 100%;
+  height: 40px;
+  transform: translate(-130px, 4px);
+  animation: mc-santa-pass var(--mc-santa-duration, 80s) steps(72, end) var(--mc-santa-delay, 0s) infinite;
+}
+
+.mc-santa-sleigh svg { display: block; }
+
+/* The art is 122px wide: it starts left of the pane and waits right of it until the next cycle. */
+@keyframes mc-santa-pass {
+  0% { transform: translate(-130px, 4px); }
+  3% { transform: translate(calc(25% - 98px), -5px); }
+  6% { transform: translate(calc(50% - 65px), 4px); }
+  9% { transform: translate(calc(75% - 33px), -6px); }
+  12% { transform: translate(100%, 2px); }
+  100% { transform: translate(100%, 2px); }
+}
+
+/* The second selector outranks the html.mc-snow rule above. */
+@media (prefers-reduced-motion: reduce) {
+  .mc-santa-layer,
+  html.mc-snow .mc-santa-layer { display: none; }
+}

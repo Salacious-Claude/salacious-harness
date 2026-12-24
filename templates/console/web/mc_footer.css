@@ -1,0 +1,13 @@
+/* Footer facts in the terminal pane header. The crop needs no rule here: #terminal already hides its overflow. */
+span.mc-footfacts {
+  flex: none;
+  font: 500 10px var(--mono);
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: nowrap;
+  color: var(--dim);
+}
+
+span.mc-footfacts:empty {
+  display: none;
+}

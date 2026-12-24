@@ -752,3 +752,46 @@
     transform: none;
   }
 }
+
+/* Phase 4: crisp pane chrome */
+.pane{border:1px solid var(--edge)}
+.pane>h3{height:32px;min-height:32px;padding:0 10px;box-sizing:border-box;font-size:10px;letter-spacing:.14em}
+.pane>h3 .act{opacity:0;transition:opacity .15s}
+.pane:hover>h3 .act,.pane:focus-within>h3 .act{opacity:1}
+@media (prefers-reduced-motion:reduce){.pane>h3 .act{transition:none}}
+
+/* Phase 5: veil shows the cached recent tail, with a Pin live tail button. */
+.mc-tail-claim { justify-content: flex-end; padding: 10px; }
+.mc-tail-claim .mc-tail-text { font: 10px var(--sans); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
+.mc-tail-claim .mc-tail-cache {
+  flex: 1; width: 100%; margin: 0; overflow: hidden; text-align: left; white-space: pre; text-overflow: ellipsis;
+  font: 11px/1.4 var(--mono); color: var(--dim); opacity: .85; display: flex; flex-direction: column; justify-content: flex-end;
+}
+
+/* Phase 5: Agents node badges (running state dot, tabular time). */
+#agenttree .feed-body .tree-row { border: 1px solid transparent; }
+#agenttree .feed-body .tree-row::before {
+  content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--faint);
+}
+#agenttree .feed-body .tree-row.on::before,
+#agenttree .feed-body .tree-row.running::before { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+#agenttree .feed-body .tree-row:hover { border-color: var(--edge); }
+#agenttree .feed-body .tree-row .tree-time { font-variant-numeric: tabular-nums; }
+
+/* Phase 5b: Proposer triage cards and pill filter bar. */
+.scout-tabs{flex-wrap:wrap;gap:6px}
+.scout-tabs button{padding:3px 11px;border:1px solid var(--edge);border-radius:999px;background:transparent;color:var(--dim);font-variant-numeric:tabular-nums;cursor:pointer}
+.scout-tabs button:hover{color:var(--ink);border-color:var(--ink)}
+.scout-tabs button.active{color:var(--amber);border-color:var(--amber);background:var(--glass-hi)}
+.scout-list{gap:8px}
+.scout-row{align-items:stretch;padding:2px;border:1px solid var(--edge);border-radius:12px;background:var(--glass-hi)}
+.scout-row:hover{border-color:var(--faint)}
+.scout-row>button:first-child{border:0;border-radius:10px;background:transparent;padding:8px 10px;line-height:1.4}
+.scout-row>button:not(:first-child){align-self:center;border-radius:8px;white-space:nowrap}
+.scout-list>button{border-radius:12px;padding:8px 10px}
+/* Proposer waiting cards: kind badge, title, monospace path, quick Dismiss */
+.scout-row>button:first-child{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;flex:1;min-width:0}
+.scout-badge{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--accent);border:1px solid var(--edge);border-radius:999px;padding:0 6px}
+.scout-title{font-weight:600}
+.scout-path{font-family:ui-monospace,monospace;font-size:11px;color:var(--dim);overflow-wrap:anywhere}

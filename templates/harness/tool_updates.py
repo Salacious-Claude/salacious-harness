@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Update detector for the three AI CLIs the harness drives, without spending tokens (owner).
+"""Update detector for the CLIs the harness drives, without spending tokens (owner).
 
   tool_updates.py status [--refresh]   one line per tool: installed, latest or running, and what happens next
-  tool_updates.py auto                 SessionStart, detached: check, then update Codex / Gemini when they are idle
-  tool_updates.py apply [codex|gemini] update now (still refused while that CLI runs)
+  tool_updates.py auto                 SessionStart, detached: check, then update Codex / Gemini / Colab when idle
+  tool_updates.py apply [codex|gemini|colab]  update now (still refused while that CLI or a Colab job runs)
+
+The Colab CLI is a PyPI package in its own venv: compared with PyPI's latest and installed pinned into that venv
+(uv pip, or the venv's pip); never while a Colab job supervisor of any project or a colab process is alive.
   tool_updates.py selftest             parser checks, no network and no live processes needed
 
 Claude Code installs its own updates; the binary that runs stays the old one until a restart. The detector
@@ -180,6 +183,124 @@ def npm_tool(name, refresh=False):
     return info
 
 
+# Colab CLI: a PyPI package in its own venv (a `uv tool` or pipx venv). Its job logs print
+# "A new version of Colab CLI is available", and the model may not run the colab CLI itself, so the harness checks
+# PyPI and updates it in place, pinned, like the npm CLIs. Never while a Colab job's supervisor (colab_job.py
+# supervise, any project) or a colab process (that venv) is alive: a live job runs from that CLI.
+COLAB_PACKAGE = 'google-colab-cli'
+COLAB_DIST_RE = re.compile(r'^google_colab_cli-(%s)\.dist-info$' % VERSION_RE.pattern)
+
+
+def colab_bin():
+    import shutil
+    p = os.environ.get('HARNESS_COLAB_BIN') or shutil.which('colab') or ''
+    return p if p and os.path.exists(p) else ''
+
+
+def colab_venv(binary):
+    """The venv the colab entry point runs from (its real path is <venv>/bin/colab), or ''."""
+    venv = os.path.dirname(os.path.dirname(os.path.realpath(binary)))
+    return venv if os.path.isfile(os.path.join(venv, 'pyvenv.cfg')) else ''
+
+
+def colab_installed(venv):
+    for lib in ('lib', 'lib64'):
+        try:
+            pys = os.listdir(os.path.join(venv, lib))
+        except OSError:
+            continue
+        for py in pys:
+            try:
+                names = os.listdir(os.path.join(venv, lib, py, 'site-packages'))
+            except OSError:
+                continue
+            for n in names:
+                m = COLAB_DIST_RE.match(n)
+                if m:
+                    return m.group(1)
+    return ''
+
+
+def pypi_latest(package, refresh=False):
+    """PyPI's latest version, cached like latest(); '' when PyPI cannot be asked."""
+    import urllib.request
+    key = 'pypi:' + package
+    c = load_cache()
+    hit = c.get(key, {})
+    if not refresh and hit.get('latest') and time.time() - hit.get('at', 0) < float(CFG.get('check_hours', 6)) * 3600:
+        return hit['latest']
+    try:
+        with urllib.request.urlopen('https://pypi.org/pypi/%s/json' % package, timeout=30) as r:
+            v = version_of(json.load(r).get('info', {}).get('version', ''))
+    except Exception:
+        v = ''
+    if v:
+        c[key] = {'latest': v, 'at': int(time.time())}
+        save_cache(c)
+        return v
+    return hit.get('latest', '')
+
+
+def colab_supervisors():
+    """Pids of live Colab job supervisors of any project (colab_job.py supervise)."""
+    own = {os.getpid(), os.getppid()}
+    hits = []
+    for e in os.listdir('/proc'):
+        if not e.isdigit() or int(e) in own:
+            continue
+        try:
+            args = open('/proc/%s/cmdline' % e, 'rb').read().decode(errors='replace').split('\0')
+        except OSError:
+            continue
+        if 'supervise' in args and any(os.path.basename(a) == 'colab_job.py' for a in args):
+            hits.append(int(e))
+    return hits
+
+
+def colab_jobs_running():
+    """This project's ledger rows in status running (a supervisor may be between restarts)."""
+    try:
+        q = json.load(open(os.path.join(cg.STATE, 'colab', 'jobs.json')))
+        return sorted(j for j, v in q.items() if isinstance(v, dict) and v.get('status') == 'running')
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def colab_tool(refresh=False):
+    b = colab_bin()
+    info = {'name': 'colab', 'package': COLAB_PACKAGE, 'bin': b, 'installed': '', 'latest': '', 'dir': '', 'busy': []}
+    if not b:
+        return info
+    info['dir'] = colab_venv(b)
+    if info['dir']:
+        info['installed'] = colab_installed(info['dir'])
+        info['busy'] = sorted(set(running_pids([info['dir'] + '/', os.path.abspath(b)]) + colab_supervisors()))
+    info['latest'] = pypi_latest(COLAB_PACKAGE, refresh)
+    return info
+
+
+def pip_install(info, version):
+    """Install the pinned version into the CLI's own venv: uv pip for a uv venv (it has no pip), else its pip."""
+    import shutil
+    py = os.path.join(info['dir'], 'bin', 'python')
+    uv = shutil.which('uv')
+    spec = '%s==%s' % (info['package'], version)
+    cmd = ([uv, 'pip', 'install', '--python', py, spec] if uv
+           else [py, '-m', 'pip', 'install', '--disable-pip-version-check', spec])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stdout + r.stderr).strip().split('\n')[-1][:200]
+    except (OSError, subprocess.SubprocessError) as ex:
+        return 1, str(ex)[:200]
+
+
+def tool_info(name, refresh=False):
+    return colab_tool(refresh) if name == 'colab' else npm_tool(name, refresh)
+
+
+ALL = list(TOOLS) + ['colab']
+
+
 def claude_pid():
     """The Claude Code process: CLAUDE_PID when set (Bash tool), else the nearest ancestor running a claude binary."""
     if os.environ.get('CLAUDE_PID', '').isdigit():
@@ -253,27 +374,33 @@ def npm_install(info, version):
 
 
 def apply_one(name, force=False):
-    """Update one npm CLI to npm's latest. Returns (rc, line): 0 updated or current, 2 deferred, 1 failed."""
-    info = npm_tool(name, refresh=force)
+    """Update one CLI to its registry's latest (npm; PyPI for colab). Returns (rc, line): 0 updated or current,
+    2 deferred, 1 failed."""
+    info = tool_info(name, refresh=force)
     old, new = info['installed'], info['latest']
+    colab = name == 'colab'
     if not info['bin'] or not info['dir'] or not old:
         return 0, '%s: not installed' % name
     if not new:
-        return 2, '%s %s: npm registry not reachable' % (name, old)
+        return 2, '%s %s: %s not reachable' % (name, old, 'PyPI' if colab else 'npm registry')
     if not newer(new, old):
         return 0, '%s %s: current' % (name, old)
-    if install_args(info['dir'], info['package']) is None:
+    if not colab and install_args(info['dir'], info['package']) is None:
         return 1, '%s %s -> %s: install directory %s not understood; update by hand' % (name, old, new, info['dir'])
     if info['busy']:
         return 2, '%s %s -> %s deferred: running as pid %s' % (name, old, new, ','.join(map(str, info['busy'][:5])))
     if name == 'codex' and codex_job_running():
         return 2, '%s %s -> %s deferred: Codex job %s running' % (name, old, new, ','.join(codex_job_running()))
-    rc, tail = npm_install(info, new)
-    got = run_version(info['bin']) if rc == 0 else ''
+    if colab and colab_jobs_running():
+        return 2, '%s %s -> %s deferred: Colab job %s running' % (name, old, new, ','.join(colab_jobs_running()))
+    install = pip_install if colab else npm_install
+    check = (lambda: colab_installed(info['dir'])) if colab else (lambda: run_version(info['bin']))
+    rc, tail = install(info, new)
+    got = check() if rc == 0 else ''
     if rc == 0 and got == new:
         return 0, '%s updated %s -> %s' % (name, old, new)
-    back, btail = npm_install(info, old)
-    bgot = run_version(info['bin']) if back == 0 else ''
+    back, btail = install(info, old)
+    bgot = check() if back == 0 else ''
     return 1, ('%s update %s -> %s failed (npm rc %d, --version %r: %s); old version %s' % (
         name, old, new, rc, got, tail, 'restored' if bgot == old else 'NOT restored (%s)' % btail))
 
@@ -313,14 +440,17 @@ def status_lines(refresh=False):
         c = 'claude: running %s, installed %s -> restart and resume at the next self-compaction' % (running, installed)
     out = [c]
     auto = CFG.get('apply', True)
-    for n in TOOLS:
-        i = npm_tool(n, refresh)
+    for n in ALL:
+        i = tool_info(n, refresh)
         if not i['bin'] or not i['installed']:
             out.append('%s: not installed' % n)
         elif not i['latest']:
-            out.append('%s: %s, latest unknown (npm registry not reachable)' % (n, i['installed']))
+            out.append('%s: %s, latest unknown (%s not reachable)' % (n, i['installed'],
+                                                                     'PyPI' if n == 'colab' else 'npm registry'))
         elif newer(i['latest'], i['installed']):
+            jobs = colab_jobs_running() if n == 'colab' else []
             nxt = ('deferred while running (pid %s)' % ','.join(map(str, i['busy'][:3])) if i['busy']
+                   else 'deferred while Colab job %s runs' % ','.join(jobs) if jobs
                    else 'at the next session start' if auto else 'run: ./hx updates --apply')
             out.append('%s: %s, latest %s -> update %s' % (n, i['installed'], i['latest'], nxt))
         else:
@@ -360,6 +490,43 @@ def selftest():
     me = os.path.realpath(sys.executable)
     ok(os.getpid() not in running_pids([me]), 'process scan skips itself')
     ok(claude_restart('S1', pid=os.getpid()) == '', 'no restart when the process is not a Claude Code version')
+    with tempfile.TemporaryDirectory(prefix='hx-colab-upd-') as d:
+        venv = os.path.join(d, 'google-colab-cli')
+        os.makedirs(os.path.join(venv, 'bin'))
+        os.makedirs(os.path.join(venv, 'lib', 'python3.12', 'site-packages', 'google_colab_cli-0.8.0.dist-info'))
+        open(os.path.join(venv, 'pyvenv.cfg'), 'w').close()
+        open(os.path.join(venv, 'bin', 'colab'), 'w').close()
+        link = os.path.join(d, 'colab')
+        os.symlink(os.path.join(venv, 'bin', 'colab'), link)
+        ok(colab_venv(link) == venv, 'colab: venv found through the ~/.local/bin symlink')
+        ok(colab_installed(venv) == '0.8.0', 'colab: installed version from the dist-info')
+        ok(colab_venv(os.path.join(d, 'nope')) == '', 'colab: no venv, no install')
+        from unittest import mock
+        base = {'name': 'colab', 'package': COLAB_PACKAGE, 'bin': link, 'installed': '0.8.0', 'latest': '0.8.1',
+                'dir': venv, 'busy': []}
+        calls = []
+        with mock.patch.object(sys.modules[__name__], 'colab_tool', return_value=dict(base, busy=[4242])), \
+                mock.patch.object(sys.modules[__name__], 'pip_install', side_effect=lambda *a: calls.append(a) or (0, '')):
+            rc, line = apply_one('colab')
+        ok(rc == 2 and 'deferred' in line and not calls, 'colab: a live supervisor defers the update (%s)' % line)
+        with mock.patch.object(sys.modules[__name__], 'colab_tool', return_value=dict(base)), \
+                mock.patch.object(sys.modules[__name__], 'colab_jobs_running', return_value=['cj-1']), \
+                mock.patch.object(sys.modules[__name__], 'pip_install', side_effect=lambda *a: calls.append(a) or (0, '')):
+            rc, line = apply_one('colab')
+        ok(rc == 2 and 'cj-1' in line and not calls, 'colab: a running ledger job defers the update (%s)' % line)
+
+        def fake_pip(info, version):
+            calls.append(version)
+            os.rename(os.path.join(venv, 'lib', 'python3.12', 'site-packages', 'google_colab_cli-0.8.0.dist-info'),
+                      os.path.join(venv, 'lib', 'python3.12', 'site-packages', 'google_colab_cli-%s.dist-info' % version))
+            return 0, ''
+        with mock.patch.object(sys.modules[__name__], 'colab_tool', return_value=dict(base)), \
+                mock.patch.object(sys.modules[__name__], 'colab_jobs_running', return_value=[]), \
+                mock.patch.object(sys.modules[__name__], 'pip_install', side_effect=fake_pip):
+            rc, line = apply_one('colab')
+        ok(rc == 0 and line == 'colab updated 0.8.0 -> 0.8.1' and calls == ['0.8.1'],
+           'colab: idle, pinned install checked by dist-info (%s)' % line)
+    ok(colab_supervisors() == [] or all(isinstance(p, int) for p in colab_supervisors()), 'colab: supervisor scan')
     try:
         import release_watch
 
@@ -382,13 +549,19 @@ def main():
         print('\n'.join(status_lines('--refresh' in a)))
         return 0
     if cmd == 'apply':
-        names = [n for n in a[1:] if n in TOOLS] or list(TOOLS)
+        names = [n for n in a[1:] if n in ALL] or list(ALL)
         return cmd_apply(names, force=True)
     if cmd == 'auto':
         try:
+            import release_watch
+            import route_run
+            release_watch.status_lines(cg.ROOT, fetch=release_watch.fetch, key=route_run.default_free_key() or None)
+        except BaseException as ex:
+            cg.clog('release watch poll failed: %s: %s' % (type(ex).__name__, ex))
+        try:
             if not CFG.get('apply', True):
                 return 0
-            return cmd_apply(list(TOOLS), force=False)
+            return cmd_apply(list(ALL), force=False)
         except BaseException as ex:
             cg.clog('tool update crashed: %s: %s' % (type(ex).__name__, ex))
             return 1

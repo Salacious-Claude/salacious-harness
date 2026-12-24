@@ -10,7 +10,7 @@ const src=await readFile(new URL('./mc_route.js',import.meta.url),'utf8');
 const R=await import('data:text/javascript;base64,'+Buffer.from(src).toString('base64'));
 
 assert.ok(!/^\s*import\s/m.test(src),'mc_route.js has no static import');
-for(const name of ['esc','runRows','graphModel','graphSvg','pickerModel','pickerHtml','shortReason','makeReq','render','load','mount']){
+for(const name of ['esc','fmtRunTime','runRows','graphModel','graphSvg','pickerModel','pickerHtml','shortReason','makeReq','render','load','mount']){
   assert.equal(typeof R[name],'function',`export ${name}`);
 }
 assert.equal(R.POLL_MS,5000,'export POLL_MS');
@@ -195,8 +195,8 @@ assert.deepEqual(R.runRows({}),[]);
 assert.deepEqual(
   R.runRows({runs:[{run:'r1',status:'pass',request:'hi',applied:true,lane:'fast',tag:'ui',slices:2,attempts:3,tokens:500},{}]}),
   [
-    {run:'r1',status:'pass',request:'hi',slices:2,attempts:3,tokens:500,live:false},
-    {run:'',status:'',request:'',slices:0,attempts:0,tokens:0,live:false},
+    {run:'r1',status:'pass',request:'hi',slices:2,attempts:3,tokens:500,live:false,started:null,ended:null},
+    {run:'',status:'',request:'',slices:0,attempts:0,tokens:0,live:false,started:null,ended:null},
   ],
 );
 assert.deepEqual(
@@ -206,9 +206,9 @@ assert.deepEqual(
     {run:'r-off',status:'pass',request:'done',slices:1,attempts:1,tokens:20,live:false},
   ]}),
   [
-    {run:'r-live',status:'running',request:'go',slices:1,attempts:1,tokens:10,live:true},
-    {run:'r-str',status:'starting',request:'go2',slices:0,attempts:0,tokens:0,live:false},
-    {run:'r-off',status:'pass',request:'done',slices:1,attempts:1,tokens:20,live:false},
+    {run:'r-live',status:'running',request:'go',slices:1,attempts:1,tokens:10,live:true,started:null,ended:null},
+    {run:'r-str',status:'starting',request:'go2',slices:0,attempts:0,tokens:0,live:false,started:null,ended:null},
+    {run:'r-off',status:'pass',request:'done',slices:1,attempts:1,tokens:20,live:false,started:null,ended:null},
   ],
 );
 
@@ -1594,4 +1594,113 @@ console.log('PASS mc_route: esc, runRows, graphModel, graphSvg, pickerModel, pic
   assert.ok(svg.includes('<title>'+R.esc(long)),'full label in tooltip');
   const short=R.graphSvg({nodes:[{id:'n2',kind:'router',label:'router',model:'flash_lite',effort:'low',tokens:0,status:'pass',col:0,row:0}],edges:[]});
   assert.ok(short.includes('>router</text>')&&short.includes('>flash_lite</text>'),'short text unchanged');
+}
+
+// fmtRunTime, runRows/listHtml/detailViewHtml timestamps, and .rt-time CSS rule.
+{
+  const s=new Date(2026,11,1,9,29).getTime()/1000;
+  const nowSameYear=new Date(2026,11,1,12,0).getTime();
+  const nowOtherYear=new Date(2027,0,2,12,0).getTime();
+
+  assert.equal(R.fmtRunTime(s,s+45,false,nowSameYear),'Dec 1 09:29 \u00b7 45 s');
+  assert.equal(R.fmtRunTime(s,s+720,false,nowSameYear),'Dec 1 09:29 \u00b7 12 min');
+  assert.equal(R.fmtRunTime(s,s+3900,false,nowSameYear),'Dec 1 09:29 \u00b7 1h 5m');
+  assert.equal(R.fmtRunTime(s,s-10,false,nowSameYear),'Dec 1 09:29 \u00b7 0 s');
+  assert.equal(R.fmtRunTime(s,null,false,nowSameYear),'Dec 1 09:29');
+  assert.ok(!R.fmtRunTime(s,s+720,false,nowSameYear).includes('2026'));
+  assert.equal(R.fmtRunTime(s,null,false,nowOtherYear),'Dec 1 09:29 2026');
+  assert.equal(R.fmtRunTime(s,s+720,false,nowOtherYear),'Dec 1 09:29 2026 \u00b7 12 min');
+  const nowLive=new Date(2026,11,1,9,41).getTime();
+  assert.equal(R.fmtRunTime(s,null,true,nowLive),'Dec 1 09:29 \u00b7 running 12 min');
+  assert.equal(R.fmtRunTime(null,null,false,nowSameYear),'');
+  assert.equal(R.fmtRunTime(undefined,s+10,false,nowSameYear),'');
+  assert.equal(R.fmtRunTime(NaN,s+10,false,nowSameYear),'');
+  assert.equal(R.fmtRunTime(Infinity,s+10,false,nowSameYear),'');
+  assert.equal(R.fmtRunTime('123',s+10,false,nowSameYear),'');
+
+  assert.deepEqual(
+    R.runRows({runs:[
+      {run:'r-num',status:'pass',request:'ok',slices:1,attempts:1,tokens:10,live:false,started:s,ended:s+45},
+      {run:'r-bad',status:'pass',request:'bad',slices:0,attempts:0,tokens:0,live:false,started:'123',ended:NaN},
+      {run:'r-inf',status:'pass',request:'inf',slices:0,attempts:0,tokens:0,live:false,started:Infinity,ended:null},
+    ]}),
+    [
+      {run:'r-num',status:'pass',request:'ok',slices:1,attempts:1,tokens:10,live:false,started:s,ended:s+45},
+      {run:'r-bad',status:'pass',request:'bad',slices:0,attempts:0,tokens:0,live:false,started:null,ended:null},
+      {run:'r-inf',status:'pass',request:'inf',slices:0,attempts:0,tokens:0,live:false,started:null,ended:null},
+    ],
+  );
+
+  const timeBody={
+    innerHTML:'',
+    listeners:{},
+    addEventListener(type,fn){this.listeners[type]=fn;},
+  };
+  const iso=new Date(s*1000).toISOString();
+  const detailWithTime={
+    run:'r-timed',
+    status:'pass',
+    live:false,
+    started:s,
+    ended:s+720,
+    request:'timed',
+    slices:[{slice_id:'s1',status:'pass',attempts:1,models:['gpt-5']}],
+    calls:[{agent:'worker',model:'gpt-5',tokens:10}],
+    verdicts:[],
+  };
+  const detailNoTime={
+    run:'r-untimed',
+    status:'pass',
+    live:false,
+    request:'untimed',
+    slices:[{slice_id:'s1',status:'pass',attempts:1,models:['gpt-5']}],
+    calls:[{agent:'worker',model:'gpt-5',tokens:10}],
+    verdicts:[],
+  };
+  R.render(
+    timeBody,
+    {runs:[
+      {run:'r-timed',status:'pass',request:'timed',slices:1,attempts:1,tokens:10,live:false,started:s,ended:s+720},
+      {run:'r-untimed',status:'pass',request:'untimed',slices:1,attempts:1,tokens:10,live:false},
+    ]},
+    async(_type,payload)=>payload?.run==='r-timed'?detailWithTime:detailNoTime,
+  );
+  const timedBtn=timeBody.innerHTML.match(/<button[^>]*data-run="r-timed"[^>]*>[\s\S]*?<\/button>/);
+  const untimedBtn=timeBody.innerHTML.match(/<button[^>]*data-run="r-untimed"[^>]*>[\s\S]*?<\/button>/);
+  assert.ok(timedBtn,'timed row rendered');
+  assert.ok(untimedBtn,'untimed row rendered');
+  assert.ok(timedBtn[0].includes(`<span class="rt-id">r-timed</span><span class="rt-time" title="${iso}">`),'listHtml has rt-time span with title immediately after rt-id');
+  assert.ok(timedBtn[0].includes('Dec 1 09:29')&&timedBtn[0].includes('\u00b7 12 min'),'listHtml renders formatted time text');
+  assert.ok(!untimedBtn[0].includes('rt-time'),'listHtml omits rt-time when started is null');
+
+  await timeBody.listeners.click({target:{closest:sel=>sel==='.rt-run'?{getAttribute:k=>k==='data-run'?'r-timed':null}:null}});
+  assert.ok(timeBody.innerHTML.includes(`<button type="button" class="rt-back">Back</button><div class="rt-time" title="${iso}">`),'detailViewHtml has div.rt-time directly under Back button');
+  assert.ok(timeBody.innerHTML.includes('Dec 1 09:29')&&timeBody.innerHTML.includes('\u00b7 12 min'),'detailViewHtml renders formatted time text');
+
+  timeBody.listeners.click({target:{closest:sel=>sel==='.rt-back'?{}:null}});
+  await timeBody.listeners.click({target:{closest:sel=>sel==='.rt-run'?{getAttribute:k=>k==='data-run'?'r-untimed':null}:null}});
+  assert.ok(!timeBody.innerHTML.includes('rt-time'),'detailViewHtml omits rt-time when started is missing');
+
+  const css=await readFile(new URL('./mc_route.css',import.meta.url),'utf8');
+  assert.match(css,/\.rt-time\b/,'mc_route.css contains .rt-time rule');
+}
+
+// Phase 6b: filter toolbar, collapsible Next Run, slide-over detail.
+{
+  const rows=R.runRows({runs:[
+    {run:'r-live',status:'running',request:'build ui',live:true},
+    {run:'r-ok',status:'applied',request:'fix guard'},
+    {run:'r-bad',status:'failed',request:'broken test'},
+  ]});
+  assert.equal(R.filterRuns(rows,{}).length,3,'no filter keeps all');
+  assert.deepEqual(R.filterRuns(rows,{status:'live'}).map(r=>r.run),['r-live']);
+  assert.deepEqual(R.filterRuns(rows,{status:'ok'}).map(r=>r.run),['r-ok']);
+  assert.deepEqual(R.filterRuns(rows,{status:'fail'}).map(r=>r.run),['r-bad']);
+  assert.deepEqual(R.filterRuns(rows,{q:'GUARD'}).map(r=>r.run),['r-ok'],'text filter is case-insensitive');
+  const b={innerHTML:'',addEventListener(){}};
+  R.render(b,{runs:[{run:'r-ok',status:'applied',request:'fix guard'}]},()=>Promise.resolve({}));
+  assert.ok(b.innerHTML.includes('rt-filter-q')&&b.innerHTML.includes('data-filter="live"'),'list has filter toolbar');
+  const css=await readFile(new URL('./mc_route.css',import.meta.url),'utf8');
+  assert.match(css,/\.rt-detail-slot:has\(\.rt-back\)\{position:fixed/,'detail is a right slide-over');
+  assert.match(css,/\.rt-next-toggle/,'next run toggle styled');
 }

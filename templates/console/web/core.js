@@ -164,28 +164,12 @@ export function createHud(host){
     g.globalAlpha=.6+.4*pulse;g.fillStyle=stateColor;g.beginPath();g.arc(28,71,4,0,Math.PI*2);g.fill();text(state,38,75,stateColor,12,'left',.95);
     text(`TOOLS/MIN ${Math.round(tools)}`,234,75,C,10,'right',.75);
     const bw=210;for(let i=0;i<bw;i+=3){const v=hash(i+Math.floor(t*(2+busy*10)))*(.25+busy);g.globalAlpha=.5;g.fillStyle=C;g.fillRect(24+i,94-v*10,2,v*10);}
-    // Top right: agent roster.
-    const rx=w-244;frame(rx,12,230,26+HUD_ROLES.length*16,'AGENTS');
-    HUD_ROLES.forEach((role,i)=>{const at=seen.get(role),age=at==null?Infinity:(now-at)/1000,col=HUD_HEX[role],y=42+i*16;
-      const st=age<10?'ACTIVE':age<120?'RECENT':'STANDBY';text(role.toUpperCase(),rx+10,y,col,10,'left',st==='STANDBY'?.4:.95);
-      text(st,rx+220,y,col,10,'right',st==='ACTIVE'?.6+.4*pulse:st==='RECENT'?.7:.35);g.globalAlpha=st==='ACTIVE'?.8:.25;g.fillStyle=col;g.fillRect(rx+90,y-6,st==='ACTIVE'?60+40*hash(i+Math.floor(t*6)):st==='RECENT'?40:12,3);});
-    // Right, under the roster: context, usage limits and GPU as bars (the old centre gauge ring).
-    const gs=hudGauges(tele),gy=146,fit=Math.max(0,Math.floor((h-148-12-gy-26)/20)),list=gs.slice(0,fit);
-    if(list.length){frame(rx,gy,230,22+list.length*20,'LIMITS');list.forEach(([label,p,value,tone],i)=>{const old=shown.get(label)??0,cur=p==null?null:old+(p-old)*.08;if(cur!=null)shown.set(label,cur);
-      const col=TONE[tone]||C;g.globalAlpha=1;bar(rx+10,gy+32+i*20,210,cur,col,label,value);});}
+    // Phase 5: AGENTS / LIMITS / SYSTEM overlays removed; the console rail and panes carry them. Kept: identity pill, event log.
     // Bottom left: event log, typed in.
     const ly=h-28-9*15;frame(14,ly-18,Math.min(420,w*.42),9*15+30,'EVENT LOG');
     if(!log.length)text('awaiting activity'+'.'.repeat(1+Math.floor(t*2)%3),24,ly+10,C,10,'left',.5);
     log.forEach((e,i)=>{const s=`${e.clock} ${e.role.toUpperCase().padEnd(9)} ${String(e.kind).toUpperCase().padEnd(8)} ${e.n>1?'x'+e.n+' ':''}${e.name}`;
       text(s.slice(0,Math.floor((now-e.at)/8)).slice(0,58),24,ly+10+i*15,HUD_HEX[e.role],10,'left',Math.max(.25,1-i*.09));});
-    // Bottom right: system bars and a tools-per-minute trace.
-    const sx=w-244,sy=h-148;frame(sx,sy,230,136,'SYSTEM');const gpu=tele.gpu||{};
-    bar(sx+10,sy+32,210,gpu.percent,C,'GPU',gpu.percent==null?'-':Math.round(gpu.percent)+'%');
-    bar(sx+10,sy+52,210,tele.vram,C,'VRAM',tele.vram==null?'-':Math.round(tele.vram)+'%');
-    bar(sx+10,sy+72,210,tele.cpu,C,'CPU',tele.cpu==null?'-':Math.round(tele.cpu)+'%');
-    bar(sx+10,sy+92,210,tele.ram,C,'RAM',tele.ram==null?'-':Math.round(tele.ram)+'%');
-    const top=Math.max(10,...rate);g.globalAlpha=.85;g.strokeStyle='#65f0a0';g.lineWidth=1.2;g.beginPath();
-    rate.forEach((v,i)=>{const x=sx+10+i*210/90,y=sy+128-v/top*22;i?g.lineTo(x,y):g.moveTo(x,y);});g.stroke();
   }
   return{canvas,resize,draw,events,setRate(v){tools=Number.isFinite(v)?v:0;},setTelemetry(v){tele=v||{};},remove(){canvas.remove();}};
 }

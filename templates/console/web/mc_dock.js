@@ -13,6 +13,8 @@ const TILE_LOOK=Object.freeze({
   codex:Object.freeze({glyph:'⌘',c1:'#5ee7ff',c2:'#7dffa8',logo:'vendor/icons/openai.png'}),
   explorer:Object.freeze({glyph:'⌕',c1:'#7dffa8',c2:'#ffc35e'}),
   worker:Object.freeze({glyph:'⚒',c1:'#a07bff',c2:'#5ee7ff'}),
+  queue:Object.freeze({glyph:'▦',c1:'#7dffa8',c2:'#ff5fb8'}),
+  gpu:Object.freeze({glyph:'▦',c1:'#7dffa8',c2:'#ff5fb8'}),
   tester:Object.freeze({glyph:'✓',c1:'#ff5fb8',c2:'#ffc35e'}),
   planner:Object.freeze({glyph:'✦',c1:'#ffc35e',c2:'#a07bff'}),
 });
@@ -87,6 +89,8 @@ function sourceState(state){
 // Merge HX.logSources() and tmux windows into dock tiles: Logs first, every source next (merged by name
 // with any matching tmux window, case-insensitive), then unmatched windows of a known role only
 // (DOCK_WINDOWS): a leftover window such as 'unsticker' or a shell gets no tile (owner 2026-11-21).
+// The machine-wide GPU and CPU queue is the Queue pane (mc_queue.js), not a dock tile, so the
+// 'queue' and 'gpu' windows are not docked; their TILE_LOOK entries stay (owner 2026-12-16).
 export const DOCK_WINDOWS=['explorer','worker','tester','planner','codex'];
 export function dockTiles({sources=[],windows=[]}={}){
   const srcs=Array.isArray(sources)?sources.filter(s=>s&&typeof s==='object'&&s.name!=null):[];
@@ -203,6 +207,13 @@ export function mount(HX){
     }catch(e){console.warn('mc_dock',e);}
     return false;
   };
+  // '?' button at the footer's right edge: opens #help through the same key path as the keyboard shortcut.
+  if(!doc.getElementById('help-btn')&&connEl&&connEl.parentNode){
+    const hb=doc.createElement('button');hb.id='help-btn';hb.type='button';hb.className='help-btn';hb.textContent='?';
+    hb.title='Keyboard help';hb.setAttribute('aria-label','Keyboard help');
+    hb.addEventListener('click',()=>{try{doc.body.dispatchEvent(new KeyboardEvent('keydown',{key:'?',bubbles:true}));}catch(e){console.warn('mc_dock',e);}});
+    connEl.parentNode.appendChild(hb);
+  }
   dock.setAttribute('role','navigation');
   dock.setAttribute('aria-label','Dock');
   if(connEl){

@@ -357,7 +357,11 @@ class ClaudeResetTests(unittest.TestCase):
         self.assertEqual(b.claude_reset_epoch('12am (UTC)', as_of + 60), as_of + 86400)
         # A date already past rolls into the next year.
         self.assertGreater(b.claude_reset_epoch('Dec 1, 1pm (UTC)', as_of + 60 * 86400), as_of + 300 * 86400)
-        for bad in ('', None, 'soon', '3am (No/Such_Zone)'):
+        # Claude Code 2.1.347 adds a progress note after the zone.
+        self.assertEqual(b.claude_reset_epoch('3am (UTC) · 1h 14m of 5h', as_of), as_of + 3 * 3600)
+        self.assertEqual(b.claude_reset_epoch('Jan 2, 3:59am (UTC) · day 5 of 7', as_of),
+                         as_of + 86400 + 3 * 3600 + 59 * 60)
+        for bad in ('', None, 'soon', '3am (No/Such_Zone)', '3am (UTC) later'):
             self.assertIsNone(b.claude_reset_epoch(bad, as_of))
 
 
@@ -1448,6 +1452,29 @@ class ScoutTests(unittest.TestCase):
         self.assertEqual(restored.guards[self.pid]['ticket']['status'], 'filed')
         self.assertTrue(restored.blocked(self.pid))
 
+    def test_report_in_harness_repo_and_stdout_refusal(self):
+        worker = self.seed()
+        worker.guard(self.pid, 'review', 'broken')
+        home = mock.Mock(returncode=1, stdout='this is the harness repo: fix it here\n', stderr='harness-bug: tested: not run\n')
+        with mock.patch.object(b.subprocess, 'run', return_value=home):
+            self.real_report(worker, self.pid)
+        ticket = worker.guards[self.pid]['ticket']
+        self.assertIsNone(ticket['error'])
+        self.assertIn('harness repo', ticket['status'])
+        worker.guards[self.pid]['ticket'] = dict(status='pending', id=None, error=None)
+        refused = mock.Mock(returncode=1, stdout='harness-bug: harness repo not found\n', stderr='harness-bug: tested: not run\n')
+        with mock.patch.object(b.subprocess, 'run', return_value=refused):
+            self.real_report(worker, self.pid)
+        self.assertIn('harness repo not found', worker.guards[self.pid]['ticket']['error'])
+
+    def test_stale_scan_guard_dropped_when_failure_cleared(self):
+        worker = self.seed()
+        worker.guard('scan', 'scout', 'Step failed (URLError)')
+        self.assertTrue(worker.blocked('scan'))
+        worker._reconcile_failures = True
+        worker.flush_log()
+        self.assertFalse(worker.blocked('scan'))
+
     def test_planner_late_success_ignored_after_dismiss(self):
         worker = self.seed()
         entered, release = threading.Event(), threading.Event()
@@ -1818,6 +1845,81 @@ class ScoutTests(unittest.TestCase):
         self.assertEqual(reply['current']['id'], self.pid)
         self.assertIsNone(reply['current']['owner']['decision'])
         self.assertNotIn('error', self.request('scoutdecision', proposal=self.pid, decision='dismissed', revision=1))
+
+    def test_scoutdecision_dismissed_calls_proposer_inbox_dismiss(self):
+        worker = self.seed()
+        root = os.path.realpath(self.roots['A'])
+        inbox = mock.Mock()
+        with mock.patch.dict(b.sys.modules, {'proposer_inbox': inbox}):
+            # decide() fails: no dismiss.
+            self.assertIn('error', self.request('scoutdecision', proposal=self.pid, decision='dismissed', revision=0))
+            inbox.dismiss.assert_not_called()
+            reply = self.request('scoutdecision', proposal=self.pid, decision='dismissed', revision=1)
+            inbox.dismiss.assert_called_once_with(root, self.pid)
+            self.assertEqual(reply['revision'], 2)
+            self.assertEqual(reply['proposal']['id'], self.pid)
+            self.assertEqual(reply['proposal']['owner']['decision'], 'dismissed')
+            # A dismiss that raises still yields the normal reply and is only logged.
+            other = 'b' * 32
+            self.seed(proposal_id=other)
+            inbox.dismiss.reset_mock()
+            inbox.dismiss.side_effect = RuntimeError('inbox broken')
+            reply = self.request('scoutdecision', proposal=other, decision='dismissed', revision=2)
+            inbox.dismiss.assert_called_once_with(root, other)
+            self.assertEqual(sorted(reply), ['proposal', 'revision'])
+            self.assertEqual(reply['revision'], 3)
+            self.assertEqual(reply['proposal']['owner']['decision'], 'dismissed')
+            self.assertTrue(any(row['id'] == other and 'inbox broken' in row['detail'] for row in worker.scout.rows))
+            # Another decision never dismisses.
+            third = 'c' * 32
+            self.seed(proposal_id=third)
+            inbox.dismiss.reset_mock()
+            with mock.patch.object(worker, 'start_planner'):
+                self.assertNotIn('error', self.request('scoutdecision', proposal=third, decision='agreed', revision=3))
+            inbox.dismiss.assert_not_called()
+
+    def test_tracked_step_runs_review_through_yield_lease(self):
+        class PhaseScout(self.StubScout):
+            def __init__(self, root):
+                super().__init__(root)
+                self.phases = []
+
+            def step(self, phase=None):
+                self.phases.append(phase)
+                return dict(state='idle')
+
+        scout_file = os.path.join(self.temp.name, 'code_scout.py')
+        module = mock.Mock(Scout=PhaseScout)
+        module.__file__ = scout_file
+        root = self.roots['A']
+        worker = b.ScoutWorker(root, module)
+        worker.scout.items[self.pid] = dict(id=self.pid, status='candidate', owner=dict(decision=None))
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = ('noise\n{"state": "reviewed", "detail": "1 reviewed"}\n', '')
+        with mock.patch.object(b.subprocess, 'Popen', return_value=proc) as popen:
+            result = worker.scout.step()
+        popen.assert_called_once()
+        argv = popen.call_args.args[0]
+        for word in ('gpu', 'run', '--yield'):
+            self.assertIn(word, argv)
+        self.assertEqual(argv[argv.index('--phase') + 1], 'review')
+        self.assertIn(scout_file, argv)
+        self.assertEqual(popen.call_args.kwargs['cwd'], root)
+        proc.communicate.assert_called_once_with(timeout=3600)
+        self.assertEqual(result, dict(state='reviewed', detail='1 reviewed'))
+        self.assertEqual(worker.scout.phases, ['scout'])
+        self.assertIsNone(worker._review_proc)
+        self.assertEqual(worker.last['state'], 'reviewed')
+        # A failed child gives an error result; Stop terminates a running child.
+        proc.returncode, proc.communicate.return_value = 3, ('', '\nboom\nmore\n')
+        with mock.patch.object(b.subprocess, 'Popen', return_value=proc):
+            self.assertEqual(worker.scout.step(), dict(state='error', detail='boom'))
+        self.assertEqual(worker.scout.phases, ['scout', 'scout'])
+        worker._review_proc = proc
+        worker._stop_review_child()
+        proc.terminate.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=10)
+        worker._review_proc = None
 
     def test_restart_interrupted_and_bounded_plan(self):
         directory = Path(self.roots['A']) / '.claude/harness/state/code_scout'
@@ -2826,6 +2928,234 @@ class NewProjectTests(unittest.TestCase):
         with mock.patch.object(b, 'tmux', side_effect=[b'claude', 'Claude Code\n❯ ok, wait\n'.encode()]):
             self.assertFalse(b.claude_ready('project'))
 
+    def test_import_no_git_inits_installs_and_keeps_files(self):
+        ext_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(ext_tmp.cleanup)
+        ext = Path(ext_tmp.name) / 'My External App'
+        ext.mkdir()
+        (ext / 'README.md').write_text('keep me\n')
+        # Foreign executable hx without .claude/harness/config.json must run install, not ./hx update.
+        (ext / 'hx').write_text('#!/bin/sh\necho foreign\n')
+        (ext / 'hx').chmod(0o755)
+        real_ext = os.path.realpath(str(ext))
+
+        harness_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(harness_tmp.cleanup)
+        cfg_path = Path(harness_tmp.name) / 'config.json'
+        cfg_path.write_text(json.dumps({'source': '/keep/source', 'console': {'other': 42}}))
+
+        def runner(argv, **kwargs):
+            self.calls.append((argv, kwargs))
+            if argv[:2] == ['git', '-C'] and 'rev-parse' in argv:
+                return mock.Mock(returncode=128, stderr=b'not a git repository\n')
+            return mock.Mock(returncode=0)
+
+        self.manager.runner = runner
+        trust_writer = mock.Mock()
+        self.manager.trust_writer = trust_writer
+
+        with mock.patch.object(b, 'HARNESS_DIR', harness_tmp.name):
+            jid = self.manager.submit(dict(mode='import', path=str(ext), name='my-app', request_key='imp1'))['job_id']
+            result = self.wait(jid)
+            self.assertEqual(result['state'], 'done')
+            self.assertEqual(result['session'], 'my-app')
+            self.assertEqual(result['path'], real_ext)
+            self.assertEqual([(s['name'], s['state']) for s in result['steps']],
+                             [('git init', 'done'), ('install', 'done'), ('launch', 'done')])
+            self.assertEqual(self.calls[0][0], ['git', '-C', real_ext, 'rev-parse', '--is-inside-work-tree'])
+            self.assertEqual(self.calls[1][0], ['git', 'init', '-q'])
+            self.assertEqual(self.calls[2][0], [b.sys.executable, '/fake/install.py',
+                                                '--project-dir', real_ext, '--name', 'my-app'])
+            self.assertFalse(any('commit' in argv for argv, _ in self.calls))
+            trust_writer.assert_called_once_with(self.manager.config_path, real_ext)
+            self.assertEqual((ext / 'README.md').read_text(), 'keep me\n')
+            self.assertEqual((ext / 'hx').read_text(), '#!/bin/sh\necho foreign\n')
+            self.assertEqual(json.loads(cfg_path.read_text()),
+                             {'source': '/keep/source', 'console': {'other': 42, 'imported_projects': [real_ext]}})
+
+            # Re-importing adds the path to console.imported_projects only once.
+            jid2 = self.manager.submit(dict(mode='import', path=str(ext), name='my-app', request_key='imp2'))['job_id']
+            self.assertEqual(self.wait(jid2)['state'], 'done')
+            self.assertEqual(json.loads(cfg_path.read_text())['console']['imported_projects'], [real_ext])
+
+            # Failed import keeps the folder, ends with '; folder <absolute path> kept', and is retryable.
+            def failing_runner(argv, **kwargs):
+                if argv[:2] == ['git', '-C'] and 'rev-parse' in argv:
+                    return mock.Mock(returncode=128, stderr=b'')
+                if '/fake/install.py' in argv:
+                    return mock.Mock(returncode=1, stderr=b'boom\n')
+                return mock.Mock(returncode=0)
+
+            self.manager.runner = failing_runner
+            jid_fail = self.manager.submit(dict(mode='import', path=str(ext), name='my-app', request_key='imp-fail'))['job_id']
+            failed = self.wait(jid_fail)
+            self.assertEqual(failed['state'], 'failed')
+            self.assertTrue(failed['error'].endswith('; folder %s kept' % real_ext), failed['error'])
+            self.assertTrue(failed['retryable'])
+            self.assertEqual((ext / 'README.md').read_text(), 'keep me\n')
+
+        # Default remember writer never raises even when HARNESS_DIR is missing.
+        with mock.patch.object(b, 'HARNESS_DIR', str(Path(harness_tmp.name) / 'no-such-dir')):
+            self.manager.remember(real_ext)
+
+    def test_import_inside_repo_skips_git_init(self):
+        ext_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(ext_tmp.cleanup)
+        sub = Path(ext_tmp.name) / 'repo' / 'sub'
+        sub.mkdir(parents=True)
+        managed = Path(ext_tmp.name) / 'repo' / 'managed'
+        managed.mkdir(parents=True)
+        (managed / 'hx').write_text('#!/bin/sh\n')
+        (managed / 'hx').chmod(0o755)
+        (managed / '.claude' / 'harness').mkdir(parents=True)
+        (managed / '.claude' / 'harness' / 'config.json').write_text('{}')
+
+        remember = mock.Mock()
+        self.manager = b.NewProjects(home=self.tmp.name, runner=self.runner, ready=lambda s: True,
+                                     config_path=str(Path(self.tmp.name) / 'claude.json'), remember=remember)
+
+        real_sub = os.path.realpath(str(sub))
+        jid1 = self.manager.submit(dict(mode='import', path=str(sub), name='sub', request_key='sub'))['job_id']
+        res1 = self.wait(jid1)
+        self.assertEqual(res1['state'], 'done')
+        self.assertEqual([(s['name'], s['state']) for s in res1['steps']], [('install', 'done'), ('launch', 'done')])
+        self.assertEqual(self.calls[0][0], ['git', '-C', real_sub, 'rev-parse', '--is-inside-work-tree'])
+        self.assertEqual(self.calls[1][0], [b.sys.executable, '/fake/install.py',
+                                            '--project-dir', real_sub, '--name', 'sub'])
+        self.assertFalse(any(argv[:2] == ['git', 'init'] for argv, _ in self.calls))
+        remember.assert_called_once_with(real_sub)
+
+        self.calls.clear()
+        real_managed = os.path.realpath(str(managed))
+        jid2 = self.manager.submit(dict(mode='import', path=str(managed), name='managed', request_key='managed'))['job_id']
+        res2 = self.wait(jid2)
+        self.assertEqual(res2['state'], 'done')
+        self.assertEqual([(s['name'], s['state']) for s in res2['steps']], [('update', 'done'), ('launch', 'done')])
+        self.assertEqual(self.calls[0][0], ['git', '-C', real_managed, 'rev-parse', '--is-inside-work-tree'])
+        self.assertEqual(self.calls[1][0], ['./hx', 'update'])
+        remember.assert_any_call(real_managed)
+
+    def test_import_windows_path_converted(self):
+        with mock.patch.object(b.os.path, 'isdir', return_value=True):
+            self.assertEqual(b.import_target(r'E:\Code\My App', self.manager.home, [self.manager.home], '/fake'),
+                             '/mnt/e/Code/My App')
+            self.assertEqual(b.import_target('X:/a/b', self.manager.home, [self.manager.home], '/fake'),
+                             '/mnt/x/a/b')
+
+            remember = mock.Mock()
+            self.manager = b.NewProjects(home=self.tmp.name, runner=self.runner, ready=lambda s: True,
+                                         config_path=str(Path(self.tmp.name) / 'claude.json'), remember=remember)
+            jid = self.manager.submit(dict(mode='import', path=r'E:\Code\App', name='App', request_key='win'))['job_id']
+            res = self.wait(jid)
+            self.assertEqual(res['state'], 'done')
+            self.assertEqual(res['path'], '/mnt/e/Code/App')
+            self.assertEqual(self.calls[1][0], [b.sys.executable, '/fake/install.py',
+                                                '--project-dir', '/mnt/e/Code/App', '--name', 'App'])
+            remember.assert_called_once_with('/mnt/e/Code/App')
+
+        tilde_dir = Path(self.tmp.name) / 'tilde_proj'
+        tilde_dir.mkdir()
+        self.assertEqual(b.import_target('~/tilde_proj', self.manager.home, [self.manager.home], '/fake'),
+                         os.path.realpath(str(tilde_dir)))
+
+    def test_import_refused_paths_name_the_rule(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        plain = Path(scratch.name) / 'plain.txt'
+        plain.write_text('x')
+        src = Path(scratch.name) / 'harness_src'
+        src.mkdir()
+        nested_root = Path(self.tmp.name) / 'work' / 'projects'
+        nested_root.mkdir(parents=True)
+        roots = [self.manager.home, str(nested_root)]
+
+        cases = [
+            (None, 'string'),
+            (123, 'string'),
+            ('', 'empty'),
+            ('/tmp/bad\x00path', 'NUL'),
+            ('relative/path', 'relative'),
+            ('C:relative', 'relative'),
+            (str(Path(scratch.name) / 'missing'), 'directory'),
+            (str(plain), 'directory'),
+            ('/', 'filesystem root'),
+            (self.manager.home, 'home'),
+            ('~', 'home'),
+            ('/mnt/c', 'drive mount root'),
+            ('C:\\', 'drive mount root'),
+            ('D:/', 'drive mount root'),
+            ('C:\\Windows', 'Windows'),
+            ('c:\\windows\\System32', 'Windows'),
+            ('C:\\Program Files', 'Windows'),
+            ('/mnt/d/program files (x86)/Tool', 'Windows'),
+            ('C:\\ProgramData\\Cache', 'Windows'),
+            ('/proc', 'system directory /proc'),
+            ('/proc/1', 'system directory /proc'),
+            ('/sys', 'system directory /sys'),
+            ('/dev', 'system directory /dev'),
+            ('/etc', 'system directory /etc'),
+            ('/usr/local', 'system directory /usr'),
+            (str(nested_root), 'project root'),
+            (str(nested_root.parent), 'project root'),
+            (str(src), 'harness source'),
+        ]
+        for raw, pattern in cases:
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    b.import_target(raw, self.manager.home, roots, str(src))
+
+        good = Path(scratch.name) / 'good'
+        good.mkdir()
+        for bad_name in ('bad name', '../escape', '', None):
+            with self.assertRaisesRegex(ValueError, 'invalid project name'):
+                self.manager.submit(dict(mode='import', path=str(good), name=bad_name,
+                                         request_key='bad-%r' % (bad_name,)))
+        with mock.patch.object(b, 'tmux_has_session', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'a session named taken is already running'):
+                self.manager.submit(dict(mode='import', path=str(good), name='taken', request_key='taken'))
+
+    def test_import_does_not_loosen_new_clone_open(self):
+        ext_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(ext_tmp.cleanup)
+        ext = Path(ext_tmp.name) / 'My Ext.App'
+        ext.mkdir()
+        (ext / 'hx').write_text('#!/bin/sh\n')
+        (ext / 'hx').chmod(0o755)
+        missing = str(Path(ext_tmp.name) / 'gone')
+        real_ext = os.path.realpath(str(ext))
+
+        harness_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(harness_tmp.cleanup)
+        cfg_path = Path(harness_tmp.name) / 'config.json'
+        cfg_data = {'console': {'project_roots': ['~', str(ext_tmp.name)],
+                                'imported_projects': [str(ext), missing]}}
+        cfg_path.write_text(json.dumps(cfg_data))
+
+        with mock.patch.object(b, 'console_config', side_effect=lambda: json.loads(cfg_path.read_text())['console']):
+            with self.assertRaisesRegex(ValueError, 'unknown project root_id'):
+                self.manager.submit(dict(mode='new', root_id='r1', name='fresh', request_key='new-out'))
+            with self.assertRaisesRegex(ValueError, 'unknown project root_id'):
+                self.manager.submit(dict(mode='clone', root_id='r1', name='fresh',
+                                         url='https://example.test/repo', request_key='clone-out'))
+
+            listing = self.manager.listing()
+            self.assertEqual(listing['folders'], [])
+            self.assertEqual(listing['imported'], [dict(name='My-Ext-App', path=real_ext, session=None)])
+            self.assertNotIn('id', listing['imported'][0])
+            # Missing imported path was skipped and config.json was not rewritten.
+            self.assertEqual(json.loads(cfg_path.read_text()), cfg_data)
+
+            with self.assertRaisesRegex(ValueError, 'folder scan expired'):
+                self.manager.submit(dict(mode='open', scan_id=listing['scan_id'],
+                                         folder_id='nonexistent', request_key='open-bad'))
+            with self.assertRaisesRegex(ValueError, 'folder scan expired'):
+                self.manager.submit(dict(mode='open', scan_id=listing['scan_id'],
+                                         path=str(ext), request_key='open-no-id'))
+
+        with mock.patch.object(b, 'console_config', return_value={'project_roots': [str(ext_tmp.name)]}):
+            with self.assertRaisesRegex(ValueError, 'unknown project root_id'):
+                self.manager.submit(dict(mode='new', name='fresh', request_key='new-only-out'))
+
 
 class ProjectActionsTests(unittest.TestCase):
     def setUp(self):
@@ -3348,6 +3678,28 @@ class UnknownTelemetryTests(unittest.TestCase):
         self.assertIsNone(snap['max'])
         self.assertIsNone(snap['queue'])
 
+    def test_codex_limits_read_windows_home_newest_wins(self):
+        # Owner bug 2026-12-18: the Windows Codex logged 100% week; the console showed WSL's older 41%.
+        wsl = os.path.expanduser('~/.codex')
+        win_root = os.path.join(self.tmp.name, 'win_users')
+        win_home = os.path.join(win_root, 'U', '.codex')
+        self._reset_codex_cache()
+        self._write_codex_log(win_home, {
+            'timestamp': '2099-01-02T00:00:00Z',
+            'payload': {'rate_limits': {'primary': {'used_percent': 100.0, 'window_minutes': 10080}}}
+        }, mtime=4102531200.0)
+        env = {k: v for k, v in os.environ.items() if k != 'CODEX_HOME'}
+        env['HX_CODEX_WIN_GLOB'] = os.path.join(win_root, '*', '.codex')
+        with mock.patch.dict(os.environ, env, clear=True):
+            res = b.codex_limits(now=4102531200.0)
+        self.assertIsNotNone(res, wsl)
+        self.assertEqual(res['primary']['used_percent'], 100.0)
+        self._reset_codex_cache()
+        with mock.patch.dict(os.environ, {'CODEX_HOME': os.path.join(self.tmp.name, 'empty_cx'),
+                                          'HX_CODEX_WIN_GLOB': os.path.join(win_root, '*', '.codex')}):
+            self.assertIsNone(b.codex_limits(now=4102531200.0))  # CODEX_HOME set: Windows homes not read
+        self._reset_codex_cache()
+
     def test_unknown_null_source_is_none(self):
         from types import SimpleNamespace
         ts_str = '2026-11-23T00:00:00Z'
@@ -3485,6 +3837,17 @@ class UnknownTelemetryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'HARNESS_CLAUDE_QUOTA_CACHE': claude_path}):
             self.assertEqual(b.claude_usage(now=1900.0)['windows'][0]['used_percent'], 42)
             self.assertIsNone(b.claude_usage(now=1901.0)['windows'][0]['used_percent'])
+            # A failed capture saves an empty panel over the good one: the last good reading stays shown,
+            # still aged by its own as_of (Claude week shown black).
+            with open(claude_path, 'w', encoding='utf-8') as f:
+                json.dump(dict(ts=1800.0, panel_text=''), f)
+            kept = b.claude_usage(now=1850.0)
+            self.assertEqual((kept['as_of'], kept['windows'][0]['used_percent']), (1000.0, 42))
+            self.assertIsNone(b.claude_usage(now=1901.0)['windows'][0]['used_percent'])
+            # Past its reset (3am UTC = 10800) a window has started again: 0, not the pre-reset 100%.
+            self._write_claude_cache(claude_path, ts=10500.0, pct=100)
+            self.assertEqual(b.claude_usage(now=10799.0)['windows'][0]['used_percent'], 100)
+            self.assertEqual(b.claude_usage(now=10800.0)['windows'][0]['used_percent'], 0)
 
         ts_str = '2026-11-23T00:00:00Z'
         ts = b._parse_source_ts(ts_str)
@@ -3546,6 +3909,17 @@ class UnknownTelemetryTests(unittest.TestCase):
         os.utime(plan_path, (1000.0, 1000.0))
         self.assertEqual(b.gemini_plan_reply(plan_path, now=1010.0)['rows'][0]['used'], 0.0)
 
+        promo = os.path.join(self.tmp.name, 'claude_promo.json')
+        panel = ('  Current session · 2x\n    \u258c      0% used\n\n  Current week (all models) · Up to 2x\n'
+                 '    \u2588\u2588\u2588   22% used\n  Resets Dec 25, 4am (America/Los_Angeles) · day 5 of 7\n\n'
+                 '  Current week (Fable)\n    \u2588   13% used\n  Resets Dec 25, 4am (America/Los_Angeles)\n')
+        with open(promo, 'w', encoding='utf-8') as f:
+            json.dump(dict(ts=1000.0, panel_text=panel), f)
+        with mock.patch.dict(os.environ, {'HARNESS_CLAUDE_QUOTA_CACHE': promo}):
+            rows = {w['name']: w for w in b.claude_usage(now=1010.0)['windows']}
+        self.assertEqual(rows['Current session']['used_percent'], 0)
+        self.assertEqual(rows['This week']['used_percent'], 22)
+        self.assertEqual(rows['Fable']['used_percent'], 13)
         claude_path = os.path.join(self.tmp.name, 'claude_zero.json')
         self._write_claude_cache(claude_path, ts=1000.0, pct=0)
         with mock.patch.dict(os.environ, {'HARNESS_CLAUDE_QUOTA_CACHE': claude_path}):
@@ -3949,6 +4323,10 @@ class RouteRunsReplyTests(unittest.TestCase):
                 json.dump(report, f)
         return d
 
+    @staticmethod
+    def started_of(name):
+        return int(time.mktime(time.strptime('-'.join(name.split('-')[:2]), '%Y%m%d-%H%M%S')))
+
     def row(self, name, report=None, raw=None):
         self.make(name, report, raw)
         [row] = b.routeruns_reply()['runs']
@@ -3978,7 +4356,8 @@ class RouteRunsReplyTests(unittest.TestCase):
         self.assertEqual([r['run'] for r in b.routeruns_reply()['runs']], ['20261101-120000-1'])
 
     def test_unreadable_rows(self):
-        default = dict(status='unreadable', live=False, request=None, applied=None, lane=None, tag=None, slices=0, attempts=0, tokens=0, error=None)
+        default = dict(status='unreadable', live=False, request=None, applied=None, lane=None, tag=None, slices=0, attempts=0, tokens=0, error=None,
+                       started=self.started_of('20261101-120000-1'), ended=None)
         self.make('20261101-120000-1', raw=b'{not json')
         self.make('20261101-120000-2', raw=b'[1, 2]')
         self.make('20261101-120000-3')
@@ -3993,7 +4372,7 @@ class RouteRunsReplyTests(unittest.TestCase):
             'status': 'done', 'request': 'x' * 5000, 'applied': True,
             'decision': {'lane': 'fast', 'tag': 'edit'},
             'slices': [{'attempts': 2}, {'attempts': 3}, 'junk'], 'report': {'tokens_by_provider': {'a': 10, 'b': 5}}})
-        self.assertEqual(set(r), {'run', 'status', 'live', 'request', 'applied', 'lane', 'tag', 'slices', 'attempts', 'tokens', 'error'})
+        self.assertEqual(set(r), {'run', 'status', 'live', 'request', 'applied', 'lane', 'tag', 'slices', 'attempts', 'tokens', 'error', 'started', 'ended'})
         self.assertIs(r['live'], False)
         self.assertEqual(len(r['request']), 160)
         self.assertEqual((r['status'], r['applied'], r['lane'], r['tag']), ('done', True, 'fast', 'edit'))
@@ -4004,7 +4383,8 @@ class RouteRunsReplyTests(unittest.TestCase):
             'status': 5, 'request': ['x'], 'applied': 1, 'decision': 'fast', 'slices': {'a': 1},
             'report': {'tokens_by_provider': [1, 2]}, 'error': 7, 'errors': 'oops'})
         self.assertEqual(r, dict(run='20261101-120000-1', status=None, live=False, request=None, applied=None, lane=None, tag=None,
-                                 slices=0, attempts=0, tokens=0, error=None))
+                                 slices=0, attempts=0, tokens=0, error=None, started=self.started_of('20261101-120000-1'),
+                                 ended=int(os.path.getmtime(os.path.join(self.runs, '20261101-120000-1', 'report.json')))))
         shutil.rmtree(self.runs)
         r = self.row('20261101-120000-1', {'decision': {'lane': 1, 'tag': None}, 'slices': [{'attempts': '3'}, None],
                                            'report': 'x', 'applied': False})
@@ -4053,7 +4433,8 @@ class RouteRunsReplyTests(unittest.TestCase):
         self.assertLess(line.index("'branches'"), line.index("'routeruns'"))
 
     routerun_keys = {'run', 'status', 'live', 'request_text', 'applied', 'error', 'decision', 'plan_slices',
-                     'slices', 'calls', 'verdicts', 'tokens_by_provider', 'fallback', 'picks', 'evidence'}
+                     'slices', 'calls', 'verdicts', 'tokens_by_provider', 'fallback', 'picks', 'evidence', 'started', 'ended',
+                     'events'}
 
     def test_routerun_detail_and_evidence(self):
         run = '20261101-120000-1'
@@ -4110,6 +4491,102 @@ class RouteRunsReplyTests(unittest.TestCase):
         expected = b.routerun_reply(run)
         self.assertEqual(b.feed_reply('routerun', {'run': run}), expected)
 
+    def test_routerun_reply_events_tail(self):
+        run = '20261101-120000-1'
+        with tempfile.TemporaryDirectory() as scratch:
+            root = os.path.realpath(scratch)
+            d = os.path.join(root, '.claude', 'harness', 'state', 'route', 'runs', run)
+            os.makedirs(d)
+            with open(os.path.join(d, 'report.json'), 'w') as f:
+                json.dump({'status': 'done'}, f)
+            with open(os.path.join(d, 'events.jsonl'), 'w', encoding='utf-8') as f:
+                for seq in range(1, 251):
+                    f.write(json.dumps({'v': 1, 'seq': seq, 'ts': 1700000000.5 + seq, 'run': run, 'type': 'attempt'}) + '\n')
+            with mock.patch.object(b, 'PROJECT', root):
+                reply = b.routerun_reply(run)
+        self.assertEqual(len(reply['events']), 200)
+        self.assertEqual([e['seq'] for e in reply['events']], list(range(51, 251)))
+        self.assertEqual(reply['events'][0], {'v': 1, 'seq': 51, 'ts': 1700000051.5, 'run': run, 'type': 'attempt'})
+
+    def test_routerun_reply_events_missing_file(self):
+        run = '20261101-120000-1'
+        with tempfile.TemporaryDirectory() as scratch:
+            root = os.path.realpath(scratch)
+            d = os.path.join(root, '.claude', 'harness', 'state', 'route', 'runs', run)
+            os.makedirs(d)
+            with open(os.path.join(d, 'report.json'), 'w') as f:
+                json.dump({'status': 'done'}, f)
+            self.assertFalse(os.path.exists(os.path.join(d, 'events.jsonl')))
+            with mock.patch.object(b, 'PROJECT', root):
+                reply = b.routerun_reply(run)
+        self.assertEqual(reply['events'], [])
+
+    def test_routerun_reply_events_bad_lines_skipped(self):
+        run = '20261101-120000-1'
+        with tempfile.TemporaryDirectory() as scratch:
+            root = os.path.realpath(scratch)
+            d = os.path.join(root, '.claude', 'harness', 'state', 'route', 'runs', run)
+            os.makedirs(d)
+            with open(os.path.join(d, 'report.json'), 'w') as f:
+                json.dump({'status': 'done'}, f)
+            lines = [
+                json.dumps({'v': 1, 'seq': 1, 'ts': 1.5, 'run': run, 'type': 'start', 'ok': True}),
+                '{not json',
+                json.dumps([1, 2, 3]),
+                '',
+                json.dumps({'v': 1, 'seq': 2, 'ts': True, 'run': run, 'type': 'diag', 'text': 'x' * 5000}),
+            ]
+            with open(os.path.join(d, 'events.jsonl'), 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines) + '\n')
+            with mock.patch.object(b, 'PROJECT', root):
+                reply = b.routerun_reply(run)
+        self.assertEqual([e['seq'] for e in reply['events']], [1, 2])
+        self.assertEqual(reply['events'][0], {'v': 1, 'seq': 1, 'ts': 1.5, 'run': run, 'type': 'start', 'ok': True})
+        self.assertEqual(reply['events'][1]['text'], 'x' * 300)
+        self.assertNotIn('ts', reply['events'][1])
+        self.assertEqual(reply['events'][1]['type'], 'diag')
+
+    def test_routerun_reply_events_unicode_separator(self):
+        run = '20261101-120000-1'
+        with tempfile.TemporaryDirectory() as scratch:
+            root = os.path.realpath(scratch)
+            d = os.path.join(root, '.claude', 'harness', 'state', 'route', 'runs', run)
+            os.makedirs(d)
+            with open(os.path.join(d, 'report.json'), 'w') as f:
+                json.dump({'status': 'done'}, f)
+            rec = {'v': 1, 'seq': 1, 'ts': 2.5, 'run': run, 'type': 'diag', 'msg': 'before\u2028after'}
+            with open(os.path.join(d, 'events.jsonl'), 'w', encoding='utf-8') as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+            with mock.patch.object(b, 'PROJECT', root):
+                reply = b.routerun_reply(run)
+        self.assertEqual(len(reply['events']), 1)
+        self.assertEqual(reply['events'][0], rec)
+
+    def test_routerun_reply_events_window_boundary(self):
+        run = '20261101-120000-1'
+        orig_window = b.ROUTERUN_EVENTS_WINDOW
+        with tempfile.TemporaryDirectory() as scratch:
+            root = os.path.realpath(scratch)
+            d = os.path.join(root, '.claude', 'harness', 'state', 'route', 'runs', run)
+            os.makedirs(d)
+            with open(os.path.join(d, 'report.json'), 'w') as f:
+                json.dump({'status': 'done'}, f)
+            rec1 = (json.dumps({'v': 1, 'seq': 1, 'ts': 1.0, 'run': run, 'type': 'start', 'pad': 'a' * 40}) + '\n').encode('utf-8')
+            rec2 = (json.dumps({'v': 1, 'seq': 2, 'ts': 2.0, 'run': run, 'type': 'attempt', 'pad': 'b' * 40}) + '\n').encode('utf-8')
+            rec3 = (json.dumps({'v': 1, 'seq': 3, 'ts': 3.0, 'run': run, 'type': 'done', 'pad': 'c' * 40}) + '\n').encode('utf-8')
+            with open(os.path.join(d, 'events.jsonl'), 'wb') as f:
+                f.write(rec1 + rec2 + rec3)
+            exact_window = len(rec2) + len(rec3)
+            mid_window = len(rec3) + len(rec2) // 2
+            with mock.patch.object(b, 'PROJECT', root):
+                with mock.patch.object(b, 'ROUTERUN_EVENTS_WINDOW', exact_window):
+                    exact_reply = b.routerun_reply(run)
+                with mock.patch.object(b, 'ROUTERUN_EVENTS_WINDOW', mid_window):
+                    mid_reply = b.routerun_reply(run)
+        self.assertEqual(b.ROUTERUN_EVENTS_WINDOW, orig_window)
+        self.assertEqual([e['seq'] for e in exact_reply['events']], [2, 3])
+        self.assertEqual([e['seq'] for e in mid_reply['events']], [3])
+
     def test_live_state_in_routeruns_and_routerun(self):
         done_run = '20261101-120001-101'
         running_run = '20261101-120002-102'
@@ -4136,7 +4613,8 @@ class RouteRunsReplyTests(unittest.TestCase):
                 self.assertIs(rows[running_run]['live'], alive)
                 self.assertEqual(rows[missing_run], dict(
                     run=missing_run, status='starting' if alive else 'unreadable', live=alive,
-                    request=None, applied=None, lane=None, tag=None, slices=0, attempts=0, tokens=0, error=None))
+                    request=None, applied=None, lane=None, tag=None, slices=0, attempts=0, tokens=0, error=None,
+                    started=self.started_of(missing_run), ended=None))
 
                 calls.clear()
                 done_detail = b.routerun_reply(done_run)
@@ -4191,6 +4669,60 @@ class RouteRunsReplyTests(unittest.TestCase):
         self.assertLessEqual(len(reply3['picks']), 20)
         self.assertLessEqual(len(reply3['picks']['applied']), 40)
         self.assertLessEqual(len(json.dumps(reply3['picks']).encode('utf-8')), 8192)
+
+    def test_started_ended_finished_run(self):
+        run = '20261101-093015-7'
+        d = self.make(run, {'status': 'done'})
+        report = os.path.join(d, 'report.json')
+        os.utime(report, (1700000000, 1700000123))
+        expected_started = int(time.mktime(time.strptime('20261101-093015', '%Y%m%d-%H%M%S')))
+        [r] = b.routeruns_reply()['runs']
+        self.assertEqual(r['started'], expected_started)
+        self.assertEqual(r['ended'], int(os.path.getmtime(report)))
+        self.assertEqual(r['ended'], 1700000123)
+
+    def test_started_ended_live_and_running_or_starting(self):
+        live_run = '20261101-120001-201'
+        starting_run = '20261101-120002-202'
+        self.make(live_run, {'status': 'running'})
+        self.make(starting_run)
+        with mock.patch.object(b, '_route_run_alive', lambda name: True):
+            rows = {r['run']: r for r in b.routeruns_reply()['runs']}
+        self.assertIs(rows[live_run]['live'], True)
+        self.assertEqual(rows[live_run]['status'], 'running')
+        self.assertEqual(rows[starting_run]['status'], 'starting')
+        for run in (live_run, starting_run):
+            self.assertIsNone(rows[run]['ended'])
+            self.assertIsInstance(rows[run]['started'], int)
+            self.assertEqual(rows[run]['started'], self.started_of(run))
+        for status in ('running', 'starting'):
+            started, ended = b._run_times(live_run, os.path.join(self.runs, live_run, 'report.json'), False, status)
+            self.assertIsNone(ended)
+            self.assertEqual(started, self.started_of(live_run))
+
+    def test_started_ended_unreadable_report(self):
+        for i, raw in enumerate((b'{not json', b'[1]', b'{"status": "ok\xff"}'), start=1):
+            run = '20261101-120000-%d' % i
+            with self.subTest(raw=raw):
+                d = self.make(run, raw=raw)
+                os.utime(os.path.join(d, 'report.json'), (1700000000, 1700000000))
+                rows = {r['run']: r for r in b.routeruns_reply()['runs']}
+                self.assertEqual(rows[run]['status'], 'unreadable')
+                self.assertIsNone(rows[run]['ended'])
+                self.assertEqual(rows[run]['started'], self.started_of(run))
+                detail = b.routerun_reply(run)
+                self.assertIsNone(detail['ended'])
+
+    def test_routerun_started_ended_finished_run(self):
+        run = '20261102-235959-3'
+        d = self.make(run, {'status': 'done'})
+        report = os.path.join(d, 'report.json')
+        os.utime(report, (1700000000, 1700000456))
+        reply = b.routerun_reply(run)
+        self.assertEqual(reply['started'], int(time.mktime(time.strptime('20261102-235959', '%Y%m%d-%H%M%S'))))
+        self.assertEqual(reply['ended'], int(os.path.getmtime(report)))
+        [row] = b.routeruns_reply()['runs']
+        self.assertEqual((reply['started'], reply['ended']), (row['started'], row['ended']))
 
     def test_route_run_alive_direct(self):
         pid = os.getpid()
@@ -4351,6 +4883,403 @@ class RoutePickReplyTests(unittest.TestCase):
             code, out = b._pick_cli(['show'])
         self.assertNotEqual(code, 0)
         self.assertIn('timed out', out)
+
+
+class Route_ProjectTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = os.path.realpath(self.tmp.name)
+        self.proj_a = os.path.join(root, 'proj_a')
+        self.proj_b = os.path.join(root, 'proj_b')
+        self.run_a = '20261101-120000-1'
+        self.run_b = '20261102-120000-2'
+        for proj, run_id, req in ((self.proj_a, self.run_a, 'from-a'), (self.proj_b, self.run_b, 'from-b')):
+            run_dir = os.path.join(proj, '.claude', 'harness', 'state', 'route', 'runs', run_id)
+            os.makedirs(run_dir)
+            with open(os.path.join(run_dir, 'report.json'), 'w', encoding='utf-8') as f:
+                json.dump({'status': 'done', 'request': req}, f)
+        p_proj = mock.patch.object(b, 'PROJECT', self.proj_a)
+        p_sess = mock.patch.object(
+            b, 'session_project',
+            side_effect=lambda session, fallback=True: self.proj_b if session == 'b' else None,
+        )
+        p_proj.start()
+        p_sess.start()
+        self.addCleanup(p_sess.stop)
+        self.addCleanup(p_proj.stop)
+
+    def test_routeruns_reply_session_project_lists_only_session_runs(self):
+        runs = [r['run'] for r in b.routeruns_reply(session='b')['runs']]
+        self.assertEqual(runs, [self.run_b])
+
+    def test_routeruns_reply_falls_back_to_project(self):
+        self.assertEqual([r['run'] for r in b.routeruns_reply()['runs']], [self.run_a])
+        self.assertEqual([r['run'] for r in b.routeruns_reply(session='zz')['runs']], [self.run_a])
+
+    def test_routerun_reply_session_project_finds_run(self):
+        reply = b.routerun_reply(run=self.run_b, session='b')
+        self.assertEqual(reply['run'], self.run_b)
+        self.assertEqual(reply['request_text'], 'from-b')
+
+    def test_route_project_falls_back_when_session_project_raises(self):
+        with mock.patch.object(b, 'session_project', side_effect=RuntimeError('tmux down')):
+            self.assertEqual(b._route_project('b'), self.proj_a)
+
+    def test_routepick_session_project_default_runner_uses_session_route_run(self):
+        route_run = os.path.join(self.proj_b, '.claude', 'harness', 'route_run.py')
+        os.makedirs(os.path.dirname(route_run), exist_ok=True)
+        with open(route_run, 'w', encoding='utf-8') as f:
+            f.write('')
+        procs = [
+            mock.Mock(returncode=0, stdout='{"rows":["edit"]}', stderr=''),
+            mock.Mock(returncode=0, stdout='null', stderr=''),
+        ]
+        with mock.patch.object(b.subprocess, 'run', side_effect=procs) as run_mock:
+            reply = b.routepick_reply(session='b')
+        self.assertEqual(reply, {'options': {'rows': ['edit']}, 'pending': None})
+        self.assertEqual(run_mock.call_count, 2)
+        for call in run_mock.call_args_list:
+            self.assertIn(route_run, call.args[0])
+            self.assertEqual(call.kwargs['cwd'], self.proj_b)
+
+
+class JarvisIsolateEnvTests(unittest.TestCase):
+    def env_with(self, cfg, base=None):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'config.json'), 'w') as f:
+                json.dump(cfg, f)
+            return b.voice_env(dict(base or {}, CLAUDE_CONFIG_DIR='/x'), harness_dir=d, home=d)
+
+    def test_off_without_key(self):
+        self.assertNotIn('JARVIS_ISOLATE', self.env_with({}))
+
+    def test_offline_cuda_from_config(self):
+        env = self.env_with({'jarvis_isolate': {'mode': 'offline', 'device': 'cuda'}})
+        self.assertEqual((env['JARVIS_ISOLATE'], env['JARVIS_ISOLATE_MODE'], env['JARVIS_ISOLATE_DEVICE']),
+                         ('1', 'offline', 'cuda'))
+
+    def test_true_uses_defaults_and_env_wins(self):
+        env = self.env_with({'jarvis_isolate': True})
+        self.assertEqual(env['JARVIS_ISOLATE'], '1')
+        self.assertNotIn('JARVIS_ISOLATE_MODE', env)
+        env = self.env_with({'jarvis_isolate': {'mode': 'offline'}}, {'JARVIS_ISOLATE': '0'})
+        self.assertEqual(env['JARVIS_ISOLATE'], '0')
+        self.assertNotIn('JARVIS_ISOLATE_MODE', env)
+
+
+class InventoryParkedTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(self.tmp.name, 'project')
+        os.makedirs(os.path.join(self.root, '.claude', 'harness', 'state'))
+
+    def park(self, text):
+        Path(self.root, '.claude', 'harness', 'state', 'parked').write_text(text)
+
+    def row(self):
+        line = ('$4 alpha ' + shlex.quote(self.root) + '\n').encode()
+        with mock.patch.object(b, 'tmux', return_value=line), \
+                mock.patch.object(b, 'record_open_sessions'), \
+                mock.patch.object(b, 'session_status', return_value=None), \
+                mock.patch.object(b, 'project_info', return_value=dict(ceiling=None, cp_time=None)), \
+                mock.patch.object(b, 'project_models', return_value=[]):
+            rows = b.inventory()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['path'], self.root)
+        return rows[0]
+
+    def test_inventory_parked_owner(self):
+        self.park('1234 owner\n')
+        self.assertEqual(self.row()['parked'], {'owner': True, 'until': 1234})
+
+    def test_inventory_parked_timed_future(self):
+        epoch = int(time.time()) + 3600
+        self.park('%d\n' % epoch)
+        self.assertEqual(self.row()['parked'], {'owner': False, 'until': epoch})
+
+    def test_inventory_parked_timed_past_is_none(self):
+        self.park('%d\n' % (int(time.time()) - 3600))
+        self.assertIsNone(self.row()['parked'])
+        self.park('1000\n')
+        self.assertIsNone(b._read_parked(self.root, now=2000))
+        self.assertIsNone(b._read_parked(self.root, now=1000))
+        self.assertEqual(b._read_parked(self.root, now=999), {'owner': False, 'until': 1000})
+
+    def test_inventory_parked_untimed_zero(self):
+        self.park('0\n')
+        self.assertEqual(self.row()['parked'], {'owner': False, 'until': 0})
+
+    def test_inventory_parked_garbage_or_missing_is_none(self):
+        self.assertIsNone(self.row()['parked'])
+        self.assertIsNone(b._read_parked(os.path.join(self.tmp.name, 'absent')))
+        for text in ('garbage text\n', '', '   \n', 'soon owner\n', '\xff\xfe'):
+            self.park(text)
+            self.assertIsNone(self.row()['parked'], text)
+        Path(self.root, '.claude', 'harness', 'state', 'parked').write_bytes(b'\xff\xfe\x00')
+        self.assertIsNone(self.row()['parked'])
+
+    def test_inventory_route_run(self):
+        def project(*runs):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            os.makedirs(os.path.join(tmp.name, '.claude', 'harness', 'state'))
+            for name in runs:
+                os.makedirs(os.path.join(tmp.name, '.claude', 'harness', 'state', 'route', 'runs', name))
+            return tmp.name
+
+        def route_run(root, live):
+            self.root = root  # row() lists one session at this project path
+            with mock.patch.object(b, '_route_run_alive', side_effect=lambda name: name in live) as alive:
+                return self.row()['route_run'], alive.call_count
+
+        # No runs directory: '' and the liveness check is not called.
+        self.assertEqual(route_run(project(), ()), ('', 0))
+        # One dead run.
+        dead = '20261101-120000-200'
+        self.assertEqual(route_run(project(dead), ())[0], '')
+        # One live run, next to a newer dead run and a name that is not a run id.
+        live = '20261101-120000-201'
+        root = project(live, '20261101-120009-300', 'zz-not-a-run')
+        self.assertEqual(route_run(root, (live, 'zz-not-a-run'))[0], live)
+        # Two live runs with one start stamp: the suffix is compared as a number (10 > 9).
+        older, newest = '20261101-120005-9', '20261101-120005-10'
+        self.assertEqual(route_run(project(older, newest), (older, newest))[0], newest)
+        # Two live runs with different stamps: the stamp is compared before the suffix.
+        older, newest = '20261101-120005-900', '20261101-120006-1'
+        self.assertEqual(route_run(project(older, newest), (older, newest))[0], newest)
+
+
+class ArchivedFeedTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = os.path.join(self.tmp.name, 'announce')
+        os.makedirs(self.dir)
+        self.path = os.path.join(self.dir, 'archived.json')
+        env = mock.patch.dict(os.environ, {'HARNESS_ANNOUNCE_DIR': self.dir})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_archivedset_writes_archived_json(self):
+        reply = b.feed_reply('archivedset', {'names': ['alpha', 'beta']})
+        self.assertEqual(reply, {'ok': True, 'names': ['alpha', 'beta']})
+        with open(self.path) as f:
+            self.assertEqual(json.load(f), ['alpha', 'beta'])
+
+    def test_archived_reply_reads_file_and_missing_file(self):
+        self.assertEqual(b.feed_reply('archived', {}), {'names': [], 'exists': False})
+        Path(self.path).write_text(json.dumps(['alpha', 'gamma']))
+        self.assertEqual(b.feed_reply('archived', {}), {'names': ['alpha', 'gamma'], 'exists': True})
+
+    def test_archivedset_rejects_bad_names(self):
+        bad = ['alpha', ['alpha', 3], ['alpha', ''], ['a/b'], ['a\nb']]
+        for names in bad:
+            reply = b.feed_reply('archivedset', {'names': names})
+            self.assertEqual(reply.get('type'), 'error', names)
+            self.assertFalse(os.path.exists(self.path), names)
+        Path(self.path).write_text('["keep"]')
+        for names in bad:
+            reply = b.feed_reply('archivedset', {'names': names})
+            self.assertEqual(reply.get('type'), 'error', names)
+            self.assertEqual(Path(self.path).read_text(), '["keep"]', names)
+
+    def test_inventory_archived_flag(self):
+        Path(self.path).write_text(json.dumps(['alpha']))
+        root = os.path.join(self.tmp.name, 'project')
+        os.makedirs(root)
+        lines = ('$4 alpha ' + shlex.quote(root) + '\n$5 beta ' + shlex.quote(root) + '\n').encode()
+        with mock.patch.object(b, 'tmux', return_value=lines), \
+                mock.patch.object(b, 'record_open_sessions'):
+            rows = b.inventory()
+        self.assertEqual({r['name']: r['archived'] for r in rows}, {'alpha': True, 'beta': False})
+        self.assertIsNone(rows[0]['parked'])
+
+
+class JobQueueReplyTests(unittest.TestCase):
+    def test_jobqueue_reply_gpu_ok_cpu_fails(self):
+        gpu = {'holders': [{'id': 'a', 'pid': 1}], 'queue': [{'id': 'b'}], 'last_watchdog_stop': 'x' * 400}
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'gpu_lease.py').write_text('import json\nprint(json.dumps(%r))\n' % (gpu,))
+            Path(d, 'cpu_lease.py').write_text('import sys\nprint("{}")\nsys.exit(1)\n')
+            old = b.HARNESS_DIR
+            b.HARNESS_DIR = d
+            try:
+                reply = b.jobqueue_reply()
+            finally:
+                b.HARNESS_DIR = old
+        expected = dict(gpu, last_watchdog_stop='x' * 300)
+        self.assertEqual(reply['gpu'], expected)
+        self.assertIsNone(reply['cpu'])
+        self.assertEqual(len(reply['errors']), 1)
+        self.assertEqual(set(reply), {'gpu', 'cpu', 'errors'})
+
+    def test_jobqueue_reply_no_scripts(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = b.HARNESS_DIR
+            b.HARNESS_DIR = d
+            try:
+                reply = b.jobqueue_reply()
+            finally:
+                b.HARNESS_DIR = old
+        self.assertIsNone(reply['gpu'])
+        self.assertIsNone(reply['cpu'])
+        self.assertEqual(len(reply['errors']), 2)
+
+
+class ConsoleViewTests(unittest.TestCase):
+    def write_stamp(self, d, view, n):
+        Path(d, 'console_view').write_text(json.dumps({'view': view, 'n': n}))
+
+    def frames(self, service):
+        frames = []
+        while not service.out.empty():
+            frames.append(service.out.get_nowait())
+        return [f for f in frames if f['type'] == 'ui']
+
+    def test_console_view_emits_ui_frame(self):
+        with tempfile.TemporaryDirectory() as d:
+            check = b.ConsoleViewCheck(os.path.join(d, 'console_view'))
+            service = OutputRecoveryTests().service()
+            self.assertIsNone(check.emit_if_changed(service, now=0.0))
+            self.write_stamp(d, 'ops', 1)
+            self.assertEqual(check.emit_if_changed(service, now=10.0), 'ops')
+            ui = self.frames(service)
+            self.assertEqual(len(ui), 1)
+            self.assertEqual(ui[0]['type'], 'ui')
+            self.assertEqual(ui[0]['view'], 'ops')
+            # Same n again: no frame.
+            self.assertIsNone(check.emit_if_changed(service, now=20.0))
+            self.assertEqual(self.frames(service), [])
+            # Bad JSON: ignored.
+            Path(d, 'console_view').write_text('{not json')
+            self.assertIsNone(check.emit_if_changed(service, now=30.0))
+            self.assertEqual(self.frames(service), [])
+            # A new n emits one more frame.
+            self.write_stamp(d, 'route', 2)
+            self.assertEqual(check.emit_if_changed(service, now=40.0), 'route')
+            self.assertEqual([f['view'] for f in self.frames(service)], ['route'])
+
+    def test_console_view_ignores_stamp_present_at_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.write_stamp(d, 'night', 5)
+            check = b.ConsoleViewCheck(os.path.join(d, 'console_view'))
+            service = OutputRecoveryTests().service()
+            self.assertIsNone(check.emit_if_changed(service, now=0.0))
+            self.assertIsNone(check.emit_if_changed(service, now=10.0))
+            self.assertEqual(self.frames(service), [])
+            self.write_stamp(d, 'voice', 6)
+            self.assertEqual(check.emit_if_changed(service, now=20.0), 'voice')
+            self.assertEqual([f['view'] for f in self.frames(service)], ['voice'])
+
+
+class ModelAndProviderControlTests(unittest.TestCase):
+    def project(self, d, on_fallback=()):
+        os.makedirs(os.path.join(d, '.claude', 'harness'))
+        Path(d, '.claude', 'harness', 'config.json').write_text(json.dumps({'models': {'on_fallback': list(on_fallback)}}))
+        return d
+
+    def runner(self, returncode=0, stderr=b''):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append((argv, kw))
+            return mock.Mock(returncode=returncode, stdout=b'', stderr=stderr)
+        return run, calls
+
+    def test_build_models_set_argv_exact(self):
+        self.assertEqual(b.build_models_set_argv('worker', 'opus', 'high'),
+                         ['./hx', 'models', 'set', 'worker', '--model', 'opus', '--effort', 'high'])
+        self.assertEqual(b.build_models_set_argv('main', 'fable', 'none'),
+                         ['./hx', 'models', 'set', 'main', '--model', 'fable', '--effort', 'none'])
+        with tempfile.TemporaryDirectory() as d:
+            root = self.project(d)
+            run, calls = self.runner()
+            body = dict(project=root, role='worker', model='opus', effort='high')
+            self.assertEqual(b.api_request('POST', '/api/models/set', body, run), {'ok': True})
+            self.assertEqual(calls[0][0], ['./hx', 'models', 'set', 'worker', '--model', 'opus', '--effort', 'high'])
+            self.assertEqual(calls[0][1]['cwd'], root)
+            self.assertIs(calls[0][1]['shell'], False)
+            self.assertTrue(calls[0][1]['timeout'] > 0)
+            run, calls = self.runner(1, b'hx models: nope\n')
+            self.assertEqual(b.api_request('POST', '/api/models/set', body, run),
+                             {'ok': False, 'error': 'hx models: nope'})
+
+    def test_build_models_fallback_argv_exact(self):
+        self.assertEqual(b.build_models_fallback_argv('planner', True), ['./hx', 'models', 'fallback', 'on', 'planner'])
+        self.assertEqual(b.build_models_fallback_argv('planner', False), ['./hx', 'models', 'fallback', 'off', 'planner'])
+        for bad in ('on', 1, 0, None):
+            with self.assertRaises(ValueError):
+                b.build_models_fallback_argv('planner', bad)
+        with tempfile.TemporaryDirectory() as d:
+            root = self.project(d, ['tester'])
+            run, calls = self.runner()
+            self.assertEqual(b.api_request('POST', '/api/models/fallback', dict(project=root, role='tester', on=False), run),
+                             {'ok': True})
+            self.assertEqual(calls, [(['./hx', 'models', 'fallback', 'off', 'tester'], mock.ANY)])
+            self.assertEqual(calls[0][1]['cwd'], root)
+            state = b.api_request('GET', '/api/models/state?project=' + b.urllib.parse.quote(root))
+            self.assertEqual(sorted(state), ['efforts', 'fallback', 'models', 'roles'])
+            self.assertEqual(state['roles'], ['main', 'planner', 'explorer', 'worker', 'tester'])
+            self.assertEqual(state['fallback'], dict(main=False, planner=False, explorer=False, worker=False, tester=True))
+
+    def test_models_rejects_bad_role_model_effort(self):
+        for role in ('route', '', 'worker; rm -rf /', '--model', '-worker', None, ['worker']):
+            with self.assertRaises(ValueError):
+                b.build_models_set_argv(role, 'opus', 'high')
+            with self.assertRaises(ValueError):
+                b.build_models_fallback_argv(role, True)
+        for model in ('gpt-5', '', 'opus; id', '$(id)', '--fallback', '-opus', 'opus high', None):
+            with self.assertRaises(ValueError):
+                b.build_models_set_argv('worker', model, 'high')
+        for effort in ('extreme', '', 'high|cat', '`id`', '--model', '-high', None):
+            with self.assertRaises(ValueError):
+                b.build_models_set_argv('worker', 'opus', effort)
+        with self.assertRaises(ValueError):
+            b.build_models_set_argv('main', 'inherit', 'high')
+        with tempfile.TemporaryDirectory() as d:
+            root = self.project(d)
+            run, calls = self.runner()
+            for body in (dict(project=root, role='worker; id', model='opus', effort='high'),
+                         dict(project=root, role='worker', model='-opus', effort='high'),
+                         dict(project=root, role='worker', model='opus', effort='$(id)'),
+                         dict(project=os.path.join(root, 'missing'), role='worker', model='opus', effort='high')):
+                reply = b.api_request('POST', '/api/models/set', body, run)
+                self.assertIs(reply['ok'], False)
+                self.assertTrue(reply['error'])
+            self.assertEqual(calls, [])
+
+    def test_build_provider_switch_argv_exact(self):
+        self.assertEqual(b.build_provider_switch_argv('codex', False), ['./hx', 'provider', 'off', 'codex'])
+        self.assertEqual(b.build_provider_switch_argv('gemini_free', True), ['./hx', 'provider', 'on', 'gemini_free'])
+        run, calls = self.runner()
+        self.assertEqual(b.api_request('POST', '/api/provider/switch', dict(name='gemini', on=False), run), {'ok': True})
+        self.assertEqual(calls[0][0], ['./hx', 'provider', 'off', 'gemini'])
+        self.assertIs(calls[0][1]['shell'], False)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'off.json')
+            with mock.patch.dict(os.environ, {'HARNESS_PROVIDERS_FILE': path}):
+                self.assertEqual(b.api_request('GET', '/api/providers/switches'),
+                                 {'codex': {'on': True}, 'gemini': {'on': True}, 'gemini_free': {'on': True}})
+                self.assertFalse(os.path.exists(path))
+                Path(path).write_text(json.dumps({'codex': {'since': 1}, 'proposer': {}}))
+                self.assertEqual(b.api_request('GET', '/api/providers/switches'),
+                                 {'codex': {'on': False}, 'gemini': {'on': True}, 'gemini_free': {'on': True}})
+
+    def test_provider_switch_rejects_bad_provider(self):
+        for name in ('claude', 'openai', 'proposer', '', 'codex; id', '-codex', None):
+            with self.assertRaises(ValueError):
+                b.build_provider_switch_argv(name, True)
+        for on in ('on', 'off', 1, 0, None):
+            with self.assertRaises(ValueError):
+                b.build_provider_switch_argv('codex', on)
+        run, calls = self.runner()
+        for body in (dict(name='claude', on=False), dict(name='codex', on='off'), None):
+            reply = b.api_request('POST', '/api/provider/switch', body, run)
+            self.assertIs(reply['ok'], False)
+            self.assertTrue(reply['error'])
+        self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':

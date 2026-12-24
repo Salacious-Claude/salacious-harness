@@ -21,7 +21,7 @@ def check(name, cond, detail=''):
 with tempfile.TemporaryDirectory() as d:
     path = os.path.join(d, 'sub', 'off.json')
     r = run('providers.py', ['status'], path, d)
-    check('status all on', r.returncode == 0 and 'codex on, gemini on, claude on' in r.stdout, r.stdout)
+    check('status all on', r.returncode == 0 and 'codex on, gemini on, gemini_free on, claude on' in r.stdout, r.stdout)
     for name in ('claude', 'Opus', 'fable'):
         r = run('providers.py', ['off', name], path, d)
         check('claude refused %s' % name, r.returncode == 2 and not os.path.exists(path), r.stdout)
@@ -57,6 +57,21 @@ with tempfile.TemporaryDirectory() as d:
     with open(path, 'w') as f:
         f.write('{broken')
     check('broken file turns nothing off', providers.off_providers() == set())
+    # owner 2026-12-03 ("Separate switch"): gemini off leaves the free lane on; gemini_free has its own switch
+    with open(path, 'w') as f:
+        json.dump({'gemini': {'since': 'x'}}, f)
+    check('gemini off keeps free lane', providers.off_providers() == {'gemini'} and not providers.free_lane_off())
+    r = run('providers.py', ['off', 'gemini_free'], path, d)
+    check('free lane off', r.returncode == 0 and 'gemini_free OFF' in r.stdout, r.stdout)
+    check('free lane off_providers', providers.off_providers() == {'gemini', 'gemini_free'} and providers.free_lane_off())
+    check('why gemini_free', 'provider on gemini_free' in providers.why('gemini_free'), providers.why('gemini_free'))
+    for cmd in (['digest', path, 'what is this'], ['explore', 'where is x']):
+        r = subprocess.run([sys.executable, os.path.join(HERE, 'harness.py')] + cmd, capture_output=True, text=True,
+                           timeout=60, env=dict(os.environ, HARNESS_PROVIDERS_FILE=path))
+        check('%s refused when free lane off' % cmd[0], r.returncode == 2 and 'free lane is turned off' in r.stdout,
+              r.stdout + r.stderr)
+    r = run('providers.py', ['on', 'gemini_free'], path, d)
+    check('free lane on', 'gemini_free on' in r.stdout and 'gemini OFF' in r.stdout, r.stdout)
     r = run('providers.py', ['bogus'], path, d)
     check('usage exit 2', r.returncode == 2, str(r.returncode))
 
@@ -78,6 +93,44 @@ with tempfile.TemporaryDirectory() as d:
         json.dump({'project': 'p'}, f)
     providers.set_off('codex', False)
     check('no labs key, none added', 'labs' not in json.load(open(conf)), open(conf).read())
+
+
+# Proposer switch (docs/specs/2026-12-16-proposer-always-on-design.md Goal 7): machine-wide like codex, default on,
+# never a model lane in off_providers(). Each test uses its own scratch state.
+def _scratch(d):
+    providers.FILE = os.path.join(d, 'off.json')
+    providers.CONFIG = os.path.join(d, 'config.json')
+
+
+def test_proposer_default_on():
+    with tempfile.TemporaryDirectory() as d:
+        _scratch(d)
+        check('proposer default on', providers.proposer_enabled() is True, providers.state())
+
+
+def test_proposer_off_on_round_trip():
+    with tempfile.TemporaryDirectory() as d:
+        _scratch(d)
+        providers.set_off('proposer', True)
+        check('proposer off', providers.proposer_enabled() is False, providers.state())
+        providers.set_off('proposer', False)
+        check('proposer on again', providers.proposer_enabled() is True, providers.state())
+
+
+def test_off_providers_never_contains_proposer():
+    with tempfile.TemporaryDirectory() as d:
+        _scratch(d)
+        providers.set_off('proposer', True)
+        check('proposer off not in off_providers', 'proposer' not in providers.off_providers(),
+              providers.off_providers())
+        providers.set_off('codex', True)
+        off = providers.off_providers()
+        check('proposer+codex off', 'proposer' not in off and 'openai' in off, off)
+
+
+test_proposer_default_on()
+test_proposer_off_on_round_trip()
+test_off_providers_never_contains_proposer()
 
 if FAILS:
     print('FAIL\n' + '\n'.join(FAILS))

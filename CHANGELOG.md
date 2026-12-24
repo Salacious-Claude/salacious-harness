@@ -4,6 +4,31 @@ All notable changes to Salacious Harness. Versions are the `VERSION` in `install
 new version with `./hx update`. Before the first public release the harness was developed privately, so the
 entries below are grouped by day and area rather than listed one version at a time.
 
+## 1.0.505
+Changes since 1.0.254.
+
+### Machine-wide queues and guards
+- `./hx cpu run` and `./hx gpu run` queues ordered by declared run time; pausable GPU jobs; `./hx gpu off|on`
+  and the `/gpu` command; GPU hang watchdog that reports the sign that tripped.
+- Disk guard with claims for bulk writes, enforced CPU pre-flight for heavy commands, crash recovery.
+- Allowance stop, quota forecast (`./hx quota`), provider switches including the free lane.
+
+### Routing
+- Slices: richer brief and premise checks, fault triage that separates environment faults from model faults,
+  diagnostics command, steering notes, per-run event log, quota-aware judge choice.
+- Worker worktrees get the git-ignored files, libraries and Git LFS content their tests need.
+- Web reads through `./hx route web`.
+
+### Sessions
+- `/park`, `/unpark`, `/archive`, stall nudge, idle and self compaction, restart recovery of `/tmp` work.
+- Ticket log (`./hx ticket`), announcements, `./hx rename`, `./hx statusline`, Colab jobs (`./hx colab`).
+- Model pins that follow newer releases.
+
+### Mission Control console
+- Redesigned header, rail, footer and panes; session status at a glance; queue, tickets, proposer and office
+  views; session view over the transcript; import an existing folder as a project.
+- Much lower idle GPU use; optional holiday scene.
+
 ## 1.0.254
 - Install needs no project: `python3 install.py` with no options inside a clone sets up the clone (local
   branch, `CLAUDE.md`) and installs the harness into it; then `./hx console` and **New project** make the

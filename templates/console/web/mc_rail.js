@@ -16,7 +16,8 @@ const agoText=sec=>sec<60?sec+'s':sec<3600?Math.floor(sec/60)+'m':Math.floor(sec
 const pctTone=p=>p==null||!fin(p)?'':p>=90?'red':p>=70?'amber':'';
 
 // session: an inventory row ({session,name,attention,ceiling,status}); status: its status (defaults to session.status).
-// tone: blue | amber | red | none. dot: attn | busy | stale | idle | none. stateClass: need | working | idle.
+// tone: blue | amber | red | none. dot: attn | stale | parked | route | busy | idle | none.
+// stateClass: need | stale | parked | route | working | idle.
 export function cardModel(session,status,now){
   const s=session&&typeof session==='object'?session:{};
   const st=status&&typeof status==='object'?status:s.status&&typeof s.status==='object'?s.status:null;
@@ -32,13 +33,26 @@ export function cardModel(session,status,now){
   const tone=zone==='hard'||zone==='over'?'red':zone==='near'?'amber'
     :tokens==null?'none':ringPct>=90?'red':ringPct>=70?'amber':'blue';
   const age=st&&fin(st.time)?Math.max(0,Math.floor(t-st.time)):null;
-  const stale=!!(st&&(st.stale||(age!=null&&age>STALE_SEC)));
+  const busy=!!st&&(st.busy==='busy'||st.busy==='compacting');
+  const routeRun=s.route_run?String(s.route_run):'';
+  // Same rule as backend status['stale']: age alone only counts while busy. A live route run is never stale.
+  const stale=!routeRun&&!!(st&&(st.stale||(busy&&age!=null&&age>STALE_SEC)));
   const attention=s.attention?String(s.attention):'';
   const needsOwner=!!attention;
-  const busy=!!st&&(st.busy==='busy'||st.busy==='compacting');
-  const dot=needsOwner?'attn':busy?'busy':!st?'none':stale?'stale':'idle';
-  const stateClass=needsOwner?'need':busy?'working':'idle';
-  const stateLabel=needsOwner?'needs you':busy?'working':stale?'stale':'idle';
+  // Parked (row.parked {owner,until}) ranks after needsOwner and before working/idle/stale; never an attention item.
+  const pk=s.parked&&typeof s.parked==='object'?s.parked:null;
+  const parked=!needsOwner&&!!pk;
+  const p2=n=>String(n).padStart(2,'0');
+  const untilD=pk&&fin(pk.until)&&pk.until>0?new Date(pk.until*1000):null;
+  const parkLabel=!pk?'':pk.owner===true?'parked (you)'
+    :untilD?'parked until '+p2(untilD.getHours())+':'+p2(untilD.getMinutes()):'parked';
+  // Priority: need, stale, parked, route, working, idle. A needsOwner or parked session is not shown stale.
+  const showStale=stale&&!needsOwner&&!pk;
+  const route=!!routeRun&&!needsOwner&&!parked;
+  const dot=needsOwner?'attn':showStale?'stale':parked?'parked':route?'route':busy?'busy':!st?'none':'idle';
+  const stateClass=needsOwner?'need':showStale?'stale':parked?'parked':route?'route':busy?'working':'idle';
+  const stateLabel=needsOwner?'needs you':showStale?(age==null?'stale':'stale '+agoText(age))
+    :parked?parkLabel:route?'route '+routeRun:busy?'working':'idle';
   return {id,name,ring,ringPct,tone,dot,stateClass,stateLabel,needsOwner,stale,attention,zone,tokens,busy,
     model:st&&st.model?String(st.model):'',age:age==null?'':agoText(age),harness:!!s.harness};
 }
@@ -144,6 +158,76 @@ export function orderSessions(sessions,order){
   return list.map((s,i)=>[s,i]).sort((a,b)=>rank(a[0])-rank(b[0])||a[1]-b[1]).map(x=>x[0]);
 }
 
+// Archived sessions split (docs/specs/2026-12-16-archived-sessions-split-design.md). Archived is only a placement:
+// archivedNames are tmux session names (localStorage 'sessions-archived'); a name with no live session stays stored.
+export function splitSessions(list,archivedNames){
+  const rows=Array.isArray(list)?list:[];
+  const names=new Set(Array.isArray(archivedNames)?archivedNames:[]);
+  const main=[],archived=[];
+  for(const s of rows){
+    const n=s&&typeof s==='object'?String(s.name||''):'';
+    (n&&names.has(n)?archived:main).push(s);
+  }
+  return {main,archived};
+}
+export function moveSession(archivedNames,name,toArchived){
+  const cur=Array.isArray(archivedNames)?archivedNames.slice():[];
+  const n=String(name==null?'':name);
+  if(!n)return cur;
+  if(toArchived)return cur.includes(n)?cur:cur.concat([n]);
+  return cur.filter(x=>x!==n);
+}
+// Pure merge of the local 'sessions-archived' list with the backend 'archived' reply ({names, exists}).
+export function syncArchived(local,reply){
+  if(!reply||typeof reply!=='object'||!Array.isArray(reply.names))return {names:local,push:false};
+  if(reply.exists===true)return {names:reply.names,push:false};
+  if(reply.exists===false&&Array.isArray(local)&&local.length>0)return {names:local,push:true};
+  return {names:[],push:false};
+}
+// Archived tiles that need the owner (same test as the cards: cardModel(...).needsOwner).
+export function collapsedBadge(archivedList,statusBy){
+  const by=statusBy&&typeof statusBy==='object'?statusBy:null;
+  let n=0;
+  for(const s of Array.isArray(archivedList)?archivedList:[]){
+    if(!s||typeof s!=='object')continue;
+    const id=s.session||s.name;
+    if(cardModel(s,(by&&id&&by[id])||s.status).needsOwner)n++;
+  }
+  return n;
+}
+// Header badge counts over the non-archived sessions: waiting = stateClass 'need', stale = stateClass 'stale'.
+// statusBy (id -> status) and archivedNames (tmux names) are the same inputs the cards use; inputs are only read.
+export function statusCounts(sessions,now,statusBy,archivedNames){
+  const by=statusBy&&typeof statusBy==='object'?statusBy:null;
+  const names=new Set(Array.isArray(archivedNames)?archivedNames:[]);
+  let waiting=0,stale=0;
+  for(const s of Array.isArray(sessions)?sessions:[]){
+    if(!s||typeof s!=='object')continue;
+    const n=String(s.name||'');
+    if(n&&names.has(n))continue;
+    const id=s.session||s.name;
+    const c=cardModel(s,(by&&id&&by[id])||s.status,now).stateClass;
+    if(c==='need')waiting++;else if(c==='stale')stale++;
+  }
+  return {waiting,stale};
+}
+// Header badge text: '2 waiting'; '' when n is not a number greater than 0.
+export function statBadgeText(n,label){
+  return typeof n==='number'&&n>0?n+' '+label:'';
+}
+const ARCHIVED_COLLAPSED_KEY='sessions-archived-collapsed';
+export function readArchivedCollapsed(storage){
+  try{
+    const v=storage&&typeof storage.getItem==='function'?storage.getItem(ARCHIVED_COLLAPSED_KEY):null;
+    return v==null?false:JSON.parse(v)===true;
+  }catch(e){return false;}
+}
+export function toggleArchivedCollapsed(storage){
+  const next=!readArchivedCollapsed(storage);
+  try{if(storage&&typeof storage.setItem==='function')storage.setItem(ARCHIVED_COLLAPSED_KEY,JSON.stringify(next));}catch(e){}
+  return next;
+}
+
 const easeOut=(from,to,t)=>{const k=Math.min(1,Math.max(0,t));return k===1?to:from+(to-from)*(1-(1-k)**3);};
 
 export function canonicalHiddenIds(ids){
@@ -174,6 +258,24 @@ export function mount(HX){
     catch(e){return [];}
   };
   const saveList=(key,val)=>{try{if(store)store.setItem(key,JSON.stringify(val));}catch(e){}};
+  // Archived names from the backend (feed 'archived'), at mount and every 15 s (./hx archive moves a session from
+  // the shell); fails open with one console.warn.
+  let archivedWarned=false;
+  const syncArchivedNow=async()=>{
+    if(typeof hx.feedRequest!=='function')return;
+    try{
+      const r=await hx.feedRequest('archived', {});
+      if(r?.type==='error')throw new Error('archived: '+(r.error||r.message||'error reply'));
+      const {names,push}=syncArchived(loadList('sessions-archived'),r);
+      saveList('sessions-archived',names);
+      if(push){
+        const w=await hx.feedRequest('archivedset', {names});
+        if(w?.type==='error')throw new Error('archivedset: '+(w.error||w.message||'error reply'));
+      }
+      renderCards();
+    }catch(e){if(!archivedWarned){archivedWarned=true;console.warn('[mc_rail] archived sync failed',e);}}
+  };
+  syncArchivedNow();
   const loadLabels=()=>{
     try{const v=JSON.parse(store?store.getItem('mc-session-labels'):'null');return v&&typeof v==='object'&&!Array.isArray(v)?v:{};}
     catch(e){return {};}
@@ -201,11 +303,82 @@ export function mount(HX){
 
   rail.setAttribute('aria-label','Sessions and status');
 
+  // --- Rail mode: full 224px / mini 56px / hidden 0, persisted in localStorage['mc-rail-mode'] ---
+  const RAIL_MODES=['full','mini','hidden'];
+  const readRailMode=()=>{try{const v=store&&store.getItem('mc-rail-mode');return RAIL_MODES.includes(v)?v:'full';}catch(e){return 'full';}};
+  let railMode=readRailMode();
+  const railBtn=make('button','rail-toggle');
+  railBtn.type='button';
+  function applyRailMode(){
+    for(const m of RAIL_MODES)body.classList.toggle('rail-'+m,m===railMode);
+    railBtn.textContent=railMode==='full'?'\u2039':'\u203a';
+    railBtn.title='Rail: '+railMode+' (click to cycle)';
+    railBtn.setAttribute('aria-label',railBtn.title);
+  }
+  function setRailMode(m){
+    if(!RAIL_MODES.includes(m))return railMode;
+    railMode=m;
+    try{if(store)store.setItem('mc-rail-mode',m);}catch(e){}
+    applyRailMode();
+    return railMode;
+  }
+  railBtn.addEventListener('click',()=>setRailMode(RAIL_MODES[(RAIL_MODES.indexOf(railMode)+1)%RAIL_MODES.length]));
+  applyRailMode();
+  // A hidden rail must stay reachable: a fixed edge tab restores it.
+  const railTab=make('button','rail-tab','\u203a');
+  railTab.type='button';railTab.title='Show rail';railTab.setAttribute('aria-label','Show rail');
+  railTab.addEventListener('click',()=>setRailMode('full'));
+  body.appendChild(railTab);
+
   // --- Sessions section ---
   const sessSec=make('div','rail-sec');sessSec.dataset.section='Sessions';
   sessSec.appendChild(make('div','side-h','Sessions'));
   const cards=make('div','rail-cards');cards.setAttribute('role','list');
   sessSec.appendChild(cards);
+  // Archived split: splitter bar ("Archived (n)", chevron, needs-you badge) and the archived cards list under it.
+  const splitBar=make('div','mc-split-bar');splitBar.setAttribute('role','button');splitBar.tabIndex=0;
+  const splitLabel=make('span','mc-split-label','Archived (0)');
+  const splitChevron=make('span','mc-split-chevron','▾');splitChevron.setAttribute('aria-hidden','true');
+  const splitBadge=make('span','mc-split-badge','');
+  splitBar.append(splitLabel,splitChevron,splitBadge);
+  const archive=make('div','mc-archive-list');archive.setAttribute('role','list');archive.setAttribute('aria-label','Archived sessions');
+  sessSec.append(splitBar,archive);
+  let archCollapsed=readArchivedCollapsed(store),splitDrag=null,splitDragged=false;
+  const railH=()=>{
+    const h=rail.clientHeight||(typeof rail.getBoundingClientRect==='function'?rail.getBoundingClientRect().height:0);
+    return fin(h)&&h>0?h:(win.innerHeight||600);
+  };
+  const clampSplit=px=>Math.max(0,Math.min(Math.round(px),Math.round(railH())));
+  const loadSplit=()=>{try{const v=parseFloat(store?store.getItem('sessions-split'):'');return fin(v)&&v>=0?v:null;}catch(e){return null;}};
+  // Default: expanded, about a third of the rail height while 'sessions-split' is unset.
+  const layoutSplit=()=>{const v=loadSplit();archive.style.height=clampSplit(v==null?railH()/3:v)+'px';};
+  function applyCollapsed(){
+    splitBar.classList.toggle('is-collapsed',archCollapsed);
+    archive.classList.toggle('is-collapsed',archCollapsed);
+    splitBar.setAttribute('aria-expanded',archCollapsed?'false':'true');
+  }
+  function renderSplitBar(n,need){
+    splitLabel.textContent='Archived ('+n+')';
+    const show=archCollapsed&&need>0;
+    splitBar.classList.toggle('has-badge',show);
+    splitBadge.textContent=show?'● '+need:'';
+    splitBadge.title=show?need+' archived session'+(need===1?'':'s')+' need you':'';
+  }
+  function toggleArchive(){
+    archCollapsed=store?toggleArchivedCollapsed(store):!archCollapsed;
+    applyCollapsed();renderCards();
+  }
+  applyCollapsed();layoutSplit();
+  splitBar.addEventListener('click',()=>{if(splitDragged){splitDragged=false;return;}toggleArchive();});
+  splitBar.addEventListener('keydown',e=>{
+    if(e&&(e.key==='Enter'||e.key===' ')){if(e.preventDefault)e.preventDefault();toggleArchive();}
+  });
+  // Bar drag resizes the archive list (expanded only); the shared pointermove/pointerup below drive it.
+  splitBar.addEventListener('pointerdown',e=>{
+    if(!e||e.button!==0||archCollapsed)return;
+    const cur=parseFloat(archive.style.height);
+    splitDrag={y:e.clientY,h:Math.min(fin(cur)?cur:railH()/3,archive.offsetHeight||Infinity),id:e.pointerId,moved:false};
+  });
   const newSession=make('button','rail-new-session','+ New session');
   newSession.type='button';
   newSession.addEventListener('click',()=>doc.dispatchEvent(new CustomEvent('hx:newsession')));
@@ -261,6 +434,7 @@ export function mount(HX){
   });
 
   rail.replaceChildren(sessSec,sysSec,gitSec,details);
+  rail.appendChild(railBtn);
 
   // --- Left column sections setting ---
   const sectionNodes={Sessions:sessSec,System:sysSec,Git:gitSec,Details:details};
@@ -401,12 +575,25 @@ export function mount(HX){
     const by=hx.statusBy&&typeof hx.statusBy==='object'?hx.statusBy:null;
     const cur=call(hx.session),now=Date.now()/1000;
     const seen=new Set();
+    // Main tiles go to the cards list, archived ones (tmux name in 'sessions-archived') to the archive list.
+    const sessions=list,statusBy=by,archivedNames=loadList('sessions-archived');
+    const split=splitSessions(list,archivedNames);
+    // Header badges; also run on the empty-list return so a closed last session clears them.
+    const updateBadges=()=>{
+      const counts=statusCounts(sessions,now,statusBy,archivedNames);
+      const waitingEl=doc.getElementById('stat-waiting'),staleEl=doc.getElementById('stat-stale');
+      if(waitingEl){waitingEl.textContent=statBadgeText(counts.waiting,'waiting');waitingEl.hidden=counts.waiting===0;}
+      if(staleEl){staleEl.textContent=statBadgeText(counts.stale,'stale');staleEl.hidden=counts.stale===0;}
+    };
+    if(!splitDrag||!splitDrag.moved)layoutSplit();
+    renderSplitBar(split.archived.length,collapsedBadge(split.archived,by));
     if(!list.length){
       if(!cards.querySelector('.rail-empty'))cards.replaceChildren(make('div','rail-empty','No sessions.'));
-      cardEls.clear();return;
+      archive.replaceChildren();
+      cardEls.clear();updateBadges();return;
     }
     cards.querySelector('.rail-empty')?.remove();
-    list.forEach((s,i)=>{
+    const place=box=>(s,i)=>{
       const id=s.session||s.name;if(!id||seen.has(id))return;seen.add(id);
       const e=cardEls.get(id)||buildCard(id);
       const st=(by&&by[id])||s.status;
@@ -424,12 +611,17 @@ export function mount(HX){
       e.c.classList.toggle('working',m.stateClass==='working');
       e.c.classList.toggle('need',m.stateClass==='need');
       e.c.classList.toggle('idle',m.stateClass==='idle');
-      e.c.classList.toggle('stale',m.stale);
+      e.c.classList.toggle('parked', m.stateClass === 'parked');
+      e.c.classList.toggle('route',m.stateClass==='route');
+      e.c.classList.toggle('stale',m.stateClass==='stale');
       e.c.setAttribute('aria-current',id===cur?'true':'false');
       e.c.setAttribute('aria-label',m.name+(m.needsOwner?', needs '+m.attention:', '+m.stateLabel)+(m.tokens==null?'':', context '+m.ringPct+'%'));
-      if(cards.children[i]!==e.c)cards.insertBefore(e.c,cards.children[i]||null);
-    });
+      if(box.children[i]!==e.c)box.insertBefore(e.c,box.children[i]||null);
+    };
+    split.main.forEach(place(cards));
+    split.archived.forEach(place(archive));
     for(const [id,e] of cardEls)if(!seen.has(id)){e.c.remove();cardEls.delete(id);}
+    updateBadges();
   }
 
   function peekContent(id){
@@ -462,34 +654,79 @@ export function mount(HX){
   function hidePeek(){peek.hidden=true;}
   rail.addEventListener('scroll',hidePeek,{passive:true});
 
-  // Drag reorder: persists saved session names in localStorage ('tab-order').
+  // Drag reorder: persists saved session names in localStorage ('tab-order', combined: main then archived).
+  // Tiles drop in either list at the drop position; crossing lists updates 'sessions-archived' (moveSession);
+  // a drop on the splitter bar archives the tile at the top of the archived list. The bar drag resizes the archive.
+  const rectOf=n=>typeof n.getBoundingClientRect==='function'?n.getBoundingClientRect():null;
   doc.addEventListener('pointermove',e=>{
+    if(splitDrag){
+      const s=splitDrag;
+      if(!s.moved){
+        if(Math.abs(e.clientY-s.y)<4)return;
+        s.moved=true;splitBar.classList.add('is-dragging');
+        try{splitBar.setPointerCapture(s.id);}catch(_){}
+      }
+      archive.style.height=clampSplit(s.h+(s.y-e.clientY))+'px';
+      return;
+    }
     if(!drag)return;const d=drag;
+    if(!d.from)d.from=d.c.parentNode;
     if(!d.moved){
       if(Math.abs(e.clientY-d.y)<6)return;
       d.moved=true;hidePeek();d.c.classList.add('dragging');
       try{d.c.setPointerCapture(d.id);}catch(_){}
     }
-    const kids=Array.from(cards.children).filter(k=>k!==d.c&&k.classList&&k.classList.contains('sess'));
+    const br=rectOf(splitBar);
+    d.overBar=!!br&&br.height>0&&e.clientY>=br.top&&e.clientY<=br.bottom;
+    splitBar.classList.toggle('is-drop-target',d.overBar);
+    if(d.overBar)return;
+    const box=!archCollapsed&&br&&br.height>0&&e.clientY>br.bottom?archive:cards;
+    const kids=Array.from(box.children).filter(k=>k!==d.c&&k.classList&&k.classList.contains('sess'));
     const before=kids.find(k=>{
       if(typeof k.getBoundingClientRect!=='function')return false;
       const r=k.getBoundingClientRect();return e.clientY<r.top+r.height/2;
     })||null;
-    if(d.c.nextSibling!==before)cards.insertBefore(d.c,before);
+    if(d.c.parentNode!==box||d.c.nextSibling!==before)box.insertBefore(d.c,before);
   });
+  const endSplit=()=>{
+    const s=splitDrag;splitDrag=null;if(!s||!s.moved)return;
+    splitBar.classList.remove('is-dragging');
+    const px=clampSplit(parseFloat(archive.style.height)||0);
+    archive.style.height=px+'px';
+    try{if(store)store.setItem('sessions-split',String(px));}catch(e){}
+    splitDragged=true;
+    const defer=typeof win.setTimeout==='function'?win.setTimeout.bind(win):setTimeout;
+    const dt=defer(()=>{splitDragged=false;},0);if(dt&&typeof dt.unref==='function')dt.unref();
+  };
   const endDrag=commit=>{
     const d=drag;drag=null;if(!d||!d.moved)return;
     d.c.classList.remove('dragging');
+    splitBar.classList.remove('is-drop-target');
     if(!commit){renderCards();return;}
     dragged=true;
     const defer=typeof win.setTimeout==='function'?win.setTimeout.bind(win):setTimeout;
     const dt=defer(()=>{dragged=false;},0);if(dt&&typeof dt.unref==='function')dt.unref();
-    const ids=Array.from(cards.children).map(k=>k.dataset&&k.dataset.session).filter(Boolean);
+    if(d.overBar)archive.insertBefore(d.c,archive.children[0]||null);
+    const idsOf=box=>Array.from(box.children).map(k=>k.dataset&&k.dataset.session).filter(Boolean);
+    const ids=idsOf(cards).concat(idsOf(archive));
     const list=call(hx.sessions)||[],nm=new Map((Array.isArray(list)?list:[]).map(s=>[s&&s.session,s&&s.name]));
+    const to=d.c.parentNode===archive?archive:cards;
+    if(d.from&&to!==d.from){
+      const nameOf=nm.get(d.c.dataset.session)||d.c.dataset.session;
+      const archivedNext=moveSession(loadList('sessions-archived'),nameOf,to===archive);
+      saveList('sessions-archived',archivedNext);
+      if(typeof hx.feedRequest==='function'){
+        (async()=>{
+          const w=await hx.feedRequest('archivedset', {names:archivedNext});
+          if(w?.type==='error')throw new Error('archivedset: '+(w.error||w.message||'error reply'));
+        })().catch(e=>console.warn('[mc_rail] archivedset failed',e));
+      }
+    }
     saveList('tab-order',ids.map(id=>nm.get(id)||id).filter(Boolean));
+    renderCards();
   };
-  doc.addEventListener('pointerup',()=>endDrag(true));
-  doc.addEventListener('pointercancel',()=>endDrag(false));
+  doc.addEventListener('pointerup',()=>{endSplit();endDrag(true);});
+  doc.addEventListener('pointercancel',()=>{endSplit();endDrag(false);});
 
   // --- System mini panel ---
   const gpuBuf=[];
@@ -628,6 +865,8 @@ export function mount(HX){
   const schedule=typeof win.setInterval==='function'?win.setInterval.bind(win):setInterval;
   const poll=schedule(()=>{if(!doc.hidden&&!drag){renderCards();if(details.open)renderDetails();}},5000);
   if(poll&&typeof poll.unref==='function')poll.unref();
+  const archivedPoll=schedule(()=>{if(!doc.hidden&&!drag)syncArchivedNow();},15000);
+  if(archivedPoll&&typeof archivedPoll.unref==='function')archivedPoll.unref();
 
   renderCards();
   renderSys(call(hx.system));

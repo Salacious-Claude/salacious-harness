@@ -123,3 +123,23 @@ body.mc-pal-open #palette .pal {
     transform: none;
   }
 }
+
+/* Phase 6: glass overlays. */
+#palette .pal,
+#help .overlay-card,
+#settings .overlay-card {
+  border: 1px solid var(--edge-hi);
+  border-radius: 16px;
+}
+
+#palette-list .mc-pal-row {
+  border-radius: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.mc-pal-open #palette .pal,
+  #help:not([hidden]) .overlay-card,
+  #settings:not([hidden]) .overlay-card {
+    animation: none;
+  }
+}

@@ -1,10 +1,12 @@
 import ast
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import threading
@@ -51,7 +53,7 @@ class ScoutTests(unittest.TestCase):
         if request["keep_alive"] == 0:
             return {}
         if request["model"] == m.REVIEW_MODEL:
-            return {"message": {"content": "invalid"}} if self.invalid else {"verdict": "keep", "reason": "evidenced", "missing_evidence": ""}
+            return {"message": {"content": "invalid"}} if self.invalid else {"verdict": "keep", "reason": "evidenced", "missing_evidence": "", "category": "bug", "confidence": 0.8, "evidence": "app.py:1 fails on empty input"}
         self.serial += 1
         chunk = json.loads(request["messages"][0]["content"].split("\n", 1)[1])["chunk"]
         return {"proposals": [dict(title="Issue number %d" % self.serial, kind="fix", paths=[chunk["path"]], lines="%d-%d" % (chunk["start"], chunk["end"]), problem="problem", evidence="code", suggestion="fix", acceptance="test")]}
@@ -68,6 +70,7 @@ class ScoutTests(unittest.TestCase):
         for i in range(count):
             p = json.loads(json.dumps(original))
             p.update(id=str(i), title="Unique issue %d" % i, status=status)
+            p["lines"] = "%d-%d" % (i + 1, i + 1)  # adjusted for MIN_KEEP_SCORE gate: distinct lines so copies do not overlap
             p["fingerprint"] = m.fingerprint(p["title"], p["paths"])
             state["proposals"].append(p)
         state["cursor"]["exhausted"] = True
@@ -133,7 +136,7 @@ class ScoutTests(unittest.TestCase):
         self.scout._save(state)
         state = self.state()
         proposal = state["proposals"][0]
-        reply = {"message": {"content": json.dumps(dict(verdict="drop", reason="no", missing_evidence=""))},
+        reply = {"message": {"content": json.dumps(dict(verdict="drop", reason="no", missing_evidence="", category="hardening", confidence=0.2, evidence=""))},
                  "prompt_eval_count": 5, "eval_count": 2}
         self.scout.chat = mock.Mock(side_effect=[dict(reply, message={"content": "bad"}), reply, {}, reply, {}])
         self.scout._review(state, [proposal])
@@ -191,6 +194,17 @@ class ScoutTests(unittest.TestCase):
         self.scout.gpu_free = lambda: 12287
         self.assertEqual(self.scout.step()["state"], "waiting_gpu")
         self.assertEqual(self.calls, [])
+
+    def test_unreachable_ollama_ends_the_step_at_once_and_logs_once(self):
+        self.scout.reachable = lambda: False
+        for _ in range(2):
+            self.assertEqual(self.scout.step()["state"], "waiting_ollama")
+        self.assertEqual(self.calls, [])
+        rows = [r for r in self.scout.read_activity(50) if r["kind"] == "error"]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("Ollama not reachable", rows[0]["detail"])
+        self.scout.reachable = lambda: True
+        self.assertNotEqual(self.scout.step()["state"], "waiting_ollama")
 
     def test_batch_unload_confirm(self):
         self.seed(10)
@@ -288,6 +302,14 @@ class ScoutTests(unittest.TestCase):
         self.scout.resolve_step_failure('scan')
         self.assertIsNone(self.scout.snapshot()['step_failure'])
 
+    def test_good_step_clears_an_old_scan_failure(self):
+        with self.scout._locked():
+            state = self.scout._load()
+            state['step_failure'] = dict(stage='scout', error='Step failed (URLError)')
+            self.scout._save(state)
+        self.assertNotEqual(self.scout.step()['state'], 'error')
+        self.assertIsNone(self.scout.snapshot()['step_failure'])
+
     def test_legacy_queue_without_failure_or_usage(self):
         self.seed()
         with self.scout._locked():
@@ -327,7 +349,7 @@ class ScoutTests(unittest.TestCase):
         def drop(**kw):
             if kw["keep_alive"] == 0:
                 return {}
-            return {"verdict": "drop", "reason": "unsupported", "missing_evidence": "reproduction"}
+            return {"verdict": "drop", "reason": "unsupported", "missing_evidence": "reproduction", "category": "smell", "confidence": 0.3, "evidence": "no concrete failing path"}
         self.scout.chat = drop
         self.scout.step()
         self.assertEqual(self.scout.detail("0")["status"], "dropped")
@@ -739,6 +761,99 @@ class ScoutTests(unittest.TestCase):
         self.assertNotEqual(titles[0], titles[1])
         for p in self.scout.snapshot()["proposals"]:
             self.assertNotIn("identity", self.scout.detail(p["id"]))
+
+    def queue_on_disk(self):
+        return json.loads((self.scout.directory / "queue.json").read_text())
+
+    def test_step_phase_scout_runs_scout_only(self):
+        # A saved candidate and an exhausted cursor: phase=None would review now; phase='scout' must not.
+        self.seed()
+        self.assertTrue(str(self.scout.directory).startswith(self.temp.name))
+        result = self.scout.step(phase="scout")
+        self.assertEqual(result["state"], "scouting")
+        self.assertTrue(self.calls)
+        self.assertEqual([c["model"] for c in self.calls], [m.SCOUT_MODEL] * len(self.calls))
+        saved = self.queue_on_disk()["proposals"]
+        self.assertEqual(sorted(p["status"] for p in saved), ["candidate", "candidate"])
+        self.assertIn("Issue number 2", [p["title"] for p in saved])
+        with self.assertRaises(ValueError):
+            self.scout.step(phase="bogus")
+
+    def test_step_review_refuses_without_gpu_lease(self):
+        self.seed()
+        before = (self.scout.directory / "queue.json").read_bytes()
+        probes = []
+        self.scout.reachable = lambda: probes.append(1) or True
+        with mock.patch.dict(os.environ):
+            os.environ.pop("HX_GPU_LEASE", None)
+            result = self.scout.step(phase="review")
+        self.assertEqual(result["state"], "refused")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(probes, [])
+        self.assertEqual((self.scout.directory / "queue.json").read_bytes(), before)
+
+    def test_step_review_sigterm_unloads_reviewer_and_keeps_candidates(self):
+        self.seed()
+        sentinel = lambda signum, frame: None
+        original = signal.signal(signal.SIGTERM, sentinel)
+        self.addCleanup(signal.signal, signal.SIGTERM, original)
+        chat = self.chat
+        def preempting(**request):
+            if request["model"] == m.REVIEW_MODEL and request["keep_alive"] != 0:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return chat(**request)
+        self.scout.chat = preempting
+        with mock.patch.dict(os.environ, {"HX_GPU_LEASE": "lease-1"}):
+            result = self.scout.step(phase="review")
+        self.assertEqual(result["state"], "preempted")
+        self.assertIn((m.REVIEW_MODEL, 0), [(c["model"], c["keep_alive"]) for c in self.calls])
+        saved = self.queue_on_disk()["proposals"]
+        self.assertEqual([(p["id"], p["status"]) for p in saved], [("0", "candidate")])
+        self.assertNotIn("step_failure", saved[0])
+        self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+
+    def test_step_second_concurrent_call_returns_busy(self):
+        self.assertTrue(str(self.scout.directory).startswith(self.temp.name))
+        probes = []
+        self.scout.reachable = lambda: probes.append(1) or True
+        with (self.scout.directory / "step.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for phase in (None, "scout", "review"):
+                self.assertEqual(self.scout.step(phase=phase), {"state": "busy"})
+            self.assertEqual(self.scout.step(), {"state": "busy"})
+        self.assertEqual(self.calls, [])
+        self.assertEqual(probes, [])
+        # Released after the holder closes, and after each step() call.
+        self.assertEqual(self.scout.step()["state"], "scouting")
+        self.assertEqual(self.scout.step()["state"], "scouting")
+
+    def test_scout_request_sets_num_thread(self):
+        self.scout.step(phase="scout")
+        scout_calls = [c for c in self.calls if c["model"] == m.SCOUT_MODEL]
+        self.assertTrue(scout_calls)
+        for call in scout_calls:
+            self.assertEqual(call["options"], {"num_gpu": 0, "num_thread": max(1, os.cpu_count() // 2)})
+        self.write(".claude/harness/config.json", json.dumps({"proposer": {"scout_threads": 3}}))
+        self.calls.clear()
+        self.scout.step(phase="scout")
+        scout_calls = [c for c in self.calls if c["model"] == m.SCOUT_MODEL]
+        self.assertTrue(scout_calls)
+        for call in scout_calls:
+            self.assertEqual(call["options"]["num_thread"], 3)
+
+    def test_main_phase_flag_passed_to_step(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(m.Scout, "step", return_value={"state": "ok"}) as mocked_step, contextlib.redirect_stdout(out):
+                m.main(["--project", tmpdir, "--mode", "bugfix", "--once", "--phase", "review"])
+            mocked_step.assert_called_once_with(phase="review")
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1]), {"state": "ok"})
+            err = io.StringIO()
+            with mock.patch.object(m.Scout, "step", return_value={"state": "ok"}) as bad_step, contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as ctx:
+                    m.main(["--project", tmpdir, "--mode", "bugfix", "--once", "--phase", "invalid"])
+            self.assertEqual(ctx.exception.code, 2)
+            bad_step.assert_not_called()
 
 
 if __name__ == "__main__":

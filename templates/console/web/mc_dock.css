@@ -95,41 +95,21 @@
   line-height: 1;
 }
 
-/* Owner 2026-11-23: hotkey hints in the empty footer space right of the dock. Static text; '?' opens the full list.
-   Items that do not fit are clipped from the right; hidden on narrow windows. */
-.keyhints {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  gap: 14px;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  /* Owner 2026-11-23: key boxes were clipped at the bottom by overflow:hidden; room for the box border. */
-  padding: 4px 0;
-  line-height: 22px;
-  white-space: nowrap;
-  font: 13px var(--sans);
-  color: var(--ink);
-  user-select: none;
-}
 
-.keyhints > span {
-  flex: none;
+/* Phase 3: 32px status bar, 22px chips, Panes popover, ? button. */
+footer.glass { min-height: 32px; height: 32px; padding-top: 0; padding-bottom: 0; align-items: center; }
+#dock { padding: 0; gap: 4px; }
+#dock .dk { height: 22px; padding: 0 14px 0 4px; border-radius: 6px; display: inline-flex; align-items: center; gap: 5px; }
+#dock .dk { flex-direction: row; justify-content: center; }
+#dock .dk .st { top: calc(50% - 3.5px); right: 4px; }
+#dock .dk .ic { width: 16px; height: 16px; flex: none; }
+#dock .dk .ic:not(.logo) { font-size: 13px; }
+#dock .dk .lb { font-size: 11px; max-width: 90px; }
+.panes-btn, .help-btn {
+  flex: none; height: 22px; border-radius: 6px; border: 1px solid var(--edge); background: transparent;
+  color: var(--ink); font: 11px var(--sans); cursor: pointer; padding: 0 8px;
 }
-
-.keyhints kbd {
-  margin-right: 4px;
-  padding: 2px 6px;
-  border: 1px solid var(--edge-hi);
-  border-radius: 5px;
-  font: 600 12px var(--mono);
-  color: var(--ink);
-  background: rgba(140,190,255,.14);
-}
-
-@media (max-width: 1180px) {
-  .keyhints {
-    display: none;
-  }
-}
+.panes-btn:hover, .help-btn:hover, .panes-btn[aria-expanded="true"] { background: var(--glass-hi); border-color: var(--edge-hi); }
+.panes-btn:focus-visible, .help-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.panes-btn { margin-left: auto; }
+.help-btn { width: 22px; padding: 0; font-weight: 600; }

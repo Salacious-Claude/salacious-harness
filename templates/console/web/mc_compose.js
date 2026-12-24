@@ -156,7 +156,9 @@ export function mount(HX, options={}) {
     queue.replaceChildren();for(const item of s.queue.items){const row=el('div');row.append(el('p',item.text+(item.pending?' · awaiting delivery':item.uncertain?' · check Terminal':item.error?' · Failed: '+item.error:'')),...(item.uncertain||item.pending?[]:[button('Edit',()=>{const edit=el('textarea');edit.value=item.text;row.append(edit,button('Save edit',()=>{if(!item.uncertain&&!item.pending)s.queue.edit(item.id,edit.value);composer.save();render(s);}));})]),button('↑',()=>{s.queue.move(item.id,-1);composer.save();render(s);}),button('↓',()=>{s.queue.move(item.id,1);composer.save();render(s);}),button('Cancel',()=>{s.queue.cancel(item.id);composer.save();render(s);}));queue.append(row);}
     if(s.status.state==='idle'&&s.queue.items.length)queue.append(button('Send next',()=>composer.sendNext()));
   }
-  input.addEventListener('input',async()=>{composer.draft(input.value);historyIndex=0;const version=++completionEpoch;const match=input.value.match(/(?:^|\s)([@#][^\s]*)$/);suggestions.replaceChildren();
+  // Auto-grow up to 160px (redesign Phase 5); resets when the draft is cleared.
+  const grow=()=>{if(!input.style)return;input.style.height='auto';input.style.height=Math.min(input.scrollHeight||0,160)+'px';};
+  input.addEventListener('input',async()=>{grow();composer.draft(input.value);historyIndex=0;const version=++completionEpoch;const match=input.value.match(/(?:^|\s)([@#][^\s]*)$/);suggestions.replaceChildren();
     if(match)try{const refs=await composer.complete(match[1]);if(version!==completionEpoch)return;for(const ref of refs)suggestions.append(button(ref.id+' '+ref.summary,()=>{composer.state.refs.push(ref);composer.draft(input.value.replace(/[@#][^\s]*$/,(ref.id.startsWith(match[1][0])?ref.id:match[1][0]+ref.id)+' '));suggestions.replaceChildren();}));}catch(e){error.textContent=e.message;}
     if(/^(\/|\.\/)/.test(input.value))await palette(input.value);
   });

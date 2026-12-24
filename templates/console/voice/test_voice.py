@@ -258,6 +258,55 @@ class PhantomFilterTests(unittest.TestCase):
             self.assertEqual(self.jv.keep_text([self.seg(t)], 1200), '', t)
 
 
+class IsolateTests(unittest.TestCase):
+    """JARVIS_ISOLATE=1 runs each kept utterance through the voice isolator before Whisper (owner 2026-12-10)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import jarvis_voice
+        cls.jv = jarvis_voice
+
+    def setUp(self):
+        self.saved = (self.jv._isolator, self.jv._whisper, os.environ.get('JARVIS_ISOLATE'))
+        self.calls = []
+        test = self
+
+        class FakeIsolator:
+            def isolate(self, audio, sample_rate, output_sample_rate=None):
+                test.calls.append((len(audio), sample_rate, output_sample_rate))
+                return np.zeros(len(audio) - 3, np.float32)     # a few samples short, as resampling can be
+
+        class FakeWhisper:
+            def transcribe(self, audio, **kw):
+                test.heard = audio
+                return [], None
+
+        self.jv._isolator, self.jv._whisper = FakeIsolator(), FakeWhisper()
+
+    def tearDown(self):
+        self.jv._isolator, self.jv._whisper, flag = self.saved
+        if flag is None:
+            os.environ.pop('JARVIS_ISOLATE', None)
+        else:
+            os.environ['JARVIS_ISOLATE'] = flag
+
+    def test_off_by_default(self):
+        os.environ.pop('JARVIS_ISOLATE', None)
+        pcm = (np.ones(1600, np.int16) * 1000).tobytes()
+        self.jv.transcribe_default(pcm)
+        self.assertEqual(self.calls, [])
+        self.assertGreater(float(self.heard.max()), 0.0)
+
+    def test_on_isolates_before_whisper_at_16k_same_length(self):
+        os.environ['JARVIS_ISOLATE'] = '1'
+        pcm = (np.ones(1600, np.int16) * 1000).tobytes()
+        self.jv.transcribe_default(pcm)
+        self.assertEqual(self.calls, [(1600, 16000, 16000)])
+        self.assertEqual(len(self.heard), 1600)
+        self.assertEqual(self.heard.dtype, np.float32)
+        self.assertEqual(float(abs(self.heard).max()), 0.0)
+
+
 SIBLINGS = ['test_brain.py', 'test_actions.py', 'test_tts.py', 'test_talk.py']
 
 

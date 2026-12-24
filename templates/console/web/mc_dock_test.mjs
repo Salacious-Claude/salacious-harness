@@ -128,6 +128,8 @@ console.log('PASS module shape: no static import, exports present, import is DOM
   assert(!/#[0-9a-fA-F]{3,8}\b/.test(css),'mc_dock.css has no hex colours');
   assert(!/--(c-[0-9a-f]|bg-|mc-glass-)/.test(css),'mc_dock.css has no legacy CSS variables');
   assert(!/#tray\b|\.tray\b/.test(css),'mc_dock.css does not touch #tray');
+  assert(/help-btn/.test(source)&&/key:'\?'/.test(source),'footer ? button sends the help key');
+  assert(/height:\s*22px/.test(css),'dock chips are 22px');
   assert(/prefers-reduced-motion:\s*reduce/.test(css),'mc_dock.css respects reduced motion');
   console.log('PASS legacy ids removed, #dock/#conn targeted, CSS uses console.css tokens only');
 }
@@ -295,4 +297,15 @@ console.log('PASS module shape: no static import, exports present, import is DOM
     if(prevDoc===undefined)delete globalThis.document;else globalThis.document=prevDoc;
   }
   console.log('PASS mount: #dock tiles, window/log clicks, status/system re-renders, #conn + hx:conn');
+}
+
+// The queue is the Queue pane (mc_queue.js), not a dock tile (owner 2026-12-16).
+{
+  const g=dockTiles({sources:[],windows:[{index:0,name:'main',state:'',current:true},{index:6,name:'queue',state:'',current:false},{index:7,name:'zsh',state:'',current:false},{index:8,name:'gpu',state:'',current:false}]});
+  const names=g.filter(x=>x.kind==='window').map(x=>x.name);
+  assert.ok(!names.includes('queue'),'queue window not docked');
+  assert.ok(!names.includes('gpu'),'gpu window not docked');
+  assert.deepEqual(names,[],'no queue, gpu or stray shell tile');
+  assert.equal(mod.DOCK_WINDOWS.includes('queue'),false);
+  assert.equal(mod.DOCK_WINDOWS.includes('gpu'),false);
 }

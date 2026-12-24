@@ -25,6 +25,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+HARNESS_DIR = os.path.dirname(HERE)
+_SESSION_API = None
 MAX_MESSAGE = 64 * 1024
 CLAUDE_IDLE_PROMPT = r'(?m)^\s*[\u276f>]\s*$'
 # Same words as backend.claude_ready(); not 'permission'/'allow' (the ready status line says 'bypass permissions on').
@@ -73,9 +75,24 @@ def default_harness_dir(name=None, run=None):
     return None
 
 
+def _session_api():
+    global _SESSION_API
+    if _SESSION_API is None:
+        for directory in (os.path.join(HARNESS_DIR, 'harness'), HARNESS_DIR):
+            path = os.path.join(directory, 'session_api.py')
+            if os.path.isfile(path):
+                spec = importlib.util.spec_from_file_location('_session_send_session_api', path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                _SESSION_API = module
+                break
+        else:
+            raise FileNotFoundError('session_api.py not found')
+    return _SESSION_API
+
+
 def tmux(*args, run=None):
-    run = run or subprocess.run
-    result = run(['tmux', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+    result = _session_api().raw_bytes(*args, run=run or None)
     if result.returncode:
         raise SendError('tmux', 'tmux %s failed: %s' % (args[0], os.fsdecode(result.stderr or b'').strip()[:200]))
     return os.fsdecode(result.stdout)

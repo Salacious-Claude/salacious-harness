@@ -26,3 +26,5 @@ Rules:
 - From the soft line up (`./hx status` names the zone), end every turn that used tools with an amendment line or a new block as the last tool call. The Stop hook blocks the stop once while work is newer than the RESUME, and `/compact` is refused until the record is current.
 - Before the block, run `./hx status` and report its verdict. The RESUME block is the last write; when compacting, it is the last write before `./hx compact`, and `./hx compact` is the last tool call.
 - Finish with exactly: "checkpointed CP<n>, checkpoint current, safe to /compact". When the checkpoint is for a compaction, run `./hx compact` after the block as the last tool call and start no new work in that turn: the session compacts itself when the turn ends. Never ask the user to compact. Outside tmux, `./hx compact` cannot type `/compact`, and the closing line only tells the user it is safe to type `/compact`.
+
+A file under /tmp or the session scratchpad that the next step needs: name its full path in the block. The harness keeps a copy in `.claude/harness/state/rescue/` and restores it after a reboot; the job that ran there does not survive, so say how to rerun it.

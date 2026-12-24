@@ -2,23 +2,105 @@
    toasts, boot) is ported from the approved mockup (.claude/harness/state/console-mockup); the content rules below
    it style what console.js draws into the renderer hosts, on the same tokens. UI text is --sans; the terminal,
    logs and code are --mono. */
-:root{
-  --bg:#05070d; --ink:#e8eefc; --dim:#8a97b4; --faint:#4a5675;
-  --glass:rgba(14,20,36,.58); --glass-hi:rgba(28,38,66,.72); --edge:rgba(140,170,255,.14); --edge-hi:rgba(140,190,255,.45);
-  --cyan:#5ee7ff; --violet:#a07bff; --pink:#ff5fb8; --lime:#7dffa8; --amber:#ffc35e; --red:#ff4d6a;
-  --accent:var(--cyan); --accent2:var(--violet);
-  --r:16px; --spring:cubic-bezier(.34,1.56,.64,1); --ease:cubic-bezier(.22,1,.36,1);
-  --mono:"Cascadia Code","JetBrains Mono",Consolas,monospace; --sans:"Segoe UI Variable","Segoe UI",Inter,system-ui,sans-serif;
+:root {
+  /* ---- Surface Hierarchy (Obsidian / Graphite) ---- */
+  --bg-0: #07090d;                 /* Deepest app canvas & terminal well */
+  --bg-1: #0c1017;                 /* Header, status bar, left rail */
+  --bg-2: #111620;                 /* Pane bodies, cards, table container */
+  --bg-3: #171e2b;                 /* Hover states, active inputs, subtle pills */
+  --bg-elevated: rgba(18, 24, 36, 0.96); /* Floating popovers, palette, modals */
+
+  /* ---- Borders & Hairlines ---- */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border-focus: rgba(56, 189, 248, 0.55);
+
+  /* ---- Typography Ink ---- */
+  --ink-primary: #eef2f8;          /* Primary labels, headings, active text */
+  --ink-secondary: #94a3b8;        /* Secondary metadata, inactive tabs */
+  --ink-muted: #5b677c;            /* Micro-labels, timestamps, placeholders */
+  --ink-inverse: #061018;          /* Text on bright accent fills */
+
+  /* ---- Semantic & Accent Palette ---- */
+  --accent: #38bdf8;               /* Primary active signal (Electric Ice Cyan) */
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-2: #818cf8;             /* Secondary gradient/role accent (Indigo) */
+  --ok: #34d399;                   /* Emerald — connected, pass, done, working */
+  --ok-soft: rgba(52, 211, 153, 0.14);
+  --warn: #f59e0b;                 /* Amber — 70-89% quota, needs_you, held */
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --crit: #f43f5e;                 /* Rose-red — >=90% quota, error, tripped */
+  --crit-soft: rgba(244, 63, 94, 0.16);
+  --pink: #ec4899;                 /* Role accent (Tester / ComfyUI) */
+
+  /* ---- Typography (Strict CSP 'self' — Local System / Vendored Only) ---- */
+  --sans: "Segoe UI Variable Text", "Segoe UI Variable", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --text-xs: 10px;                 /* Micro-caps headers, badge counts */
+  --text-sm: 11.5px;               /* Metadata, status bar, secondary controls */
+  --text-base: 13px;               /* Primary UI body, composer text */
+  --text-md: 14px;                 /* Modal titles, empty state headings */
+
+  /* ---- Spacing & Layout Dimensions ---- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --header-h: 52px;
+  --footer-h: 32px;
+  --rail-w: 224px;
+  --rail-w-mini: 56px;
+  --pane-head-h: 32px;
+  --shell-gap: 8px;
+
+  /* ---- Radii ---- */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-pill: 999px;
+
+  /* ---- Elevation & Motion ---- */
+  --shadow-pane: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px rgba(0, 0, 0, 0.32);
+  --shadow-float: 0 1px 0 rgba(255, 255, 255, 0.08) inset, 0 20px 50px rgba(0, 0, 0, 0.65);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+
+  /* ---- Legacy Token Aliases (Keep all existing mc_*.css working during migration) ---- */
+  --bg: var(--bg-0);
+  --ink: var(--ink-primary);
+  --dim: var(--ink-secondary);
+  --faint: var(--ink-muted);
+  --glass: var(--bg-2);
+  --glass-hi: var(--bg-3);
+  --edge: var(--border-default);
+  --edge-hi: var(--border-strong);
+  --cyan: var(--accent);
+  --violet: var(--accent-2);
+  --lime: var(--ok);
+  --amber: var(--warn);
+  --red: var(--crit);
+  --accent2: var(--accent-2);
+  --r: var(--r-md);
+  --spring: var(--ease-snappy);
 }
-body.alert{--accent:var(--red);--accent2:#ff8a3d}
+
+body.alert {
+  --accent: var(--crit);
+  --accent-soft: var(--crit-soft);
+  --accent2: #fb923c;
+}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:13px/1.4 var(--sans);overflow:hidden}
 canvas.bg{position:fixed;inset:0;width:100%;height:100%;z-index:0;display:block}
-#app{position:relative;z-index:1;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:84px 1fr 74px;height:100%;padding:10px 12px;gap:10px}
+#app{position:relative;z-index:1;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:var(--header-h) minmax(0, 1fr) var(--footer-h);height:100%;padding:10px 12px;gap:10px}
 [hidden]{display:none!important}
 
 /* ---------- glass ---------- */
-.glass{background:var(--glass);backdrop-filter:blur(18px) saturate(1.4);-webkit-backdrop-filter:blur(18px) saturate(1.4);
+.glass{background:var(--glass);
   border:1px solid var(--edge);border-radius:var(--r);box-shadow:0 10px 40px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.06)}
 
 /* ---------- header ---------- */
@@ -104,6 +186,7 @@ main{display:grid;grid-template-columns:230px minmax(0,1fr);gap:10px;min-height:
 .pane>h3 .live{width:7px;height:7px;border-radius:50%;background:var(--lime);box-shadow:0 0 10px var(--lime);animation:breathe 2s infinite}
 .pane>h3 .pane-project{font:700 13px var(--sans);letter-spacing:.04em;text-transform:none;color:var(--ink)}
 .pane>h3 .pane-models{display:flex;gap:4px;min-width:0;overflow:hidden;flex-wrap:nowrap}
+.pane>h3 .pane-tokens{margin-left:auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:11px;font-weight:400;opacity:.65}
 .pane>h3 .model-chip{font:500 10px var(--mono);letter-spacing:0;text-transform:none;color:var(--dim);border:1px solid var(--edge);border-radius:6px;padding:1px 6px;white-space:nowrap;cursor:help}
 .pane>h3 .model-chip.fallback{color:var(--amber);border-color:var(--amber);box-shadow:0 0 8px color-mix(in srgb,var(--amber) 40%,transparent)}
 .pane>h3 .act{margin-left:auto;display:flex;gap:4px}
@@ -139,7 +222,7 @@ footer{display:flex;align-items:center;gap:8px;padding:0 12px;min-width:0}
 .conn.on::before{background:var(--lime);box-shadow:0 0 8px var(--lime)}
 
 /* ---------- palette ---------- */
-.veil{position:fixed;inset:0;background:rgba(2,4,10,.55);backdrop-filter:blur(6px);z-index:80;display:grid;place-items:start center;padding-top:14vh;
+.veil{position:fixed;inset:0;background:rgba(2,4,10,.72);z-index:80;display:grid;place-items:start center;padding-top:14vh;
   opacity:0;pointer-events:none;transition:opacity .25s}
 .veil.on{opacity:1;pointer-events:auto}
 .pal{width:min(640px,92vw);padding:0;transform:translateY(-20px) scale(.96);transition:transform .45s var(--spring)}
@@ -151,7 +234,7 @@ footer{display:flex;align-items:center;gap:8px;padding:0 12px;min-width:0}
 .pal li kbd{margin-left:auto;font:10px var(--mono);color:var(--faint)}
 .pal li span.k{font:700 9px var(--sans);letter-spacing:.1em;color:var(--accent);width:56px}
 /* The live dialogs (palette, help, settings) open by the hidden attribute: the veil look without the .on switch. */
-.overlay{position:fixed;inset:0;background:rgba(2,4,10,.55);backdrop-filter:blur(6px);z-index:80;display:grid;place-items:start center;padding-top:14vh}
+.overlay{position:fixed;inset:0;background:rgba(2,4,10,.72);z-index:80;display:grid;place-items:start center;padding-top:14vh}
 .overlay .pal{transform:none}
 .overlay-card{width:min(640px,92vw);max-height:72vh;overflow:auto;padding:18px 20px;color:var(--ink)}
 .overlay-card h2{margin:0 0 10px;font:600 11px var(--sans);letter-spacing:.18em;text-transform:uppercase;color:var(--dim)}
@@ -413,3 +496,18 @@ button.mini:hover{border-color:var(--edge-hi)}
 .mc-empty-strip{display:flex;align-items:center;gap:6px;padding:2px 4px;flex-wrap:nowrap;overflow:hidden;min-width:0;flex:0 1 auto}
 .mc-empty-chip{font:500 11px var(--sans);padding:3px 9px;border:1px solid var(--edge);border-radius:9px;background:var(--glass-hi);color:var(--dim);cursor:pointer;white-space:nowrap}
 .mc-empty-chip:hover{color:var(--ink);border-color:var(--edge-hi)}
+
+.scout-banner{display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;padding:6px 8px;margin-bottom:6px;border-radius:6px;background:rgba(128,128,128,.12);border-left:4px solid #888}
+.scout-banner b{letter-spacing:.05em}
+.scout-banner[data-state=running]{border-left-color:#3fb950}.scout-banner[data-state=running] .scout-dot{color:#3fb950}
+.scout-banner[data-state=pausing],.scout-banner[data-state=paused]{border-left-color:#d29922}.scout-banner[data-state=pausing] .scout-dot,.scout-banner[data-state=paused] .scout-dot{color:#d29922}
+.scout-banner[data-state=stopping],.scout-banner[data-state=stopped]{border-left-color:#8b949e}.scout-banner .scout-dot{color:#8b949e}
+
+/* GPU budget (owner 2026-12-19: the console must cost about 1% GPU). An animation that runs forever repaints at the
+   display refresh rate and forces everything layered over it to re-composite each frame, so none
+   loops: state is shown by colour and a static glow. One-shot entrance animations stay. */
+.orb,.orb::after,.ticker span,.gauge.hot .val,.sess.need,.sess .ring .dot,.pane>h3 .live,
+.fleet-dot.attn-permission,.voice-state[data-pulse=true],.boot .boot-msg::after,.boot-core i,.boot-core b{animation:none!important}
+.sess.need{box-shadow:0 0 0 2px var(--amber),0 0 20px rgba(255,190,70,.35)}
+.gauge.hot .val{box-shadow:0 0 12px var(--red)}
+.ticker span{transform:none}

@@ -14,3 +14,5 @@
 .mc-new-session .ns-target{margin-top:6px;color:var(--dim);font-size:12px;overflow-wrap:anywhere}.mc-new-session select{min-width:0;max-width:100%}
 
 .mc-new-session .ns-blocked{padding:10px;border:1px solid var(--accent);border-radius:8px;overflow-wrap:anywhere}
+
+.mc-new-session .ns-hint{margin-top:6px;color:var(--dim);font-size:12px;overflow-wrap:anywhere}

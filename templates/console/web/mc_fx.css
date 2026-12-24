@@ -116,7 +116,6 @@ html #boot {
     radial-gradient(ellipse at 30% 35%, color-mix(in srgb, var(--cyan) 26%, transparent), transparent 60%),
     radial-gradient(ellipse at 70% 65%, color-mix(in srgb, var(--violet) 22%, transparent), transparent 65%),
     var(--bg);
-  backdrop-filter: blur(6px);
 }
 
 html #boot.gone {

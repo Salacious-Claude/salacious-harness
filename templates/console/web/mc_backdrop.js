@@ -1,8 +1,10 @@
 // mc_backdrop: ambient WebGL nebula driven by console.css :root tokens, with red spend-guard state.
 // No static imports and no DOM/window access at top level. Pure logic is exported; all DOM work happens
 // inside mount(HX). Every frame comes from HX.fx.ticker, so the nebula follows the shared budget:
-// 30 fps focused, 1 fps unfocused, stopped when the page is hidden or reduced motion is on.
+// ticker 30 fps focused but the nebula redraws once per NEBULA_MS (1 s; GPU budget), 1 fps unfocused, stopped when the page is hidden. Under prefers-reduced-motion: reduce
+// it draws one static frame and runs no frame loop. Low-opacity ambient mesh/stars, no glow passes.
 
+export const NEBULA_MS=1000;
 const num=(v,d=0)=>Number.isFinite(v)?v:d;
 const clamp01=v=>Math.min(1,Math.max(0,num(v)));
 
@@ -76,8 +78,9 @@ export function nebulaUniforms({activity=0,guardTripped=false,t=0,tokens=null}={
   const a=clamp01(activity),time=num(t);
   const pal=tokens?tokenPalette(tokens):DEFAULT_PALETTE;
   const p=guardTripped?pal.guard:pal.calm;
-  let intensity=0.35+0.55*a;
-  if(guardTripped)intensity+=0.08*(0.5+0.5*Math.sin(time*2));
+  // Ambient only: low base intensity, gentle activity response, faint guard pulse.
+  let intensity=0.2+0.35*a;
+  if(guardTripped)intensity+=0.04*(0.5+0.5*Math.sin(time*2));
   return {
     time,
     activity:a,
@@ -103,12 +106,14 @@ void main(){
  vec2 uv=(gl_FragCoord.xy-.5*u_res)/min(u_res.x,u_res.y);float tt=u_time*.03;
  vec2 q=vec2(fbm(uv*1.6+tt),fbm(uv*1.6-tt+3.1));
  float f=fbm(uv*1.8+q*1.7+tt*.5);
- vec3 a=mix(u_bg+u_c1*.14,u_bg+u_c2*.34,q.x);
- vec3 b=mix(u_c1,u_c2,q.y);
- vec3 col=mix(a,b,f*f*(.45+.85*u_intensity));
- col*=smoothstep(1.3,.12,length(uv));
- col+=.012*h(gl_FragCoord.xy+u_time);
- gl_FragColor=vec4(u_bg*.65+col*.82,1.);
+ vec3 a=mix(u_bg+u_c1*.06,u_bg+u_c2*.12,q.x);
+ vec3 b=mix(u_c1,u_c2,q.y)*.5;
+ vec3 col=mix(a,b,f*f*(.2+.4*u_intensity));
+ col*=smoothstep(1.4,.2,length(uv));
+ float st=step(.9985,h(floor(gl_FragCoord.xy)));
+ col+=st*.18*mix(u_c1,u_c2,q.x);
+ col+=.006*h(gl_FragCoord.xy+u_time);
+ gl_FragColor=vec4(u_bg*.88+col*.4,1.);
 }`;
 
 export function mount(HX){
@@ -178,13 +183,14 @@ export function mount(HX){
     return true;
   }
 
-  function draw(now,dt){
-    if(!gl||reduced()||gl.isContextLost())return;
+  // paint(dt,still): one GL frame. still=true renders a static frame (reduced motion) without advancing phase.
+  function paint(dt,still){
+    if(!gl||gl.isContextLost())return;
     const scale=0.5*Math.min(2,win.devicePixelRatio||1);
     const w=Math.max(1,Math.round((win.innerWidth||1)*scale)),h=Math.max(1,Math.round((win.innerHeight||1)*scale));
     if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
     const a=level(Date.now());
-    phase+=Math.min(dt||0,1000)/1000*(0.5+1.5*a);
+    if(!still)phase+=Math.min(dt||0,1000)/1000*(0.5+1.5*a);
     if(!cachedTokens)cachedTokens=readTokens();
     const u=nebulaUniforms({activity:a,guardTripped:syncGuard(),t:phase,tokens:cachedTokens});
     gl.viewport(0,0,w,h);
@@ -195,8 +201,31 @@ export function mount(HX){
     if(canvas.classList.contains('mc-nebula-fallback'))fallback(false);
   }
 
-  const startDraw=()=>{if(!unsub&&ticker&&gl)unsub=ticker.subscribe(draw);};
+  // Ticker callback: animated frames only while reduced motion is off.
+  // Owner 2026-12-19: the whole console must cost about 1% GPU. The 18px glass blur re-composites over the
+  // nebula on every drawn frame, so the nebula redraws at most once per NEBULA_MS (the ticker still runs at its own rate).
+  let lastDraw=-Infinity,acc=0;
+  function draw(now,dt){
+    if(reduced()){stopDraw();paint(0,true);return;}
+    acc+=dt||0;
+    if(now-lastDraw<NEBULA_MS)return;
+    lastDraw=now;const step=acc;acc=0;
+    paint(step,false);
+  }
+
   const stopDraw=()=>{if(unsub){unsub();unsub=null;}};
+  // Under prefers-reduced-motion: reduce, draw one static frame and subscribe to no frame loop.
+  const startDraw=()=>{
+    if(!gl)return;
+    if(reduced()){stopDraw();paint(0,true);return;}
+    if(!unsub&&ticker)unsub=ticker.subscribe(draw);
+  };
+  // React to the media query's change event: stop or resume animation without a reload.
+  const onMotionChange=()=>{if(reduced())stopDraw();startDraw();};
+  if(mq){
+    if(typeof mq.addEventListener==='function')mq.addEventListener('change',onMotionChange);
+    else if(typeof mq.addListener==='function')mq.addListener(onMotionChange);
+  }
   canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();stopDraw();fallback(true);});
   canvas.addEventListener('webglcontextrestored',()=>{cachedTokens=null;if(init())startDraw();});
   if(!ticker)fallback(true);

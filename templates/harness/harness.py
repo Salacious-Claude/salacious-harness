@@ -3,7 +3,11 @@
 
   hx console [--session NAME] [--check]  native Windows tmux console\n  hx console update [--dry-run] [--web-only] [--no-restart]  update the Windows console
   hx status            context size and verdict, agents, Codex login and queue, idle-compaction flag, MemPalace writer lease
+  hx statusline [full|min|show]  Claude Code status line of this project: min (default) is empty, full shows context,
+                       quotas and park state
   hx compact           the session compacts itself: types /compact into its own tmux pane when the turn ends
+  hx park-override [MIN|off|status]  owner only: let external sessions lift parks for MIN minutes (default 30)
+  hx unpark --remote [--only NAME]  unpark the parked sessions of other projects while the override is active
   hx verify            self-test of the installed harness; ends with "harness verify: PASS|FAIL"
   hx tabs              one tmux tab per agent role (live feeds, no token cost); needs to run inside tmux
   hx panes             the same feeds as panes beside the current pane
@@ -19,15 +23,28 @@
   hx models            per-role model, effort and fallback chain (main, planner, explorer, worker, tester);
                        `hx models set <role> --model M --effort E --fallback A,B`, `hx models fallback on|off <role|all>`
   hx route run "<request>" [--test CMD] [--apply] | status | scout "<query>" PATTERN
+                       | web "<question>" URL|--search Q (Firecrawl Local page or search, read by free Flash-Lite)
                        multi-model routing across Claude, Codex and Gemini (ROUTING.md); headless driver
   hx explore "<q>"     read-only repository question for Gemini Flash (free-tier key in .env); exit 3 = use the
                        Claude explorer agent
   hx digest <file|-> "<question>"  ask Gemini Flash-Lite about a large file or stdin; exit 2 = read in parts
   hx spend status|resume|calibrate  spend measurements, owner release, suggested limits
+  hx gemini-cap [PCT [--until "YYYY-MM-DD HH:MM"] | off]  owner only: show, set or clear a temporary Gemini week line
+                       (default end: the week reset)
+  hx gpu run [--vram N] [--eta T] [--] cmd... | status [--json]  machine-wide local GPU queue
+  hx cpu run [--eta T] [--] cmd... | status [--json]  machine-wide CPU/RAM admission queue for heavy jobs
+  hx disk [status [--json]] | allow-copy [--min N] | cap on|off  machine-wide disk claims and the kernel cap
+  hx colab status|usage|jobs|request|allow|deny|run|stop|resume|log  manage Colab jobs (see hx colab --help)
   hx codex ...         Codex delegation queue (see .claude/harness/CODEX.md)
   hx rename NEW_NAME [--apply]  move the project to a new folder and name (dry run first; --undo)
   hx harness-bug "<title>" [--detail "<text>"] | list | close <id> --note "<text>" | status [--clear]  file, list, close or check harness bugs
   hx graph [--check]   build or refresh the graphify knowledge graph in the background (--check: report only)
+  hx freeze [--reason TEXT] | status, hx unfreeze   stop (or allow again) new route and Codex work in every project
+  hx selftest [args]   harness self-test (selftest.py; see hx selftest --help)
+  hx release [args]    harness release helper (release.py; see hx release --help)
+  hx announce "<text>" [--hold] | list | clear [ID]  send, list or clear global announcements
+  hx proposer status [--json] | done ID --why TEXT | drop ID --why TEXT  proposer daemon status and open findings
+  hx proposer stats [--days N] | mode [auto|manual]  proposer cost/yield stats; show or set the drive
 """
 import glob
 import json
@@ -42,10 +59,58 @@ import time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import session_api  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(HERE))
 ROLES = ['explorer', 'worker', 'tester', 'planner', 'codex']
+# Feed tabs/panes: one per agent role, plus the machine-wide GPU and CPU queue tab 'queue' (owner 2026-12-16;
+# it was named 'gpu' before 1.0.416, OLD_QUEUE_FEED, and cmd_tabs renames such a window).
+FEEDS = ROLES + ['queue']
+OLD_QUEUE_FEED = 'gpu'
+GPU_FEED_SECONDS = 20
 GUARD = os.path.join(HERE, 'ctx_guard.py')
 WATCH = os.path.join(HERE, 'agent_watch.py')
+
+
+def _median(xs):
+    """Median of timing samples; verify timing checks judge it, not the max (one spike is load, not a bug)."""
+    xs = sorted(xs)
+    return xs[len(xs) // 2]
+
+
+def _timing_budget(ms):
+    """A verify timing budget scaled by host load: busy sibling sessions slow every sample, not the code under test.
+    1 + load/cores, between 1x and 3x; a host where load cannot be read keeps the plain budget."""
+    try:
+        factor = 1 + os.getloadavg()[0] / (os.cpu_count() or 1)
+    except (OSError, AttributeError):
+        factor = 1
+    return ms * min(3.0, max(1.0, factor))
+
+
+def _host_busy():
+    """Load at half the cores or more, or IO stalls (PSI io some avg10 >= 10%): timing samples measure the host."""
+    try:
+        if os.getloadavg()[0] >= (os.cpu_count() or 1) / 2:
+            return True
+    except (OSError, AttributeError):
+        pass
+    try:
+        with open('/proc/pressure/io') as f:
+            return float(f.readline().split('avg10=')[1].split()[0]) >= 10
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def _timing_check(c, times, ms, what):
+    """Median of times (ms) against the load-scaled budget. Over budget fails on a quiet host, warns on a busy one."""
+    budget, median = _timing_budget(ms), _median(times)
+    report = c.warn if median >= budget and _host_busy() else c.ok
+    report(median < budget, '%s: median %.2f ms (max %.2f, budget %.0f)' % (what, median, max(times), budget))
+
+
 CODEX = os.path.join(HERE, 'codex_delegate.py')
 
 
@@ -66,11 +131,32 @@ def source_tree_without_config(here=HERE):
             and not os.path.exists(os.path.join(here, 'config.json')))
 
 
+def _tmux_output_runner(argv, **_kwargs):
+    # The harness reads stdout even when tmux exits nonzero, with no time limit.
+    _, stdout, _ = session_api.raw(*argv[1:], timeout=None)
+    return subprocess.CompletedProcess(argv, 0, stdout)
+
+
 def tmux(*args):
-    return subprocess.run(['tmux'] + list(args), capture_output=True, text=True).stdout.strip()
+    if args[:2] == ('display', '-p'):
+        if len(args) == 3:
+            return session_api.display(None, args[2], run=_tmux_output_runner).strip()
+        if len(args) == 5 and args[2] == '-t' and args[3] is not None:
+            return session_api.display(args[3], args[4], run=_tmux_output_runner).strip()
+    if len(args) == 3 and args[:2] == ('list-panes', '-F'):
+        return session_api.list_panes(args[2], all_sessions=False, run=_tmux_output_runner).strip()
+    _, stdout, _ = session_api.raw(*args, timeout=None)
+    return stdout.strip()
 
 
 def watch_cmd(role):
+    if role in ('queue', OLD_QUEUE_FEED):
+        # Live `./hx gpu status`, then `./hx cpu status` below it in the same tab: reads the lease files,
+        # nvidia-smi and /proc only, no tokens.
+        hx = os.path.join(HERE, 'harness.py')
+        return ("sh -c 'while :; do out=$(nice -n 19 python3 \"%s\" gpu status 2>&1); cpu=$(nice -n 19 python3 \"%s\" cpu status 2>&1); "
+                "printf \"\\033[H\\033[2J\"; date +%%H:%%M:%%S; echo \"$out\"; echo; echo \"$cpu\"; sleep %d; done'"
+                % (hx, hx, GPU_FEED_SECONDS))
     return "python3 '%s' %s" % (WATCH, role)
 
 
@@ -81,7 +167,14 @@ def cmd_tabs(missing=False):
         print('not inside tmux; run: ./hx start')
         return 1
     have = tmux('list-windows', '-F', '#{window_name}').split('\n')
-    for r in ROLES:
+    if OLD_QUEUE_FEED in have and 'queue' not in have:
+        # Owner 2026-12-16: the 'gpu' tab is now 'queue' and shows the CPU queue too; rename it and restart its loop.
+        old = tmux('list-windows', '-F', '#{window_name} #{window_id}').split('\n')
+        wid = next(line.split()[1] for line in old if line.split()[:1] == [OLD_QUEUE_FEED])
+        tmux('rename-window', '-t', wid, 'queue')
+        tmux('respawn-pane', '-k', '-t', wid, watch_cmd('queue'))
+        have.append('queue')
+    for r in FEEDS:
         if r in have:
             continue
         w = tmux('new-window', '-d', '-n', r, '-P', '-F', '#{window_id}', watch_cmd(r))
@@ -103,7 +196,7 @@ def cmd_panes():
         return 0
     main = tmux('display', '-p', '#{pane_id}')
     p = None
-    for r in ROLES:
+    for r in FEEDS:
         if p is None:
             p = tmux('split-window', '-h', '-d', '-l', '42%', '-t', main, '-P', '-F', '#{pane_id}', watch_cmd(r))
         else:
@@ -138,12 +231,45 @@ def session_config_dir(sid, home=None):
     return ''
 
 
-def config_dir_prefix(sid, env=None, home=None):
+def recorded_sid():
+    try:
+        return open(os.path.join(HERE, 'state', 'session')).read().strip()
+    except OSError:
+        return ''
+
+
+def pick_session(env=None, home=None, state_dir=None, root=None):
+    """(sid, config_dir, reason) of the conversation `./hx start` resumes, chosen by session_pick.pick for
+    root (default ROOT) with its state dir (default this harness's state/).
+    Fails open: a broken pick falls back to the sid in state/session with no picked config dir."""
+    env = os.environ if env is None else env
+    state_dir = state_dir or os.path.join(HERE, 'state')
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import session_pick
+        p = session_pick.pick(state_dir, root or ROOT, env, home or os.path.expanduser('~'))
+        return p['sid'], p['config_dir'], p['reason']
+    except Exception:  # noqa: BLE001 - a broken pick never blocks a start
+        try:
+            sid = open(os.path.join(env.get('HARNESS_STATE_DIR') or state_dir, 'session')).read().strip()
+        except OSError:
+            sid = ''
+        return sid, None, 'recorded session' if sid else 'no earlier conversation found: starting new'
+
+
+def config_dir_prefix(sid, env=None, home=None, config_dir=None):
     """'CLAUDE_CONFIG_DIR=<dir> ' when the shell lacks it and the session lives outside ~/.claude. A console
     restore types `./hx start` into a fresh shell: without this `claude --resume` looked in ~/.claude and
-    said "No conversation found with session ID" (owner 2026-11-22)."""
+    said "No conversation found with session ID" (owner 2026-11-22). config_dir: the account of the
+    transcript session_pick chose; when given, `claude --resume` must look there whatever the shell has."""
     import shlex
     env = os.environ if env is None else env
+    if config_dir:
+        current = env.get('CLAUDE_CONFIG_DIR') or os.path.join(home or os.path.expanduser('~'), '.claude')
+        if os.path.realpath(config_dir) == os.path.realpath(current):
+            return ''
+        return 'CLAUDE_CONFIG_DIR=%s ' % shlex.quote(config_dir)
     if env.get('CLAUDE_CONFIG_DIR'):
         return ''
     d = session_config_dir(sid, home)
@@ -160,23 +286,22 @@ def ensure_harness_window(clone: str) -> str:
     try:
         if 'TMUX' not in os.environ:
             return manual
-        r = subprocess.run(['tmux', 'list-windows', '-F', '#{window_name}'],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode != 0:
+        rc, stdout, _ = session_api.raw('list-windows', '-F', '#{window_name}', timeout=10)
+        if rc != 0:
             return manual
-        if 'harness' in (r.stdout or '').split('\n'):
+        if 'harness' in (stdout or '').split('\n'):
             return 'exists'
-        sid = ''
-        try:
-            sid = open(os.path.join(HERE, 'state', 'session')).read().strip()
-        except OSError:
-            pass
+        # The window runs Claude in the clone: pick the clone's own transcript (its state, not ours).
+        env = {k: v for k, v in os.environ.items() if k != 'HARNESS_STATE_DIR'}
+        sid, picked_dir, reason = pick_session(env=env, state_dir=os.path.join(
+            clone, '.claude', 'harness', 'state'), root=clone)
+        print('harness window: picked %s (%s)' % (sid, reason) if sid else 'harness window: ' + reason,
+              file=sys.stderr)
         base = config().get('claude_cmd') or 'claude'
         if 'CLAUDE_CONFIG_DIR' not in base and os.path.basename(base.split()[0]) == 'claude':
-            base = config_dir_prefix(sid) + base
-        r = subprocess.run(['tmux', 'new-window', '-d', '-n', 'harness', '-c', clone, base],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode != 0:
+            base = config_dir_prefix(sid, config_dir=picked_dir) + base
+        rc, _, _ = session_api.raw('new-window', '-d', '-n', 'harness', '-c', clone, base, timeout=10)
+        if rc != 0:
             return manual
         return 'started'
     except Exception:  # noqa: BLE001 - starting the window is best effort; the caller prints the command
@@ -196,17 +321,133 @@ def _start_harness_window():
         pass
 
 
-def cmd_start(args):
-    name = config().get('tmux_session') or re.sub(r'\W', '-', os.path.basename(ROOT))
-    sid = ''
+RESUME_PROMPT = ('Session restored after a crash or restart. '
+                 'Continue from the injected checkpoint: carry out its Next step.')
+
+
+def _resume_crash_report(state_dir, transcript):
+    import fcntl
+    from pathlib import Path
+    import crash_recovery
+
+    boot = crash_recovery.boot_id()
+    if not boot:
+        return None
+    state = Path(os.environ.get('HARNESS_STATE_DIR') or state_dir)
     try:
-        sid = open(os.path.join(HERE, 'state', 'session')).read().strip()
-    except OSError:
-        pass
+        lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = crash_recovery._read_json(state / 'boot.json')
+        report = crash_recovery.stored(state)
+        if report and report.get('boot_id') != boot:
+            report = None
+        previous_boot = previous.get('boot_id')
+        if not previous_boot or previous_boot == boot:
+            return report
+
+        import ctx_guard
+        turn_state = ctx_guard.open_text(state / 'turn_state')
+        codex_state = Path(os.environ.get('HARNESS_CODEX_STATE') or state / 'codex')
+        tasks = crash_recovery._read_json(codex_state / 'queue.json').get('tasks')
+        bt = crash_recovery.boot_time()
+        shells = []
+        try:
+            sid = ctx_guard.open_text(state / 'session')
+            if re.fullmatch(r'[A-Za-z0-9_-]{1,80}', sid):
+                record = crash_recovery._read_json(state / 'sessions' / (sid + '.json'))
+                transcript = record.get('transcript') or transcript
+            turn = turn_state.split()
+            at = int(turn[1]) if turn[:1] == ['busy'] and len(turn) > 1 and turn[1].isdigit() else bt
+            shells = ctx_guard._live_bg_task_ids(transcript, now=at, shells_only=True)
+        except Exception:
+            pass
+        recent_h = config().get('crash_recent_h', crash_recovery.DEFAULT_RECENT_H)
+
+        # detect advances boot.json. Stage its inputs so SessionStart can still
+        # consume the saved report and advance the real marker exactly once.
+        live_runs = list(crash_recovery._live_runs(state / 'route' / 'runs'))
+        with tempfile.TemporaryDirectory(prefix='.resume-crash-', dir=state) as tmp:
+            scratch = Path(tmp)
+            crash_recovery._write_json(scratch / 'boot.json', previous)
+            if report:
+                crash_recovery._write_json(scratch / 'crash_report.json', report)
+            for path, _ in live_runs:
+                target = scratch / path.relative_to(state)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+            state_override = os.environ.pop('HARNESS_STATE_DIR', None)
+            try:
+                report = crash_recovery.detect(scratch, boot, turn_state, tasks, background_tasks=shells,
+                                               boot_time=bt, recent_h=recent_h)
+            finally:
+                if state_override is not None:
+                    os.environ['HARNESS_STATE_DIR'] = state_override
+        if report and report.get('boot_id') == boot:
+            crash_recovery._write_json(state / 'crash_report.json', report)
+            ids = ({run['id'] for run in report.get('route_runs') or ()} | set(report.get('stale_runs') or ()))
+            crash_recovery._interrupt([(path, data) for path, data in live_runs if path.parent.name in ids],
+                                      report['interrupted_at'])
+            return report
+        return None
+    finally:
+        os.close(lock)
+
+
+def resume_prep(sid, config_dir, root=None, state_dir=None):
+    """Before `claude --resume <sid>`: repair the picked transcript (transcript_repair.repair, backups in
+    <state>/transcript_backups) and return the continue prompt when transcript_repair.needs_continue is
+    true or the current boot's crash report indicates lost work."""
+    prompt, path = '', ''
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import session_pick
+        import transcript_repair
+        state_dir = state_dir or _state_dir()
+        path = os.path.join(config_dir, 'projects', session_pick.mangle(root or ROOT), sid + '.jsonl')
+        if os.path.isfile(path):
+            dropped = transcript_repair.repair(path, os.path.join(state_dir, 'transcript_backups'))
+            if dropped:
+                print('repaired transcript %s: dropped %d line(s)' % (path, dropped), file=sys.stderr)
+            if transcript_repair.needs_continue(path):
+                prompt = RESUME_PROMPT
+    except Exception as ex:  # noqa: BLE001 - a broken repair never blocks a start
+        print('transcript repair skipped: %s' % ex, file=sys.stderr)
+    if not path:
+        return prompt
+    try:
+        import crash_recovery
+        if crash_recovery.lost_work(_resume_crash_report(state_dir, path)):
+            prompt = RESUME_PROMPT
+    except Exception as ex:
+        print('crash recovery skipped: %s' % ex, file=sys.stderr)
+    return prompt
+
+
+def cmd_start(args):
+    if not shutil.which('tmux'):
+        print('hx start needs tmux, which is not installed. Install it (Debian/Ubuntu: sudo apt install tmux) and retry.')
+        return 1
+    name = config().get('tmux_session') or re.sub(r'\W', '-', os.path.basename(ROOT))
+    prompt = ''
+    if args:   # explicit args bypass the pick
+        sid, picked_dir = recorded_sid(), None
+    else:
+        sid, picked_dir, reason = pick_session()
+        if sid:
+            print('resuming %s (%s)' % (sid, reason), file=sys.stderr)
+            if picked_dir:
+                prompt = resume_prep(sid, picked_dir)
+        else:
+            print('no earlier conversation found: starting new', file=sys.stderr)
     base = config().get('claude_cmd') or 'claude'   # config.json claude_cmd: alias or env-prefixed command
     if 'CLAUDE_CONFIG_DIR' not in base and os.path.basename(base.split()[0]) == 'claude':   # an alias sets its own
-        base = config_dir_prefix(sid) + base
-    cmd = base + ' ' + ' '.join(args) if args else (base + ' --resume ' + sid if sid else base)
+        base = config_dir_prefix(sid, config_dir=picked_dir) + base
+    cmd = base + ' ' + ' '.join(args) if args else (
+        base + ' --resume ' + sid + (' ' + shlex.quote(prompt) if prompt else '') if sid else base)
     if os.environ.get('TMUX'):
         # Already inside tmux: open the feeds, then type the command into this pane. The shell
         # reads it once this script has exited, so an alias or env prefix works as typed.
@@ -218,12 +459,13 @@ def cmd_start(args):
         else:
             print('agent tabs open; run: ' + cmd)
         return 0
-    fresh = bool(subprocess.run(['tmux', 'has-session', '-t', name], capture_output=True).returncode)
+    rc, _, _ = session_api.raw('has-session', '-t', name, timeout=None)
+    fresh = bool(rc)
     if fresh:
         tmux('new-session', '-d', '-s', name, '-n', 'main', '-c', ROOT)
         tmux('set-option', '-w', '-t', name + ':main', 'automatic-rename', 'off')
         tmux('set-option', '-w', '-t', name + ':main', 'allow-rename', 'off')
-        for r in ROLES:
+        for r in FEEDS:
             w = tmux('new-window', '-d', '-t', name + ':', '-n', r, '-P', '-F', '#{window_id}', watch_cmd(r))
             tmux('set-option', '-w', '-t', w, 'automatic-rename', 'off')
     _start_harness_window()
@@ -265,10 +507,15 @@ def _mode_paths():
             os.environ.get('HARNESS_LOCAL_SETTINGS') or os.path.join(ROOT, '.claude', 'settings.local.json'))
 
 
-def _load(path):
+def _load(path, strict=False):
     try:
-        return json.load(open(path))
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        if strict:
+            raise
         return {}
 
 
@@ -387,6 +634,9 @@ MODELS_USAGE = ('usage: hx models [show]\n'
                 '       hx models set <role> [--model M] [--effort low|medium|high|xhigh|max|none] [--fallback A,B|none]\n'
                 '       hx models fallback on|off <role ...|all>\n'
                 '       hx models apply\n'
+                '       hx models pitched ID\n'
+                '       hx models adopted ID [--note TEXT]\n'
+                '       hx models skip ID [--note TEXT]\n'
                 'roles: ' + ', '.join(MODEL_ROLES))
 
 
@@ -580,6 +830,74 @@ def models_show(tab):
 
 
 def cmd_models(args):
+    if args and args[0] == 'pitched':
+        if len(args) != 2 or not args[1]:
+            print('usage: hx models pitched ID')
+            return 2
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import route
+        mid, pins = args[1], route.read_pins()
+        new = pins.get('new') if isinstance(pins.get('new'), dict) else {}
+        if not isinstance(pins.get('pitched'), dict):
+            pins['pitched'] = {}
+        pins['pitched'][mid] = time.strftime('%Y-%m-%d %H:%M', time.localtime())
+        route.write_pins(pins)
+        if mid not in new:
+            print('hx models: warning: %s is not in pins new; recorded anyway' % mid)
+        print('pitched: %s (the NEW MODEL note stops)' % mid)
+        print('note: projects keep waiting for %s until ./hx models adopted %s or ./hx models skip %s' % (mid, mid, mid))
+        return 0
+    if args and args[0] in ('adopted', 'skip'):
+        word = args[0]
+        rest = args[2:]
+        if len(rest) == 0:
+            note = ''
+        elif len(rest) == 2 and rest[0] == '--note':
+            note = rest[1]
+        elif len(rest) == 1 and rest[0].startswith('--note='):
+            note = rest[0][len('--note='):]
+        else:
+            rest = None
+        if len(args) < 2 or not args[1] or args[1].startswith('-') or rest is None:
+            print('usage: hx models %s ID [--note TEXT]' % word)
+            return 2
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import route
+        mid, pins = args[1], route.read_pins()
+        how = 'adopted' if word == 'adopted' else 'skipped'
+        now = time.strftime('%Y-%m-%d %H:%M', time.localtime())
+        if not isinstance(pins.get('decided'), dict):
+            pins['decided'] = {}
+        pins['decided'][mid] = {'how': how, 'at': now, 'note': note}
+        if not isinstance(pins.get('pitched'), dict):
+            pins['pitched'] = {}
+        if mid not in pins['pitched']:
+            pins['pitched'][mid] = now
+        route.write_pins(pins)
+        print('%s: %s (recorded in pins decided)' % (how, mid))
+        if (os.path.isfile(os.path.join(ROOT, 'install.py'))
+                and os.path.isfile(os.path.join(ROOT, 'templates', 'harness', 'harness.py'))):
+            inbox = os.path.join(ROOT, 'docs', 'inbox')
+            tid = None
+            if os.path.isdir(inbox):
+                for name in sorted(os.listdir(inbox)):
+                    if not name.endswith('.md'):
+                        continue
+                    try:
+                        t = _read_ticket(os.path.join(inbox, name))
+                    except (OSError, ValueError):
+                        continue
+                    if t.get('status') == 'open' and t.get('incident') == 'model:' + mid:
+                        tid = name[:-3]
+                        break
+            if tid:
+                rc = cmd_harness_bug(['close', tid, '--note', how + ': ' + note])
+                print('%s ticket %s for model:%s (rc %s)' % ('closed' if rc == 0 else 'could not close', tid, mid, rc))
+            else:
+                print('no open ticket for incident model:%s' % mid)
+        return 0
     tab = models_table()
     if not args or args == ['show']:
         print(models_show(tab))
@@ -690,6 +1008,15 @@ def _gemini_count(usage, model, limited=False, requests=1, label='hx explore'):
         print('%s: usage not recorded: %r' % (label, ex), file=sys.stderr)
 
 
+def _free_lane_off():
+    """./hx provider off gemini_free (owner 2026-12-03): digest and explore make no Gemini call."""
+    try:
+        import providers
+        return providers.free_lane_off()
+    except Exception:  # noqa: BLE001 - a broken switch turns nothing off
+        return False
+
+
 def cmd_explore(args):
     """Read-only repository question for Gemini Flash. Exit 0 answer, 2 not set up, 3 quota/limit (use the Claude explorer)."""
     g = config().get('gemini', {})
@@ -700,6 +1027,9 @@ def cmd_explore(args):
     if not args:
         print('usage: hx explore [--model M] "<question>"   (read-only: Gemini plan mode, no shell, no writes)')
         return 1
+    if _free_lane_off():
+        print('hx explore: the free lane is turned off (./hx provider on gemini_free); use the Claude explorer agent')
+        return 2
     exe, key = shutil.which('gemini') or os.path.expanduser('~/.local/bin/gemini'), _dotenv(key_name)
     if not os.path.exists(exe) or not key:
         print('hx explore: not set up (%s); use the Claude explorer agent' % (
@@ -707,7 +1037,7 @@ def cmd_explore(args):
         return 2
     _, env, usage = _gemini_setup(key, os.path.join(HERE, 'state'))
     prompt = (' '.join(args) + '\n\nYou locate things in this repository. Answer with file paths and line numbers and '
-              'a short verdict, 15 lines at most; no file dumps. Never read docs/design/, .env or credential files.')
+              'a short verdict, 15 lines at most; no file dumps. Never read private design documents, .env or credential files.')
 
     def count(model, limited=False, requests=1):
         _gemini_count(usage, model, limited, requests=requests, label='hx explore')
@@ -771,6 +1101,8 @@ def cmd_digest(args):
         print('hx digest: %s; read it in parts with grep/tail' % msg)
         return 2
 
+    if _free_lane_off():
+        return fail('the free lane is turned off (./hx provider on gemini_free)')
     exe = shutil.which('gemini') or os.path.expanduser('~/.local/bin/gemini')
     if not os.path.exists(exe):
         return fail('gemini CLI not on PATH')
@@ -862,6 +1194,55 @@ def cmd_status():
     except Exception as ex:
         print('freeze: status error: %r' % ex)
     try:
+        import disk_guard
+        disk_line = disk_guard.line(disk_guard.check(config=config(), root=ROOT))
+        try:
+            disk_line += ', ' + _disk_status_summary()
+        except Exception as ex:
+            disk_line += ', disk cap: status error: %r' % ex
+        print('disk: ' + disk_line)
+    except Exception as ex:
+        print('disk: status error: %r' % ex)
+    try:
+        gpu = _gpu_status()
+        used = gpu['memory_used_mib']
+        memory = 'unknown' if used is None else f'{used} MiB'
+        print(f"gpu: holders {len(gpu['holders'])}, queued {len(gpu['queue'])}, "
+              f"external pids {len(gpu['external_pids'])}, memory used {memory}")
+    except Exception as ex:
+        print('gpu: status error: %r' % ex)
+    try:
+        import web_route
+        if os.path.exists(web_route.LOG):
+            calls, results = web_route.month_count()
+            print('firecrawl search: %d calls, %d results this month (no cap)' % (calls, results))
+    except ImportError:
+        pass   # web route not installed: no line
+    except Exception as ex:
+        print('firecrawl: status error: %r' % ex)
+    if shutil.which('colab'):
+        try:
+            import colab
+            import colab_job
+            colab_job.sweep(root=ROOT)
+            sample = colab.usage(root=ROOT)
+            balance, rate = sample['balance'], sample['rate']
+            balance = 'unknown' if balance is None else f'{balance:g} CU'
+            rate = 'unknown' if rate is None else f'{rate:g} CU/hr'
+            running = sum(job['status'] == 'running' for job in colab.jobs(ROOT).values())
+            tripped = 'yes' if colab.tripped(ROOT) else 'no'
+            note = '' if sample['signed_in'] else f', {colab.NOT_SET_UP}'
+            print(f'colab: balance {balance}, rate {rate}, running {running}, tripped {tripped}{note}')
+        except Exception as ex:
+            print('colab: status error: %r' % ex)
+    try:
+        import crash_recovery
+        report = crash_recovery.stored(os.path.join(HERE, 'state'))
+        if report:
+            print('crash: ' + crash_recovery.note(report, '').replace('\n', '; '))
+    except Exception as ex:
+        print('crash: status error: %r' % ex)
+    try:
         import providers
         print('providers: ' + providers.line())
     except Exception as ex:
@@ -887,6 +1268,237 @@ def cmd_status():
     return 0
 
 
+def cmd_colab(args):
+    import colab
+    return colab.main(args)
+
+
+CALLER_CWD = None      # the directory ./hx was called from; main() moves to ROOT
+
+
+def _to_caller_cwd(args):
+    """bug 20261216-155948: 'cpu run' / 'gpu run' run the job in the caller's directory, so a
+    relative command (cd tools/train && ../../hx cpu run -- .venv/bin/python x.py) finds its files."""
+    if args and args[0] == 'run' and CALLER_CWD and os.path.isdir(CALLER_CWD):
+        os.chdir(CALLER_CWD)
+
+
+def cmd_gpu(args):
+    import gpu_lease
+    _to_caller_cwd(args)
+    return gpu_lease.main(args)
+
+
+def cmd_cpu(args):
+    import cpu_lease
+    _to_caller_cwd(args)
+    return cpu_lease.main(args)
+
+
+DISK_USAGE = 'usage: hx disk [status [--json]] | allow-copy [--min N] | cap on|off'
+
+
+def _disk_gib(value):
+    return 'unknown' if value is None else '%.1f GiB' % (value / 1024 ** 3)
+
+
+def _disk_cap_text(cap, event=None, frsize=None):
+    """Cap state in words: off / applied N GiB reserve / partial ... / unavailable: <reason> / failed: <reason>."""
+    live = str((event or {}).get('status') or '')
+    if live.startswith(('unavailable', 'error')):
+        return live
+    text, failure = str(cap.get('status') or 'off'), cap.get('failure')
+    if failure:
+        if not text.startswith('failed'):
+            text = 'failed: %s' % failure.get('error')
+        retry = cap.get('retry_in_s')
+        return text + ('' if retry is None else ' (sudo not retried for %d s)' % retry)
+    if text == 'applied':
+        blocks = cap.get('reserved_blocks')
+        if isinstance(blocks, int) and frsize:
+            return 'applied %.1f GiB reserve' % (blocks * frsize / 1024 ** 3)
+    return text
+
+
+def disk_report(cfg, directory=None, statvfs=os.statvfs, run=subprocess.run, clock=time.time, env=None,
+                mountinfo=None):
+    """One `./hx disk` event (reap claims, apply the cap when it is on), then the drives, claims and cap state."""
+    import disk_cap, disk_guard, disk_ledger
+    env = os.environ if env is None else env
+    directory = disk_ledger.disk_dir() if directory is None else str(directory)
+    ledger = disk_ledger.Ledger(directory, cfg, statvfs=statvfs, clock=clock)
+    cache = {'host_mount': disk_ledger._read_json(os.path.join(directory, 'cap.json')).get('host_mount')}
+    host = disk_guard.resolve_host_mount(ledger.config, cache, env, run)
+    event = disk_cap.on_event('disk', cfg, ROOT, ledger=ledger, host_mount=host, statvfs=statvfs, run=run,
+                              clock=clock, env=env, mountinfo=mountinfo)
+    listed = ledger.status()
+    claims = listed['claims']
+    names = ['/'] + ([host] if host else [])
+    names += sorted(name for name in listed['drives'] if name not in names)
+    drives = []
+    for name in names:
+        try:
+            free = ledger._free_ext4() if name == '/' else ledger._free(name)
+        except OSError:
+            free = None
+        if name == '/' and host:   # WSL ext4: the claims whose destination is inside the vhdx
+            claimed = sum(c.get('bytes') or 0 for c in claims if c.get('via') == 'wsl')
+        else:
+            claimed = sum(c.get('bytes') or 0 for c in claims if c.get('drive') == name)
+        drives.append(dict(drive=name, free=free, claimed=claimed,
+                           effective_free=None if free is None else free - claimed))
+    cap = disk_cap.status(directory, clock)
+    try:
+        frsize = statvfs('/').f_frsize
+    except OSError:
+        frsize = None
+    return dict(dir=directory, drives=drives, claims=claims, cap=dict(cap, text=_disk_cap_text(cap, event, frsize)),
+                event=event.get('status'))
+
+
+def cmd_disk(args, directory=None, statvfs=os.statvfs, run=subprocess.run, clock=time.time, env=None,
+             state_dir=None, cfg=None, mountinfo=None):
+    """./hx disk [status [--json]] | allow-copy [--min N] | cap on|off (the last two are owner-only)."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import disk_cap, disk_ledger, disk_preflight
+    args = list(args)
+    sub = args.pop(0) if args else 'status'
+    if sub == 'status' and all(a == '--json' for a in args):
+        report = disk_report(config() if cfg is None else cfg, directory, statvfs, run, clock, env, mountinfo)
+        if args:
+            print(json.dumps(report, indent=1, sort_keys=True))
+            return 0
+        for d in report['drives']:
+            print('drive %s: free %s, claimed %s, effective free %s' % (
+                d['drive'], _disk_gib(d['free']), _disk_gib(d['claimed']), _disk_gib(d['effective_free'])))
+        for claim in report['claims']:
+            pid = claim.get('pid')
+            print('claim %s: %s, %s, project %s, cmd %s' % (
+                claim.get('id'), 'pending' if pid is None else 'pid %s' % pid, _disk_gib(claim.get('bytes') or 0),
+                claim.get('project'), claim.get('cmd')))
+        if not report['claims']:
+            print('claims: none')
+        print('disk cap: ' + report['cap']['text'])
+        return 0
+    if sub == 'allow-copy' and (not args or (len(args) == 2 and args[0] == '--min')):
+        try:
+            minutes = int(args[1]) if args else disk_preflight.ALLOW_DEFAULT_MIN
+        except ValueError:
+            minutes = 0
+        if minutes >= 1:
+            marker = disk_preflight.allow_copy(_state_dir() if state_dir is None else state_dir, minutes,
+                                               now=clock())
+            print('disk allow-copy: the next refused bulk copy of this project may pass once, within %d min '
+                  '(until %s)' % (marker['minutes'], time.strftime('%H:%M:%S', time.localtime(marker['until']))))
+            return 0
+    if sub == 'cap' and args in (['on'], ['off']):
+        result = disk_cap.set_enabled(args[0] == 'on', disk_ledger.disk_dir() if directory is None else directory,
+                                      statvfs=statvfs, run=run, clock=clock)
+        if args[0] == 'on':
+            print('disk cap: on (machine-wide config.json; the next disk event applies the reserve)')
+            return 0
+        print('disk cap: ' + str(result.get('status')) +
+              (' (baseline reserve restored)' if result.get('restored') else ''))
+        return 1 if result.get('failure') else 0
+    print(DISK_USAGE, file=sys.stderr)
+    return 2
+
+
+def _disk_status_summary(directory=None, statvfs=os.statvfs, clock=time.time):
+    """`disk cap: ..., claims: ...` for the disk: line of ./hx status. Read-only: no reap, no command."""
+    import disk_cap, disk_ledger
+    directory = disk_ledger.disk_dir() if directory is None else str(directory)
+    cap = disk_cap.status(directory, clock)
+    try:
+        frsize = statvfs('/').f_frsize
+    except OSError:
+        frsize = None
+    claims = disk_ledger._read_json(os.path.join(directory, 'claims.json')).get('claims') or []
+    claims = [c for c in claims if isinstance(c, dict)]
+    total = sum(c.get('bytes') or 0 for c in claims)
+    return 'disk cap: %s, claims: %s' % (
+        _disk_cap_text(cap, None, frsize), '%d (%s)' % (len(claims), _disk_gib(total)) if claims else 'none')
+
+
+def _gpu_status(env=None):
+    result = subprocess.run([sys.executable, os.path.join(HERE, 'harness.py'), 'gpu', 'status', '--json'],
+                            env=env, capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def _gemini_line(default):
+    """provider_week.gemini_line(default), or default when the module is missing or broken."""
+    try:
+        import provider_week
+        return provider_week.gemini_line(default)
+    except Exception:
+        return default
+
+
+GEMINI_CAP_USAGE = 'usage: hx gemini-cap [PCT [--until "YYYY-MM-DD HH:MM"] | off]   (PCT 1..100, --until in the future)'
+
+
+def _gemini_cap_until(provider_week, reading, now):
+    """Default expiry: the reset time of the Gemini week reading, or now + 7 days when it is missing or past."""
+    resets = provider_week._parse_ts(reading.get('resets')) if reading else None
+    return resets if resets is not None and resets > now else now + 7 * 86400
+
+
+def cmd_gemini_cap(args):
+    """hx gemini-cap [PCT [--until T] | off]: the owner's temporary Gemini week line."""
+    import spend_guard as sg
+    guard = sg._guard()
+    now = time.time()
+    try:
+        import provider_week
+        cap = provider_week.read_cap(now)
+    except Exception as exc:
+        if args:
+            print('gemini-cap: provider_week is not available: %s' % exc)
+            return 1
+        cap = None
+    if not args:
+        print('gemini-cap: line %g%%' % _gemini_line(guard.config['week_percent']))
+        print('override: %g%% until %s' % (cap['percent'], _local_minute(cap['until'])) if cap else 'override: none set')
+        reading = guard.gemini_week()
+        print('gemini/week=%g%% (resets %s)' % (reading['used'], reading.get('resets') or 'unknown')
+              if reading else 'gemini/week=no reading')
+        return 0
+    try:
+        if args == ['off']:
+            provider_week.clear_cap()
+            print('gemini-cap: override cleared; line %g%%' % _gemini_line(guard.config['week_percent']))
+            return 0
+        percent = float(args[0]) if re.fullmatch(r'[0-9]+(\.[0-9]+)?', args[0]) else 0
+        until = None
+        if len(args) == 3 and args[1] == '--until':
+            try:
+                until = datetime.strptime(args[2], '%Y-%m-%d %H:%M').timestamp()    # local time
+            except (ValueError, OverflowError, OSError):
+                until = 0
+        if not 1 <= percent <= 100 or len(args) not in (1, 3) or (len(args) == 3 and not (until and until > now)):
+            print(GEMINI_CAP_USAGE)
+            return 1
+        if until is None:
+            until = _gemini_cap_until(provider_week, guard.gemini_week(), now)
+        provider_week.write_cap(int(percent) if percent.is_integer() else percent, until)
+    except OSError as exc:
+        print('gemini-cap: cannot change the override file: %s' % exc)
+        return 1
+    print('gemini-cap: line %g%% until %s' % (percent, _local_minute(until)))
+    return 0
+
+
+def _local_minute(epoch):
+    try:
+        return time.strftime('%Y-%m-%d %H:%M', time.localtime(epoch))
+    except (ValueError, OverflowError, OSError):    # a hand-written expiry beyond the calendar
+        return 'epoch %g' % epoch
+
+
 def cmd_spend(args, summary=False):
     import spend_guard as sg
     guard = sg._guard()
@@ -906,6 +1518,22 @@ def cmd_spend(args, summary=False):
                 rates.append('%s/%ss=%g (warn %s trip %s)' % (
                     kind, window, result['numbers'].get(kind + '_' + window, 0), warn, trip))
         print(('spend: ' if summary else '') + '; '.join(rates))
+        gw = result.get('gemini_week')
+        prefix = 'spend: ' if summary else ''
+        if isinstance(gw, dict) and gw.get('used') is not None:
+            week_line = _gemini_line(result['thresholds'].get('week_percent', 90))
+            suffix = '; Neon writes paused' if gw.get('high') else ''
+            print('%sgemini/week=%g%% (line %g%%)%s' % (prefix, gw['used'], week_line, suffix))
+        else:
+            print(prefix + 'gemini/week=no reading')
+        try:
+            sys.path.insert(0, HERE)
+            import week_notice
+            n = week_notice.notice(guard, cfg=guard.config)
+            if n:
+                print(prefix + week_notice.text(n))
+        except Exception:
+            pass
         if not summary:
             print(sg.waste_line(guard))     # owner 2026-11-30, 1.0.250 audit item 1: report only, no cap
         return 0
@@ -930,6 +1558,7 @@ def cmd_spend(args, summary=False):
 class Check:
     def __init__(self):
         self.fails, self.warns, self.passes = 0, 0, 0
+        self.failed = []
 
     def ok(self, cond, what):
         if cond:
@@ -937,6 +1566,7 @@ class Check:
             print('PASS ' + what)
         else:
             self.fails += 1
+            self.failed.append(what)
             print('FAIL ' + what)
         return cond
 
@@ -1103,7 +1733,11 @@ def verify_spend_gates(c):
                 stack.enter_context(mock.patch.object(ctx, 'set_turn'))
                 # The real record would land in this project's state/sessions as a fake 'gates' session.
                 stack.enter_context(mock.patch.object(ctx, 'write_session_record'))
+                # The Stop case would write 'no transcript_path ... session gates' into the real compact.log.
+                stack.enter_context(mock.patch.object(ctx, 'clog'))
                 stack.enter_context(mock.patch.object(ctx, 'codex_long_wait', return_value=('', 0)))
+                # A live CPU overload (other projects busy) would add a 'CPU OVERLOAD' note and renice real processes.
+                stack.enter_context(mock.patch.object(ctx, 'cpu_overload_note', return_value=''))
                 for attr in ('COMPACT_REQ', 'COMPACT_CONTINUE', 'DEFERRED', 'NOTES_SAID', 'PARKED'):
                     stack.enter_context(mock.patch.object(ctx, attr, str(state_dir / attr)))
                 if result:
@@ -1132,6 +1766,7 @@ def verify_spend_gates(c):
             sent.append(cmd[-1])
             if cmd[-1] == 'Enter' and sent.count('Enter') == 2:
                 turn_file.write_text('busy 1\n')       # the second typing is taken by the prompt hook
+            return subprocess.CompletedProcess(cmd, 0, '', '')
         with mock.patch.object(ctx, 'TURN_STATE', str(turn_file)), mock.patch.object(ctx, 'clog'), \
                 mock.patch.object(ctx, 'pane_real', return_value=True), \
                 mock.patch.object(ctx, 'pane_screen', return_value=''), \
@@ -1144,19 +1779,23 @@ def verify_spend_gates(c):
              'a dropped continue prompt is typed again until the prompt hook confirms it (%s)' % sent)
         # bug 1.0.34: every /compact is checked to finish (SessionStart writes idle), else typed again
         turn_file.write_text('busy 1\n')
+        # Acme 2026-12-18: with time.sleep mocked, a turn_state mtime that reads as newer than the typing
+        # (WSL clock skew) made the wait loop spin for HARNESS_HELPER_MAX (6 h); date it back and cap the helper.
+        os.utime(turn_file, (time.time() - 60, time.time() - 60))
         typed = []
         def typer(pane, text, what, **kw):
             typed.append((text, kw.get('confirm')))
             if len(typed) == 2:
                 turn_file.write_text('idle 2\n')       # the second compaction finishes
+                ctx.write_epoch(ctx.COMPACT_DONE)
             return True
         with mock.patch.object(ctx, 'TURN_STATE', str(turn_file)), mock.patch.object(ctx, 'clog'), \
                 mock.patch.object(ctx, 'COMPACT_CONTINUE', str(root / 'compact_continue')), \
                 mock.patch.object(ctx, 'type_when_idle', side_effect=typer), mock.patch('time.sleep'), \
                 mock.patch.object(ctx, 'give_up'), \
-                mock.patch.dict(os.environ, HARNESS_COMPACT_DONE_WAIT='0'):   # give_up mocked: a failing run must not alert the live session
+                mock.patch.dict(os.environ, HARNESS_COMPACT_DONE_WAIT='0', HARNESS_HELPER_MAX='0'):   # give_up mocked: a failing run must not alert the live session
             rc = ctx.send_compact('%1')
-        c.ok(rc == 0 and typed == [('/compact', True)] * 2,
+        c.ok(rc == 0 and typed == [('/compact ', True)] * 2,
              'a /compact that never finishes is typed again, each one confirmed (%s)' % typed)
         with mock.patch.object(sg, 'gate_event', side_effect=ValueError('fixture')):
             c.ok(run('stop')[1].get('decision') == 'block', 'spend broken gate state preserves checkpoint Stop gate')
@@ -1171,6 +1810,15 @@ def verify_spend_gates(c):
         c.ok('decision' not in out and './hx spend resume' in out.get('systemMessage', '') and
              not (state_dir / 'COMPACT_REQ').exists(), 'spend trip Stop reports pause and cancels compaction')
         c.ok('SPEND PAUSED' in run('start')[1].get('systemMessage', ''), 'spend trip beats startup continuation')
+        wd = root / 'waste-route'
+        (wd / 'runs').mkdir(parents=True)
+        recs = [{'event': 'attempt', 'run': 'r1', 'slice': 's1', 'attempt': 1, 'ts': 5000, 'status': 'done',
+                 'route_reason': 'table', 'tokens': {'fresh': 100, 'out': 10, 'cached': 0}},
+                {'event': 'attempt', 'run': 'r1', 'slice': 's2', 'attempt': 1, 'ts': 5000, 'status': 'retry',
+                 'route_reason': 'table', 'tokens': {'fresh': 7, 'out': 0, 'cached': 0}}]
+        (wd / 'route_log.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in recs))
+        w = sg._route_waste(wd, 0, 10000)
+        c.ok(w['failed'] == 7 and w['fallback'] == 0, 'spend waste: a done attempt is kept, not failed (%r)' % w)
         g = fresh('latency')
         g.transcripts.mkdir(exist_ok=True)
         for n in range(200):
@@ -1181,7 +1829,9 @@ def verify_spend_gates(c):
             started = time.perf_counter()
             run('pre', 'Read')
             elapsed.append(1000 * (time.perf_counter() - started))
-        c.ok(max(elapsed) < 50, 'spend warm PreToolUse with 200 transcripts: max %.2f ms' % max(elapsed))
+        # Median, not max: one scheduler spike under ordinary load must not fail verify (Acme
+        # 20261201-083602); a real slow path still moves the median.
+        _timing_check(c, elapsed, 50, 'spend warm PreToolUse with 200 transcripts')
 
     print('spend gates verify: %s (%d passes, %d failures)' % ('PASS' if not c.fails else 'FAIL', c.passes, c.fails))
     return 1 if c.fails else 0
@@ -1414,8 +2064,12 @@ def verify_spend_codex(c):
                     'time.sleep(60)'], **kwargs)
             checks = [0]
             def trip_after_launch(source):
+                # bug 20261202-122049: tripping on the 4th poll (0.3 s) raced the fake CLI's start under
+                # load (no thread or answer yet, a flaky FAIL); trip once its output is on disk (cap: 30 s of polls)
                 checks[0] += 1
-                return {'status': 'trip' if checks[0] >= 4 else 'ok'}
+                ev = jd / 'events.jsonl'
+                seen = ev.exists() and 'partial answer' in ev.read_text(errors='replace')
+                return {'status': 'trip' if (checks[0] >= 4 and seen) or checks[0] >= 300 else 'ok'}
             with mock.patch.object(cd, 'installed', return_value=True), \
                  mock.patch.object(cd, 'login_kind', return_value='chatgpt'), \
                  mock.patch.object(cd, 'git', return_value=SimpleNamespace(stdout='fake patch', returncode=0)), \
@@ -1563,15 +2217,18 @@ def verify_restart_after_compact(c):
         def typer(pane, text, what, **kw):
             typed.append(text)
             turn_file.write_text('idle 2\n')
+            ctx.write_epoch(ctx.COMPACT_DONE)
             return True
         with mock.patch.object(ctx, 'TURN_STATE', str(turn_file)), mock.patch.object(ctx, 'clog'), \
                 mock.patch.object(ctx, 'COMPACT_CONTINUE', str(cont)), \
+                mock.patch.object(ctx, 'COMPACT_DONE', str(Path(d) / 'compact_done')), \
                 mock.patch.object(ctx, 'type_when_idle', side_effect=typer), mock.patch('time.sleep'), \
                 mock.patch.object(ctx, 'give_up'), \
+                mock.patch.object(ctx, 'wait_compaction_saved', return_value=True), \
                 mock.patch.object(ctx, 'send_restart', side_effect=lambda *a, **k: restarted.append((a, k)) or 0), \
                 mock.patch.dict(os.environ, HARNESS_COMPACT_DONE_WAIT='0'):
             rc = ctx.send_compact('%1', '', r)
-            c.ok(rc == 0 and typed == ['/compact'] and not cont.exists() and len(restarted) == 1
+            c.ok(rc == 0 and typed == ['/compact '] and not cont.exists() and len(restarted) == 1
                  and restarted[0][0][1:4] == (j.get('pid'), j.get('command'), '2.1.330') and restarted[0][1] == {'auto': True},
                  'restart flag: no continue prompt, send_restart after the confirmed compaction (%s)' % restarted)
             typed.clear()
@@ -1597,7 +2254,7 @@ def verify_spend_watch(c):
         transcripts.mkdir()
         now = [10000.0]
         machine = str(root / 'machine-alerts')
-        g = sg.Guard(root, config={'usage_cache': '', 'alert_methods': [], 'alerts_dir': machine},
+        g = sg.Guard(root, config={'usage_cache': '', 'gemini_plan_cache': False, 'alert_methods': [], 'alerts_dir': machine},
                      transcripts=transcripts, clock=lambda: now[0])
         g.scan()
         # Exercise inherited flock across actual detached starts, including races.
@@ -1639,7 +2296,7 @@ def verify_spend_watch(c):
                     before = time.perf_counter()
                     ctx.main()
                     times.append((time.perf_counter()-before)*1000)
-            c.ok(max(times) < 50, 'spend warm SessionStart max %.2f ms' % max(times))
+            _timing_check(c, times, 50, 'spend warm SessionStart')
             g.resume('warm fixture owner')
             for i in range(200):
                 (transcripts / ('warm-%d.jsonl' % i)).write_text('{}\n')
@@ -1662,7 +2319,7 @@ def verify_spend_watch(c):
                     before = time.perf_counter()
                     ctx.main()
                     times.append((time.perf_counter()-before)*1000)
-            c.ok(max(times) < 50, 'spend warm unlatched SessionStart dispatch, 200 transcripts: max %.2f ms' % max(times))
+            _timing_check(c, times, 50, 'spend warm unlatched SessionStart dispatch, 200 transcripts')
             stop(pid)
             (g.directory / 'watch.lock').write_text('stale pid 999999999')
             c.ok(sg.start_watcher(g), 'spend watch stale-lock takeover')
@@ -1768,6 +2425,7 @@ def verify_spend_watch(c):
             # A parked live project must not turn this into a PARKED deny.
             with mock.patch.object(sg, '_default', g), mock.patch.object(sys, 'argv', ['ctx_guard.py', 'pre']), \
                  mock.patch.object(ctx, 'PARKED', str(root / 'no-park')), \
+                 mock.patch.object(ctx, 'cpu_overload_note', return_value=''), \
                  mock.patch.object(sys, 'stdin', io.StringIO(json.dumps({'tool_name': tool, 'tool_input': data}))), \
                  contextlib.redirect_stdout(out):
                 ctx.main()
@@ -1859,7 +2517,155 @@ def verify_model_pins(c):
         print('  ' + str(line))
 
 
+def verify_disk_guard(c):
+    """disk_guard ok/warn/trip decision on a fake statvfs in a temp state dir, and guard refusal while tripped."""
+    import contextlib, io, types
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import disk_guard
+    except Exception as ex:  # noqa: BLE001
+        c.ok(False, 'disk guard importable (%r)' % ex)
+        return
+    cfg = {'disk_warn_gib': 50, 'disk_trip_gib': 20, 'disk_check_s': 0, 'spend': {'alert_methods': []}}
+    with tempfile.TemporaryDirectory(prefix='hx-verify-disk-') as tmp:
+        def at(gib):
+            fake = lambda path: types.SimpleNamespace(f_bavail=int(gib * 1024), f_frsize=1024 * 1024)
+            return disk_guard.check(tmp, cfg, statvfs=fake, root=tmp, env={})['status']
+        c.ok(at(100) == 'ok', 'disk guard: 100 GiB free is ok')
+        c.ok(at(30) == 'warn', 'disk guard: 30 GiB free warns (below disk_warn_gib 50)')
+        c.ok(at(10) == 'trip', 'disk guard: 10 GiB free trips (below disk_trip_gib 20)')
+        c.ok(at(30) == 'trip', 'disk guard: stays tripped until free space reaches disk_warn_gib')
+        fake = lambda path: types.SimpleNamespace(f_bavail=10 * 1024, f_frsize=1024 * 1024)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                disk_guard.guard('route run', tmp, cfg, statvfs=fake, root=tmp, env={})
+            code = 0
+        except SystemExit as ex:
+            code = ex.code
+        c.ok(code == disk_guard.EXIT_DISK_TRIPPED and 'GiB' in err.getvalue(),
+             'disk guard: guard refuses new work while tripped, with the free-space numbers')
+        c.ok(at(60) == 'ok', 'disk guard: clears by itself once free space reaches disk_warn_gib')
+
+
+def verify_disk_ledger(c):
+    """disk_ledger grant rule and dead-pid reap, disk_cap compute and apply: a temp dir, a fake statvfs, a fake
+    process table and a fake runner. Never the real harness-disk dir, never sudo."""
+    import types
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import disk_cap, disk_ledger
+    except Exception as ex:  # noqa: BLE001
+        c.ok(False, 'disk ledger importable (%r)' % ex)
+        return
+    gib, frsize = 1024 ** 3, 4096
+    blocks = lambda n: n * gib // frsize
+    cfg = {'disk_warn_gib': 50, 'disk_trip_gib': 20, 'disk_bulk_min_gib': 1, 'disk_claim_grace_s': 120,
+           'disk_cap_step_gib': 2, 'disk_cap_min_avail_gib': 5, 'disk_cap_retry_s': 600}
+    live = {4242: 7}
+    process = lambda pid: types.SimpleNamespace(state='R', start_time=live[pid]) if pid in live else None
+    statvfs = lambda path: types.SimpleNamespace(f_frsize=frsize, f_blocks=blocks(1000), f_bfree=blocks(110),
+                                                 f_bavail=blocks(100))
+    calls, answer = [], {'returncode': 0, 'stderr': ''}
+
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        return types.SimpleNamespace(stdout='', **answer)
+    try:
+        with tempfile.TemporaryDirectory(prefix='hx-verify-ledger-') as tmp:
+            ledger = disk_ledger.Ledger(tmp, cfg, statvfs=statvfs, process=process, cmdlines=lambda: {},
+                                        clock=lambda: 1000.0)
+            c.ok(ledger.claim('/mnt/x', gib // 2, 'verify', 'cp -r a b', pid=4242) is None,
+                 'disk ledger: a size under disk_bulk_min_gib passes with no claim')
+            first = ledger.claim('/mnt/x', 40 * gib, 'verify', 'rsync -a a b', pid=4242)
+            c.ok(bool(first) and not first.get('refused') and first.get('pid') == 4242,
+                 'disk ledger: 40 GiB is granted on 100 GiB free (free - claims - warn 50 >= size)')
+            second = ledger.claim('/mnt/x', 30 * gib, 'verify', 'rsync -a c d', pid=4242)
+            c.ok(bool(second) and second.get('refused') is True and second.get('claimed') == 40 * gib,
+                 'disk ledger: 30 GiB more is refused (100 - 40 claimed - 50 warn = 10 GiB left)')
+            c.ok(ledger.claimed('/mnt/x') == 40 * gib, 'disk ledger: a refused claim is not written')
+            del live[4242]
+            log = open(os.path.join(tmp, 'disk.log'), encoding='utf-8')
+            with log:
+                before = log.read()
+            c.ok(ledger.claimed('/mnt/x') == 0 and 'process gone' not in before
+                 and 'process gone' in open(os.path.join(tmp, 'disk.log'), encoding='utf-8').read(),
+                 'disk ledger: the claim of a dead pid is reaped at the next event and logged')
+            n = disk_cap.compute(blocks(110), blocks(1000), frsize, 100 * gib, 10 * gib, blocks(10), cfg)
+            c.ok(n['target'] == blocks(72) and not n['partial'],
+                 'disk cap: reserve target = free 110 - allowed (100 - 50 warn - 10 NTFS claims) + step 2 = 72 GiB')
+            n = disk_cap.compute(blocks(110), blocks(100), frsize, 100 * gib, 10 * gib, blocks(10), cfg)
+            c.ok(n['target'] == blocks(50) and n['partial'] is True,
+                 'disk cap: a target over half the blocks is clamped and reported as partial')
+            n = disk_cap.compute(blocks(110), blocks(1000), frsize, 20 * gib, 0, blocks(10), cfg)
+            c.ok(n['usable'] == blocks(5), 'disk cap: disk_cap_min_avail_gib (5) always stays writable')
+            mountinfo = '1 0 8:0 / / rw - ext4 /dev/hx-verify rw\n'
+            off = disk_cap.apply(ledger, cfg, 100 * gib, statvfs=statvfs, run=run, clock=lambda: 1000.0,
+                                 host_mount='/mnt/x', mountinfo=mountinfo)
+            c.ok(off.get('status') == 'off' and not calls, 'disk cap: off by default, no command run')
+            with open(os.path.join(tmp, 'config.json'), 'w', encoding='utf-8') as f:
+                json.dump({'disk_cap': True}, f)
+            done = disk_cap.apply(ledger, cfg, 100 * gib, statvfs=statvfs, run=run, clock=lambda: 1000.0,
+                                  host_mount='/mnt/x', mountinfo=mountinfo)
+            c.ok(done.get('status') == 'applied'
+                 and calls == [['sudo', '-n', 'tune2fs', '-r', str(blocks(62)), '/dev/hx-verify']],
+                 'disk cap: enabled, the fake runner gets sudo -n tune2fs -r <62 GiB of blocks> <root device>')
+            answer.update(returncode=1, stderr='sudo: a password is required\n')
+            failed = disk_cap.apply(ledger, cfg, 100 * gib, statvfs=statvfs, run=run, clock=lambda: 2000.0,
+                                    host_mount='/mnt/x', mountinfo=mountinfo)
+            again = disk_cap.apply(ledger, cfg, 100 * gib, statvfs=statvfs, run=run, clock=lambda: 2100.0,
+                                   host_mount='/mnt/x', mountinfo=mountinfo)
+            c.ok(failed.get('status') == 'failed: sudo: a password is required' and len(calls) == 2
+                 and again.get('status') == failed.get('status'),
+                 'disk cap: a sudo failure is stored with its first stderr line and not retried within disk_cap_retry_s')
+    except Exception as ex:  # noqa: BLE001
+        c.ok(False, 'disk ledger verify ran (%r)' % ex)
+
+
+def verify_colab(c):
+    """Check Colab dispatch and usage parsing with an isolated executable and state."""
+    try:
+        with tempfile.TemporaryDirectory(prefix='hx-verify-colab-') as tmp:
+            installed = os.path.join(tmp, '.claude', 'harness')
+            os.makedirs(installed)
+            for name in ('harness.py', 'colab.py', 'session_api.py'):
+                shutil.copyfile(os.path.join(HERE, name), os.path.join(installed, name))
+            fake = os.path.join(tmp, 'colab')
+            with open(fake, 'w', encoding='utf-8') as out:
+                out.write('#!/bin/sh\n[ "$1" = usage ] || exit 1\n'
+                          "printf '%s\\n' 'Current balance: 100 compute units' 'Usage rate: 2/hr'\n")
+            os.chmod(fake, 0o755)
+            result = subprocess.run([sys.executable, os.path.join(installed, 'harness.py'), 'colab', 'status'],
+                                    env={'PATH': tmp}, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as ex:
+        c.ok(False, 'colab: fake CLI status (%r)' % ex)
+        return
+    c.ok(result.returncode == 0 and result.stdout.splitlines() ==
+         ['Colab balance: 100 compute units, usage rate: 2/hr, running: 0'], 'colab: fake CLI status')
+
+
+def verify_gpu_lease(c):
+    """Check that GPU status reaps a dead holder and queue entry in isolated state."""
+    import crash_recovery
+
+    try:
+        with tempfile.TemporaryDirectory(prefix='hx-verify-gpu-') as tmp:
+            path = os.path.join(tmp, 'state.json')
+            entry = dict(id='dead', pid=0, start_time=0, boot_id=crash_recovery.boot_id(),
+                         project=tmp, cmd=['true'], vram_mib=None, queued_at=time.time())
+            _save(path, {'holders': [entry], 'queue': [entry]})
+            status = _gpu_status(dict(os.environ, HARNESS_GPU_DIR=tmp, PATH=tmp))
+            c.ok(status['holders'] == status['queue'] == [] and
+                 _load(path) == {'holders': [], 'queue': []}, 'gpu: status reaps dead leases and tickets')
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError) as ex:
+        c.ok(False, 'gpu: status reaps dead leases and tickets (%r)' % ex)
+
+
 def cmd_verify():
+    # Owner 2026-12-16: the harness self-test never joins the CPU queue. 1.0.412-1.0.417 ran a full verify under
+    # `cpu_lease.py run`, and it waited an hour behind long jobs holding both slots while the machine sat idle.
     c = Check()
     # The self-test runs the guards under a scratch unset freeze lock: an owner freeze must not
     # fail the gate checks, since 1.0.197 frozen_block denies first outside the harness repo.
@@ -1880,7 +2686,9 @@ def cmd_verify():
     if not os.path.isfile(console_backend):
         console_backend = os.path.join(os.path.dirname(HERE), 'console', 'backend.py')
     if os.path.isfile(console_backend):
-        if subprocess.run([sys.executable, console_backend, '--self-test']).returncode:
+        rc = subprocess.run([sys.executable, console_backend, '--self-test']).returncode
+        if rc:
+            print('harness verify: FAIL (console backend self-test exited %d; its output is above)' % rc, flush=True)
             return 1
     if sys.argv[2:] == ['spend-watch']:
         return verify_spend_watch(c)
@@ -1937,13 +2745,21 @@ def cmd_verify():
          ('' if r.returncode == 0 else (r.stdout + r.stderr)[-800:]))
     verify_restart_after_compact(c)
     verify_model_pins(c)
+    verify_disk_guard(c)
+    verify_disk_ledger(c)
+    verify_gpu_lease(c)
+    verify_colab(c)
     for f in ('ctx_guard.py', 'agent_watch.py', 'codex_delegate.py', 'mempalace_lease.py', 'tool_updates.py', 'CODEX.md'):
         c.ok(os.path.exists(os.path.join(HERE, f)), 'file .claude/harness/' + f)
     with tempfile.TemporaryDirectory(prefix='harness-spend-verify-') as d:
         r = subprocess.run([sys.executable, os.path.join(HERE, 'spend_guard.py'),
                             'selftest', '--tmp', d], capture_output=True, text=True, timeout=60)
-        c.ok(r.returncode == 0, 'spend guard accounting and latch selftest ' +
-             ('' if r.returncode == 0 else (r.stdout + r.stderr)[-1200:]))
+        # Name the failing groups, not a raw output tail: a tail cut mid-line made a PASS group look like the
+        # failure (ForgeGame 1.0.408, 'S weekly waste line').
+        fails = [l[:400] for l in r.stdout.splitlines() if l.startswith('FAIL ')]
+        c.ok(r.returncode == 0, 'spend guard accounting and latch selftest' + ('' if r.returncode == 0 else
+             ': %d failing group(s): %s' % (len(fails), ' | '.join(fails)) if fails else
+             ': ' + (r.stdout + r.stderr)[-1200:]))
     r = subprocess.run([sys.executable, os.path.join(HERE, 'mempalace_lease.py'), 'selftest'],
                        capture_output=True, text=True, timeout=30)
     c.ok(r.returncode == 0, 'mempalace lease: flock holder, stopped-session hint, pending-drawer note ' +
@@ -1997,9 +2813,13 @@ def cmd_verify():
         tmp = tempfile.mkdtemp(prefix='harness_verify_')
         # An empty Codex queue: a live long limit in the project's own queue must not change the hook results.
         env = {'HARNESS_CTX_WINDOW': str(window), 'HARNESS_STATE_DIR': os.path.join(tmp, 'state'),
+               # never the project's real queued notes
+               'HARNESS_PENDING_FILE': os.path.join(tmp, 'state', 'pending.md'),
                'HARNESS_CODEX_STATE': os.path.join(tmp, 'codex'),
                # and an empty inbox: an open harness-bug ticket in the harness repo must not either
-               'HARNESS_INBOX_ROOT': os.path.join(tmp, 'inbox_root')}
+               'HARNESS_INBOX_ROOT': os.path.join(tmp, 'inbox_root'),
+               # DEMO 20261205-072718: and no notes from live machine state (source VERSION ahead, disk, Colab)
+               'HARNESS_LIVE_NOTES': '0'}
         turn = os.path.join(tmp, 'state', 'turn_state')
 
         def turn_is():
@@ -2016,7 +2836,7 @@ def cmd_verify():
             rc, out, _ = hook('start', {'session_id': 'verify', 'transcript_path': small}, env)
             c.ok(rc == 0 and '## CP' in out and 'additionalContext' in out, 'session start: last checkpoint is put in context')
             rc, out, _ = hook('prompt', {'session_id': 'verify', 'transcript_path': small}, env)
-            c.ok(rc == 0 and out.strip() == '', 'small context: no reminder')
+            c.ok(rc == 0 and out.strip() == '', 'small context: no reminder %s' % out.strip()[:400])
             rc, out, _ = hook('prompt', {'session_id': 'verify', 'transcript_path': big}, env)
             c.ok(rc == 0 and 'HARD CAP' in out, 'context over the hard cap: reminder says checkpoint now')
             sid = 'verify%d' % os.getpid()
@@ -2319,7 +3139,9 @@ def cmd_verify():
     git = subprocess.run(['git', '-C', ROOT, 'check-ignore', '-q', '.claude/harness/state/x'], capture_output=True)
     c.warn(git.returncode == 0, '.claude/harness/state/ is ignored by git')
     print('%d passed, %d warnings' % (c.passes, c.warns))
-    print('harness verify: %s (%d failures)' % ('PASS' if c.fails == 0 else 'FAIL', c.fails))
+    # the names go on the last line, so a tailed run still says which check failed (T-0216)
+    names = ': ' + ' | '.join(w[:200] for w in c.failed) if c.failed else ''
+    print('harness verify: %s (%d failures)%s' % ('PASS' if c.fails == 0 else 'FAIL', c.fails, names))
     return 0 if c.fails == 0 else 1
 
 
@@ -2347,6 +3169,56 @@ def _read_version(install_py_path):
         return m.group(1) if m else ''
     except Exception:
         return ''
+
+
+def archive_current_session():
+    """Add this pane's tmux session to the console's archived list (announce.write_archived). Returns the name, or
+    None outside tmux or on a write error (the park itself stands either way)."""
+    pane = os.environ.get('TMUX_PANE')
+    name = tmux('display-message', '-p', '-t', pane, '#{session_name}') if os.environ.get('TMUX') and pane else ''
+    if not name:
+        print('archive: not inside tmux; parked, but no session was moved to the archived list')
+        return None
+    try:
+        sys.path.insert(0, HERE)
+        import announce
+        names = announce.read_archived()
+        if name not in names:
+            announce.write_archived(names + [name])
+    except Exception as exc:
+        print('archive: parked, but the archived list write failed: %s' % exc)
+        return None
+    print('archive: session %s moved to the archived list (drag it back in the console to unarchive)' % name)
+    return name
+
+
+def _released_version(root):
+    """VERSION at HEAD of the harness repo `root` (what projects install), else the install.py file. Bug found
+    2026-12-16 at the ForgeGame close: an uncommitted VERSION raise for the next release was recorded as fixed_in."""
+    if os.path.exists(os.path.join(root, '.git')):
+        try:
+            r = subprocess.run(['git', '-C', root, 'show', 'HEAD:install.py'], capture_output=True, text=True,
+                               timeout=20)
+            m = VERSION_RE.search(r.stdout) if r.returncode == 0 else None
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+    return _read_version(os.path.join(root, 'install.py'))
+
+
+def _source_version(src):
+    """VERSION the install from `src` ships: a skill repo other than ROOT installs its last commit, so read
+    install.py at HEAD; otherwise the install.py file in src."""
+    if os.path.exists(os.path.join(src, '.git')) and os.path.realpath(src) != os.path.realpath(ROOT):
+        try:
+            r = subprocess.run(['git', '-C', src, 'show', 'HEAD:install.py'], capture_output=True, text=True,
+                               timeout=20)
+            m = VERSION_RE.search(r.stdout) if r.returncode == 0 else None
+            return m.group(1) if m else ''
+        except Exception:
+            return ''
+    return _read_version(os.path.join(src, 'install.py'))
 
 
 def _public_merge(src: str, git) -> list[str]:
@@ -2465,7 +3337,7 @@ def cmd_update(hook=False):
         except Exception:
             new = ''
     else:
-        new = _read_version(os.path.join(src, 'install.py'))
+        new = _source_version(src)
     old = cfg.get('harness_version', '')
     if new and new != old and not clash:
         # The harness's own repo installs into itself with --self-host (2026-11-20: the SessionStart update there
@@ -2543,15 +3415,57 @@ def _origin_pane_record(origin_root, pane):
 def pane_alive(pane, socket=None, record=None):
     if not pane or (record is not None and not _record_pane_trusted(record)):
         return False
-    cmd = ['tmux'] + (['-S', socket] if socket else []) + ['display-message', '-p', '-t', pane, '#{pane_id}']
+    args = ('-S', socket) if socket else ()
+    rc, _, _ = session_api.raw(*args, 'display-message', '-p', '-t', pane, '#{pane_id}', timeout=None)
+    return rc == 0
+
+
+def _project_from_state(state, guard=''):
+    for path in (state, guard):
+        if not path:
+            continue
+        p = os.path.abspath(path)
+        parts = p.split(os.sep)
+        if len(parts) > 3 and parts[-3:-1] == ['.claude', 'harness']:
+            return os.path.dirname(os.path.dirname(os.path.dirname(p)))
+    return os.path.abspath(state) if state else ''
+
+
+def _pane_tmux_session(pane, socket=None, root=None):
+    if not pane:
+        return ''
     try:
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return r.returncode == 0
-    except OSError:
-        return False
+        args = (['-S', socket] if socket else []) + ['display-message', '-p', '-t', pane,
+                                                      '#{session_name}\t#{pane_current_path}']
+        out = tmux(*args)
+        if not out:
+            return ''
+        if '\t' in out:
+            name, path = out.split('\t', 1)
+            if root and path:
+                rp = os.path.realpath(path)
+                rr = os.path.realpath(root)
+                if rp != rr and not rp.startswith(rr + os.sep):
+                    return ''
+            return name.strip()
+        return out.strip()
+    except Exception:
+        return ''
 
 
 def spawn_nudge(guard, pane, text, state):
+    project = _project_from_state(state, guard)
+    if project:
+        try:
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import announce
+            tmux_name = _pane_tmux_session(pane, root=project)
+            if announce.quiet_session(tmux_name, project):
+                announce.append_pending(project, text)
+                return
+        except Exception:
+            pass
     os.makedirs(state, exist_ok=True)
     fd, path = tempfile.mkstemp(prefix='nudge_', suffix='.txt', dir=state)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -2569,9 +3483,12 @@ def wake_parked_home(guard, state, now=None):
     path = os.path.join(state, 'parked')
     try:
         with open(path, encoding='utf-8') as f:
-            until = int((f.read().split() or ['0'])[0])
+            words = f.read().split()
+        until = int((words or ['0'])[0])
     except (OSError, ValueError):
         return None
+    if words[1:2] == ['owner']:
+        return ''                       # 20261205-072605: an owner /park is never lifted; '' = kept
     now = time.time() if now is None else now
     if until and until <= now:
         return None                     # a timed park whose wake time has come no longer blocks
@@ -2625,6 +3542,19 @@ def wake_freeze_waiters():
             rec = _origin_pane_record(root, pane)
             if rec is None or not pane_alive(pane, sock, record=rec):
                 continue                                # no session record: the pane id may be reused, skip
+            archived = False
+            try:
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                import announce
+                tmux_name = _pane_tmux_session(pane, sock, root=root)
+                if tmux_name and tmux_name in announce.read_archived():
+                    announce.append_pending(root, FREEZE_LIFTED_TEXT)
+                    archived = True
+            except Exception:
+                pass
+            if archived:
+                continue
             wake_parked_home(guard, state)
             spawn_nudge(guard, pane, FREEZE_LIFTED_TEXT, state)
             woken += 1
@@ -2636,6 +3566,7 @@ def wake_freeze_waiters():
 _TICKET_KEYS = ('status', 'project', 'root', 'version', 'filed', 'pane', 'fixed_in', 'note')
 HARNESS_BUG_USAGE = (
     'usage: hx harness-bug "<title>" (--detail TEXT | --detail=TEXT) [--tested TEXT | --tested=TEXT] [--incident KEY] [--no-wait]\n'
+    '       hx harness-bug "<title>" --detail TEXT --reporter proposer --incident KEY --no-wait\n'
     '       hx harness-bug list\n'
     '       hx harness-bug close <id> [--note "<text>"]\n'
     '       hx harness-bug status [--clear | --incident KEY]\n'
@@ -2666,6 +3597,10 @@ def _write_ticket(path, ticket):
     for k in keys:
         v = ticket.get(k, '')
         lines.append('%s: %s' % (k, v) if v else '%s:' % k)
+    if ticket.get('id'):
+        for k in ('id', 'kind', 'links'):
+            v = ticket.get(k, '')
+            lines.append('%s: %s' % (k, v) if v else '%s:' % k)
     if 'incident' in ticket:
         lines.append('incident: ' + ticket['incident'])
     detail = ticket.get('detail', '')
@@ -2688,6 +3623,52 @@ def validate_bug_fields(title, detail, version, tested):
     elif len(tested) < 20 or len(tested.split()) < 4:
         warnings.append("harness-bug: no --tested given; say which checks ran or 'not run: <reason>'")
     return errors, warnings
+
+
+def _harness_wait_paths(wait_file):
+    """Ticket paths of the harness wait, one per line, in filing order; [] when there is no wait."""
+    try:
+        with open(wait_file, encoding='utf-8') as f:
+            return [ln.strip() for ln in f.read().split('\n') if ln.strip()]
+    except OSError:
+        return []
+
+
+def _notify_closed_root(root, pane, text):
+    """Tell one project root that a ticket closed: a trusted live pane gets spawn_nudge through that root's
+    ctx_guard (or pending.md when its session is quiet); a gone pane gets pending.md only when the session
+    is quiet; else nothing. Returns 'nudged', 'queued' or 'skipped'."""
+    rec = _origin_pane_record(root, pane) or {}
+    if pane and _record_pane_trusted(rec) and pane_alive(pane, rec.get('tmux_socket'), record=rec):
+        if root:
+            try:
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                import announce
+                tmux_name = _pane_tmux_session(pane, rec.get('tmux_socket'), root=root)
+                if announce.quiet_session(tmux_name, root):
+                    announce.append_pending(root, text)
+                    return 'queued'
+            except Exception:
+                pass
+        spawn_nudge(
+            os.path.join(root, '.claude', 'harness', 'ctx_guard.py'),
+            pane,
+            text,
+            os.path.join(root, '.claude', 'harness', 'state'),
+        )
+        return 'nudged'
+    if root:
+        try:
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import announce
+            if announce.quiet_session('', root):
+                announce.append_pending(root, text)
+                return 'queued'
+        except Exception:
+            pass
+    return 'skipped'
 
 
 def cmd_harness_bug(args):
@@ -2749,28 +3730,41 @@ def cmd_harness_bug(args):
             print(HARNESS_BUG_USAGE)
             return 2
         wait_file = os.path.join(_state_dir(), 'harness_wait')
+        # bug 20261202-070409: the wait holds every filed ticket (one path per line); --clear drops only the
+        # fixed ones and keeps the wait while any filed bug is still open
+        paths = _harness_wait_paths(wait_file)
         if args[1:] == ['--clear']:
+            still = []
+            for tpath in paths:
+                try:
+                    t = _read_ticket(tpath)
+                except (OSError, ValueError):
+                    continue
+                if t.get('status') == 'open':
+                    still.append((tpath, t))
+            if not still:
+                try:
+                    os.remove(wait_file)
+                except OSError:
+                    pass
+                print('harness wait cleared')
+                return 0
+            with open(wait_file, 'w', encoding='utf-8') as f:
+                f.write(''.join(tp + '\n' for tp, _ in still))
+            print('harness wait kept: %d bug(s) still open, no fix released yet: %s' % (len(still), '; '.join(
+                '%s "%s"' % (os.path.basename(tp)[:-3], t.get('title', '')) for tp, t in still)))
+            return 1
+        if not paths:
+            print('no harness wait')
+            return 0
+        for i, tpath in enumerate(paths):
             try:
-                os.remove(wait_file)
-            except OSError:
-                pass
-            print('harness wait cleared')
-            return 0
-        if not os.path.isfile(wait_file):
-            print('no harness wait')
-            return 0
-        try:
-            with open(wait_file, encoding='utf-8') as f:
-                tpath = f.readline().strip()
-        except OSError:
-            print('no harness wait')
-            return 0
-        try:
-            t = _read_ticket(tpath)
-        except (OSError, ValueError):
-            print('harness wait: %s (unreadable)' % tpath)
-            return 0
-        print('title: %s\nstatus: %s\nfixed_in: %s' % (t.get('title', ''), t.get('status', ''), t.get('fixed_in', '')))
+                t = _read_ticket(tpath)
+            except (OSError, ValueError):
+                print('harness wait: %s (unreadable)' % tpath)
+                continue
+            print('%stitle: %s\nstatus: %s\nfixed_in: %s' % ('\n' if i else '', t.get('title', ''),
+                                                            t.get('status', ''), t.get('fixed_in', '')))
         return 0
     if sub == 'close':
         if len(args) < 2 or not args[1] or args[1].startswith('-'):
@@ -2784,6 +3778,14 @@ def cmd_harness_bug(args):
         elif len(rest) == 1 and rest[0].startswith('--note='):
             note = rest[0][len('--note='):]
         else:
+            # Name the argument close does not take: the bare usage ends with the filing rule
+            # ('--detail is required'), which reads as if close had been parsed as a filing.
+            bad = [a for a in rest if a != '--note' and not a.startswith('--note=')]
+            if bad and bad[0].startswith('-'):
+                print('harness-bug close: unknown option %s; close takes only --note "<text>" '
+                      '(put what was tested in the note)' % bad[0].split('=', 1)[0])
+            else:
+                print('harness-bug close: give the note as one --note "<text>" argument')
             print(HARNESS_BUG_USAGE)
             return 2
         ticket_path = os.path.join(ROOT, 'docs', 'inbox', tid + '.md')
@@ -2809,32 +3811,49 @@ def cmd_harness_bug(args):
                       % (ROOT, ', '.join(files)))
                 return 1
         ticket = _read_ticket(ticket_path)
-        ver = _read_version(os.path.join(ROOT, 'install.py'))
+        ver = _released_version(ROOT)
         ticket['status'] = 'fixed'
         ticket['fixed_in'] = ver
         ticket['note'] = note
         _write_ticket(ticket_path, ticket)
+        if ticket.get('id'):
+            try:   # the ticket store never blocks a close
+                import tickets
+                tickets.set_status(ticket['id'], 'fixed', note=note, project=ticket.get('project'))
+            except Exception:  # noqa: BLE001
+                pass
         pane = ticket.get('pane', '')
         origin_root = ticket.get('root', '')
-        rec = _origin_pane_record(origin_root, pane) or ticket
-        if pane and _record_pane_trusted(rec) and pane_alive(pane, rec.get('tmux_socket'), record=rec):
+        incident = ticket.get('incident', '')
+        if incident.startswith('model:'):
+            text = ('NEW MODEL %s handled by the harness session (%s): run ./hx harness-bug status --clear, '
+                    'then carry on from the checkpoint.' % (incident[len('model:'):], note))
+        else:
             text = (
                 'HARNESS FIX RELEASED for "%s" in %s: run ./hx update, ./hx verify, '
                 './hx harness-bug status --clear, then carry on from the checkpoint.'
                 % (ticket.get('title', ''), ver)
             )
-            spawn_nudge(
-                os.path.join(origin_root, '.claude', 'harness', 'ctx_guard.py'),
-                pane,
-                text,
-                os.path.join(origin_root, '.claude', 'harness', 'state'),
-            )
+        how = _notify_closed_root(origin_root, pane, text)
+        if how == 'queued':
+            print('Closed %s (fixed in %s); origin quiet, queued in pending.md.' % (tid, ver))
+        elif how == 'nudged':
             print('Closed %s (fixed in %s); origin nudged (%s).' % (tid, ver, pane))
         else:
             print('Closed %s (fixed in %s); origin not nudged (pane gone).' % (tid, ver))
+        try:
+            with open(os.path.join(ROOT, 'docs', 'inbox', tid + '.waiters'), encoding='utf-8') as f:
+                waiters = [ln.rstrip('\r') for ln in f.read().split('\n') if ln.strip()]
+        except OSError:
+            waiters = []   # no sidecar: no waiters
+        for line in waiters:
+            w_root, _, w_pane = line.partition('\t')
+            w_how = _notify_closed_root(w_root, w_pane, text)
+            print('waiter %s: %s' % (w_root, {'queued': 'quiet, queued in pending.md',
+                                               'nudged': 'nudged (%s)' % w_pane}.get(w_how, 'not nudged (pane gone)')))
         return 0
     title = args[0]
-    flags = ('--detail', '--tested', '--incident', '--no-wait')
+    flags = ('--detail', '--tested', '--incident', '--no-wait', '--reporter')
     fields = {}
     rest = iter(args[1:])
     for arg in rest:
@@ -2860,6 +3879,12 @@ def cmd_harness_bug(args):
     if incident is not None and (not incident.strip() or any(c in incident for c in '\r\n')):
         print(HARNESS_BUG_USAGE)
         return 2
+    # --reporter: a non-project reporter (the proposer daemon) files under its own name. Only the
+    # value 'proposer', and only together with --incident and --no-wait.
+    reporter = fields.get('--reporter')
+    if reporter is not None and (reporter != 'proposer' or incident is None or not fields.get('--no-wait')):
+        print(HARNESS_BUG_USAGE)
+        return 2
     detail = fields.get('--detail', '')
     tested = fields.get('--tested', '')
     version = config().get('harness_version', '')
@@ -2875,10 +3900,10 @@ def cmd_harness_bug(args):
         print('harness-bug: harness repo not found (checked HARNESS_SOURCE, config.json "source", and ~/.claude/skills/setup-harness)')
         return 1
     real_root = os.path.realpath(ROOT)
-    if real_root == h:
+    if real_root == h and reporter is None:
         print('this is the harness repo: fix it here')
         return 1
-    project = os.path.basename(real_root)
+    project = reporter if reporter is not None else os.path.basename(real_root)
     tid = time.strftime('%Y%m%d-%H%M%S') + '-' + project
     inbox = os.path.join(h, 'docs', 'inbox')
     os.makedirs(inbox, exist_ok=True)
@@ -2891,7 +3916,27 @@ def cmd_harness_bug(args):
             fcntl.flock(lock, fcntl.LOCK_EX)
             found = find_incident(inbox, incident)
             if found:
-                print('HARNESS_BUG_ID=' + found[0])
+                found_tid, found_ticket = found
+                if found_ticket.get('status') == 'open' and not fields.get('--no-wait'):
+                    # Join the wait of the open ticket; waiter data lives only in the .waiters sidecar.
+                    found_path = os.path.abspath(os.path.join(inbox, found_tid + '.md'))
+                    state = _state_dir()
+                    os.makedirs(state, exist_ok=True)
+                    wait_file = os.path.join(state, 'harness_wait')
+                    paths = [x for x in _harness_wait_paths(wait_file) if x != found_path]
+                    with open(wait_file, 'w', encoding='utf-8') as f:     # add, never replace
+                        f.write(''.join(x + '\n' for x in paths + [found_path]))
+                    if real_root != found_ticket.get('root', ''):
+                        sidecar = os.path.join(inbox, found_tid + '.waiters')
+                        try:
+                            with open(sidecar, encoding='utf-8') as f:
+                                listed = [ln.split('\t', 1)[0] for ln in f.read().split('\n') if ln.strip()]
+                        except OSError:
+                            listed = []
+                        if real_root not in listed:
+                            with open(sidecar, 'a', encoding='utf-8') as f:
+                                f.write('%s\t%s\n' % (real_root, os.environ.get('TMUX_PANE', '')))
+                print('HARNESS_BUG_ID=' + found_tid)
                 return 0
         # Two tickets from one project can arrive in the same second (bug 1.0.171: two
         # back-to-back calls got one id and the second overwrote the first). Reserve the name atomically.
@@ -2920,12 +3965,20 @@ def cmd_harness_bug(args):
         }
         if incident is not None:
             ticket['incident'] = incident
+        try:   # the ticket store never blocks a filing; without an id the file keeps the old layout
+            import tickets
+            ticket['id'] = tickets.new_ticket('bug', title, detail, project)
+            ticket['kind'] = 'bug'
+        except Exception:  # noqa: BLE001
+            pass
         _write_ticket(ticket_path, ticket)
     if not fields.get('--no-wait'):
         state = _state_dir()
         os.makedirs(state, exist_ok=True)
-        with open(os.path.join(state, 'harness_wait'), 'w', encoding='utf-8') as f:
-            f.write(os.path.abspath(ticket_path) + '\n')
+        wait_file = os.path.join(state, 'harness_wait')
+        paths = [x for x in _harness_wait_paths(wait_file) if x != os.path.abspath(ticket_path)]
+        with open(wait_file, 'w', encoding='utf-8') as f:     # bug 20261202-070409: add, never replace
+            f.write(''.join(x + '\n' for x in paths + [os.path.abspath(ticket_path)]))
     sessions_dir = os.path.join(h, '.claude', 'harness', 'state', 'sessions')
     sess_files = []
     if os.path.isdir(sessions_dir):
@@ -2940,6 +3993,7 @@ def cmd_harness_bug(args):
             sess_files.append((mtime, p))
     sess_files.sort(key=lambda x: x[0], reverse=True)
     target_pane = None
+    target_socket = None
     for _, p in sess_files:
         try:
             with open(p, encoding='utf-8') as f:
@@ -2950,25 +4004,42 @@ def cmd_harness_bug(args):
             continue
         if pane_alive(rec['pane'], rec.get('tmux_socket')):
             target_pane = rec['pane']
+            target_socket = rec.get('tmux_socket')
             break
     if target_pane:
-        text = (
-            'HARNESS BUG from %s: "%s" (ticket docs/inbox/%s.md). '
-            'Fix it in templates/, release it, then ./hx harness-bug close %s --note "...".'
-            % (project, title, tid, tid)
-        )
-        woke = wake_parked_home(os.path.join(h, '.claude', 'harness', 'ctx_guard.py'),
-                                os.path.join(h, '.claude', 'harness', 'state'))
-        if woke is not None:
-            text += (' The park was lifted for this bug (./hx unpark ran). After the close, checkpoint and park '
-                     'again: %s.' % woke)
-            print('Home session was parked: unparked it for this bug.')
-        spawn_nudge(
-            os.path.join(h, '.claude', 'harness', 'ctx_guard.py'),
-            target_pane,
-            text,
-            os.path.join(h, '.claude', 'harness', 'state'),
-        )
+        if incident is not None and incident.startswith('model:'):
+            text = (
+                'NEW MODEL from %s: %s (ticket docs/inbox/%s.md). Check it yourself (model list entry, one small '
+                'probe on gemini_free, ./hx route web for release notes), pitch a new family to the owner with '
+                'facts, then ./hx models adopted %s or ./hx models skip %s once the owner decides.'
+                % (project, incident[len('model:'):], tid, incident[len('model:'):], incident[len('model:'):])
+            )
+        else:
+            text = (
+                'HARNESS BUG from %s: "%s" (ticket docs/inbox/%s.md). '
+                'Fix it in templates/, release it, then ./hx harness-bug close %s --note "...".'
+                % (project, title, tid, tid)
+            )
+        queued = False
+        try:
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import announce
+            tmux_name = _pane_tmux_session(target_pane, target_socket, root=h)
+            if announce.quiet_session(tmux_name, h):
+                announce.append_pending(h, text)
+                queued = True
+        except Exception:
+            pass
+        if queued:
+            print('Home session is quiet (parked or archived): queued in pending.md.')
+        else:
+            spawn_nudge(
+                os.path.join(h, '.claude', 'harness', 'ctx_guard.py'),
+                target_pane,
+                text,
+                os.path.join(h, '.claude', 'harness', 'state'),
+            )
     else:
         print('No live home session found; ticket waits for the next home session.')
         if os.path.exists(os.path.join(h, 'PUBLIC_RELEASE')):
@@ -3056,6 +4127,9 @@ def console_update(args, *, runner=console_update_run, cfg=None, harness=None, t
     a = ap.parse_args(args)
     if a.self_test:
         return console_update_self_test()
+    if runner is console_update_run and not shutil.which('wslpath'):
+        print('console update: the console is a Windows app and is built from WSL; this system is not WSL.')
+        return 1
     cfg = config() if cfg is None else cfg
     harness = Path(harness or HERE)
     if templates is None:
@@ -3144,6 +4218,14 @@ def console_update(args, *, runner=console_update_run, cfg=None, harness=None, t
         # or a release never reaches the backend the owner is using.
         live = sorted({harness} | set((live_dirs or live_console_harness_dirs)()), key=lambda t: t != harness)
         for target in live:
+            # session_api.py sits beside the console dir and must land before the new backend.py loads it.
+            api_src = templates.parent / 'harness' / 'session_api.py'
+            if not api_src.is_file():
+                api_src = Path(HERE) / 'session_api.py'
+            api_dest = target / 'session_api.py'
+            if api_src.is_file() and (not api_dest.is_file() or api_dest.read_bytes() != api_src.read_bytes()):
+                shutil.copy2(api_src, api_dest)
+                print('console update: session_api.py updated in', target)
             backend = templates / 'backend.py'
             installed_backend = target / 'console/backend.py'
             if backend.is_file() and (not installed_backend.exists() or backend.read_bytes() != installed_backend.read_bytes()):
@@ -3154,7 +4236,7 @@ def console_update(args, *, runner=console_update_run, cfg=None, harness=None, t
                 os.replace(staged, installed_backend)
                 print('console update: backend.py updated in', target, '(running backend reloads itself)')
             # The code and doc scouts go beside backend.py, in both modes: the backend loads them from there.
-            for name in ('code_scout.py', 'doc_scout.py', 'doc_checks.py', 'doc_dupes.py', 'design_scout.py', 'aug_input.py', 'review_store.py', 'session_send.py'):
+            for name in ('code_scout.py', 'doc_scout.py', 'doc_checks.py', 'doc_dupes.py', 'design_scout.py', 'aug_input.py', 'review_store.py', 'session_send.py', 'quota_forecast.py', 'quota_autooff.py', 'token_ledger.py', 'session_view.py', 'session_wait.py'):
                 scout_src, scout_dest = templates / name, target / 'console' / name
                 if scout_src.is_file() and (not scout_dest.is_file() or scout_dest.read_bytes() != scout_src.read_bytes()):
                     shutil.copy2(scout_src, scout_dest)
@@ -3415,11 +4497,225 @@ def live_console_harness_dirs():
     return found
 
 
+CONSOLE_VIEWS = ('terminal', 'ops', 'voice', 'night', 'route', 'colab')
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+
+
+def console_view_write(state_dir, view):
+    """Write the console_view stamp JSON {view, n} (n = time_ns) into state_dir by atomic replace.
+
+    Raises ValueError for a view outside CONSOLE_VIEWS. Sends no input and touches no window.
+    Returns the written payload."""
+    if view not in CONSOLE_VIEWS:
+        raise ValueError('unknown view %r (expected one of: %s)' % (view, ', '.join(CONSOLE_VIEWS)))
+    os.makedirs(state_dir, exist_ok=True)
+    payload = {'view': view, 'n': time.time_ns()}
+    fd, tmp = tempfile.mkstemp(prefix='.console_view.', dir=state_dir)
+    try:
+        with os.fdopen(fd, 'w') as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, os.path.join(state_dir, 'console_view'))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return payload
+
+
+def _png_scan(data):
+    """(width, height, one_colour) of PNG bytes; stops decoding at the first second colour."""
+    import zlib
+    pos, ihdr, idat = len(PNG_SIGNATURE), None, []
+    while pos + 8 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], 'big')
+        kind = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + length]
+        if len(body) != length:
+            raise ValueError('truncated %s chunk' % kind.decode('latin-1'))
+        pos += 12 + length
+        if kind == b'IHDR':
+            ihdr = body
+        elif kind == b'IDAT':
+            idat.append(body)
+        elif kind == b'IEND':
+            break
+    if ihdr is None or len(ihdr) != 13:
+        raise ValueError('missing IHDR chunk')
+    width, height = int.from_bytes(ihdr[0:4], 'big'), int.from_bytes(ihdr[4:8], 'big')
+    depth, ctype, interlace = ihdr[8], ihdr[9], ihdr[12]
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(ctype)
+    if channels is None or depth not in (1, 2, 4, 8, 16):
+        raise ValueError('unsupported colour type %d / bit depth %d' % (ctype, depth))
+    if width <= 16 or height <= 16:
+        return width, height, None
+    if interlace:
+        raise ValueError('interlaced PNG is not supported')
+    if not idat:
+        raise ValueError('no IDAT chunk')
+    try:
+        raw = zlib.decompress(b''.join(idat))
+    except zlib.error as exc:
+        raise ValueError('corrupt image data: %s' % exc)
+    bpp = max(1, channels * depth // 8)
+    stride = (width * channels * depth + 7) // 8
+    usable = stride if depth >= 8 else (width * channels * depth) // 8
+    prev, first = bytearray(stride), None
+    for y in range(height):
+        start = y * (stride + 1)
+        if start + 1 + stride > len(raw):
+            raise ValueError('truncated image data')
+        ftype, line = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        if ftype == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 255
+        elif ftype == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif ftype == 3:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif ftype == 4:
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b, c = prev[i], (prev[i - bpp] if i >= bpp else 0)
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                line[i] = (line[i] + pred) & 255
+        elif ftype != 0:
+            raise ValueError('bad filter type %d' % ftype)
+        row = bytes(line[:usable])
+        if first is None:
+            unit = row[:bpp]
+            if row != unit * (len(row) // len(unit)) + row[len(row) - len(row) % len(unit):]:
+                return width, height, False
+            first = row
+        elif row != first:
+            return width, height, False
+        prev = line
+    return width, height, True
+
+
+def console_shot_validate(png_path):
+    """Check a console capture: (True, 'WxH PNG: path') or (False, clear error).
+
+    Rejects a missing, empty or non-PNG file and a blank or tiny capture (width or height <= 16, or one colour)."""
+    if not os.path.isfile(png_path):
+        return False, 'capture missing: %s' % png_path
+    with open(png_path, 'rb') as fh:
+        data = fh.read()
+    if not data:
+        return False, 'capture is empty: %s' % png_path
+    if not data.startswith(PNG_SIGNATURE):
+        return False, 'capture is not a PNG (bad signature): %s' % png_path
+    try:
+        width, height, one_colour = _png_scan(data)
+    except ValueError as exc:
+        return False, 'capture is not a valid PNG (%s): %s' % (exc, png_path)
+    if width <= 16 or height <= 16:
+        return False, 'capture too small (%dx%d, width and height must be > 16): %s' % (width, height, png_path)
+    if one_colour:
+        return False, 'capture is blank (one colour, %dx%d): %s' % (width, height, png_path)
+    return True, '%dx%d PNG: %s' % (width, height, png_path)
+
+
+def console_view_cmd(args):
+    """hx console view NAME: write the console_view stamp; no input, no window."""
+    if len(args) != 1:
+        print('usage: hx console view <%s>' % '|'.join(CONSOLE_VIEWS))
+        return 2
+    try:
+        # The running console may belong to another project: write the stamp for every live backend too.
+        payload = console_view_write(os.path.join(HERE, 'state'), args[0])
+        for target in live_console_harness_dirs():
+            if os.path.realpath(str(target)) != os.path.realpath(HERE):
+                console_view_write(os.path.join(str(target), 'state'), args[0])
+    except ValueError as exc:
+        print('console view:', exc)
+        return 2
+    print('console view: %s (n=%d)' % (payload['view'], payload['n']))
+    return 0
+
+
+def _console_capture_script():
+    from pathlib import Path
+    candidates = [Path(HERE) / 'console', Path(HERE).parent / 'console']
+    candidates += [Path(s) / 'templates' / 'console' for s in (os.environ.get('HARNESS_SOURCE'),) if s]
+    candidates += [Path.home() / '.claude/skills/setup-harness/templates/console']
+    return next((str(p / 'capture-window.ps1') for p in candidates if (p / 'capture-window.ps1').is_file()), None)
+
+
+CONSOLE_ICONIC_PS = (
+    'Add-Type \'using System; using System.Runtime.InteropServices; public class HxIconic '
+    '{ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h); }\'; '
+    '$p = Get-Process HarnessConsole -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } '
+    '| Select-Object -First 1; if (-not $p) { "none" } elseif ([HxIconic]::IsIconic($p.MainWindowHandle)) '
+    '{ "minimized" } else { "normal" }')
+
+
+def console_shot(args, runner=subprocess.run, sleep=time.sleep):
+    """hx console shot OUT.png [--view NAME]: view, wait ~3.5 s (the backend polls every 2 s), PrintWindow capture, reject blank/tiny.
+
+    Never restores, raises or focuses the window; a minimized window fails."""
+    import argparse
+    ap = argparse.ArgumentParser(prog='hx console shot')
+    ap.add_argument('out')
+    ap.add_argument('--view')
+    a = ap.parse_args(args)
+    if a.view is not None:
+        try:
+            console_view_write(os.path.join(HERE, 'state'), a.view)
+        except ValueError as exc:
+            print('console shot:', exc)
+            return 2
+        sleep(3.5)
+    script = _console_capture_script()
+    if not script:
+        print('console shot: capture-window.ps1 not found')
+        return 1
+    out = os.path.abspath(a.out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    try:
+        def winpath(path):
+            r = runner(['wslpath', '-w', path], capture_output=True, text=True, timeout=10)
+            if r.returncode or not r.stdout.strip():
+                raise OSError('wslpath failed for %s' % path)
+            return r.stdout.strip()
+        state = runner(['powershell.exe', '-NoProfile', '-Command', CONSOLE_ICONIC_PS],
+                       capture_output=True, text=True, timeout=30)
+        if (state.stdout or '').strip() == 'minimized':
+            print('console shot: the HarnessConsole window is minimized; PrintWindow cannot capture it '
+                  '(not restored: restore it by hand)')
+            return 1
+        target = winpath(os.path.dirname(out)).rstrip('\\') + '\\' + os.path.basename(out)
+        result = runner(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', winpath(script),
+                         '-OutputPath', target], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print('console shot: capture failed:', exc)
+        return 1
+    text = ((result.stdout or '') + (result.stderr or '')).strip()
+    if text:
+        print(text)
+    if result.returncode:
+        print('console shot: capture-window.ps1 exited %d' % result.returncode)
+        return 1
+    ok, message = console_shot_validate(out)
+    print('console shot:', message)
+    return 0 if ok else 1
+
+
 def cmd_console(args):
     """Launch the shared Windows console; console_exe is a WSL /mnt/c path."""
     import argparse
     if args[:1] == ['update']:
         return console_update(args[1:])
+    if args[:1] == ['view']:
+        return console_view_cmd(args[1:])
+    if args[:1] == ['shot']:
+        return console_shot(args[1:])
     ap = argparse.ArgumentParser(prog='hx console')
     ap.add_argument('--session')
     ap.add_argument('--check', action='store_true')
@@ -3596,24 +4892,446 @@ def cmd_graph(args):
     return 0
 
 
+ANNOUNCE_USAGE = (
+    'usage: hx announce "<text>" [--hold]\n'
+    '       hx announce list\n'
+    '       hx announce clear [ID]'
+)
+
+
+def cmd_announce(args):
+    if not args:
+        print(ANNOUNCE_USAGE)
+        return 2
+    if args[0] in ('-h', '--help', 'help'):
+        print(ANNOUNCE_USAGE)
+        return 0
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import announce
+    except Exception as exc:
+        print('announce: unavailable (%s)' % exc, file=sys.stderr)
+        return 1
+    sub = args[0]
+    if sub == 'list':
+        if len(args) != 1:
+            print(ANNOUNCE_USAGE)
+            return 2
+        try:
+            records = announce.list_all()
+        except Exception as exc:
+            print('announce: %s' % exc, file=sys.stderr)
+            return 1
+        if not records:
+            print('no announcements')
+            return 0
+        for r in records:
+            ts = r.get('time')
+            tstr = (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))
+                    if isinstance(ts, (int, float)) else str(ts or ''))
+            print('#%s  %s  hold=%s  cleared=%s  %s' % (
+                r.get('id'), tstr, bool(r.get('hold')), bool(r.get('cleared')), r.get('text', '')))
+        return 0
+    if sub == 'clear':
+        if len(args) > 2:
+            print(ANNOUNCE_USAGE)
+            return 2
+        target_id = None
+        if len(args) == 2:
+            try:
+                target_id = int(args[1])
+            except ValueError:
+                print('announce clear: ID must be an integer')
+                print(ANNOUNCE_USAGE)
+                return 2
+        try:
+            res = announce.clear_and_resume(target_id)
+        except Exception as exc:
+            print('announce: %s' % exc, file=sys.stderr)
+            return 1
+        cleared = res.get('cleared') or []
+        if not cleared:
+            print('announce: no active hold to clear')
+            return 0
+        for r in cleared:
+            print('cleared %s: %s' % (r.get('id'), r.get('text', '')))
+        for s in res.get('sent') or []:
+            print('resume %s: typed=%d pending=%d busy=%d' % (
+                s.get('id'), len(s.get('typed') or []), len(s.get('pending') or []), len(s.get('busy') or [])))
+        return 0
+    hold = False
+    parts = []
+    for a in args:
+        if a == '--hold':
+            hold = True
+        elif a.startswith('-'):
+            print(ANNOUNCE_USAGE)
+            return 2
+        else:
+            parts.append(a)
+    text = ' '.join(parts).strip()
+    if not text:
+        print(ANNOUNCE_USAGE)
+        return 2
+    try:
+        res = announce.send(text, hold=hold)
+    except Exception as exc:
+        print('announce: %s' % exc, file=sys.stderr)
+        return 1
+    print('announce %s%s' % (res.get('id'), ' (hold)' if hold else ''))
+    for kind in ('typed', 'pending', 'busy'):
+        for name in res.get(kind) or []:
+            print('%s: %s' % (kind, name))
+    return 0
+
+
+PROPOSER_USAGE = (
+    'usage: hx proposer status [--json]\n'
+    '       hx proposer done ID --why TEXT\n'
+    '       hx proposer drop ID --why TEXT\n'
+    '       hx proposer stats [--days N]\n'
+    '       hx proposer mode [auto|manual]'
+)
+
+
+def _proposer_finding_line(f):
+    title = str(f.get('title') or '').strip()
+    title = title.splitlines()[0] if title else ''
+    loc = ''
+    if f.get('file'):
+        loc = str(f.get('file'))
+        if f.get('line') not in (None, ''):
+            loc += ':%s' % f.get('line')
+    tag = ('[score=%s category=%s] ' % (f.get('score'), f.get('category') or '-')) if f.get('score') is not None else ''
+    return '  %s  %s%s%s' % (f.get('id'), tag, title, ('  (%s)' % loc) if loc else '')
+
+
+def cmd_proposer(args):
+    if not args or args[0] in ('-h', '--help', 'help'):
+        print(PROPOSER_USAGE)
+        return 0 if args else 2
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import proposer_daemon
+        import proposer_inbox
+        import providers
+    except Exception as exc:
+        print('proposer: unavailable (%s)' % exc, file=sys.stderr)
+        return 1
+    sub, rest = args[0], args[1:]
+    if sub == 'status':
+        as_json = '--json' in rest
+        if any(a != '--json' for a in rest):
+            print(PROPOSER_USAGE)
+            return 2
+        enabled = providers.proposer_enabled()
+        try:
+            st = proposer_daemon.get_status()
+        except Exception as exc:
+            st = {'error': str(exc)}
+        try:
+            found = proposer_inbox.open(ROOT)
+        except Exception as exc:
+            print('proposer: %s' % exc, file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps({'daemon': st, 'open': found}, indent=2, default=str))
+            return 0
+        if not enabled:
+            print('Proposer is off')
+        if st.get('error'):
+            print('daemon: status unavailable (%s)' % st['error'])
+        else:
+            d = st.get('daemon') or {}
+            print('daemon: %s' % (('running (pid %s)' % d.get('pid')) if d.get('alive') else 'not running'))
+            print('current: project=%s mode=%s last=%s' % (st.get('project') or '-', st.get('mode') or '-',
+                                                          st.get('last') or '-'))
+            print('registered projects: %s' % st.get('project_count', len(st.get('projects') or {})))
+        drive = st.get('drive')
+        if not drive:
+            try:
+                drive = proposer_daemon.get_drive()
+            except Exception as exc:
+                drive = 'unavailable (%s)' % exc
+        print('drive: %s' % drive)
+        print('open findings: %d' % len(found))
+        for f in found:
+            print(_proposer_finding_line(f))
+        return 0
+    if sub in ('done', 'drop'):
+        fid, why, i, has_why = None, None, 0, False
+        while i < len(rest):
+            a = rest[i]
+            if a == '--why':
+                has_why = True
+                why = rest[i + 1] if i + 1 < len(rest) else ''
+                i += 2
+                continue
+            if a.startswith('--why='):
+                has_why = True
+                why = a[len('--why='):]
+            elif fid is None and not a.startswith('-'):
+                fid = a
+            else:
+                print(PROPOSER_USAGE)
+                return 2
+            i += 1
+        if not fid:
+            print('proposer %s: missing ID' % sub)
+            return 2
+        if not has_why or not str(why or '').strip():
+            print('proposer %s: --why TEXT is required and must not be empty' % sub)
+            return 2
+        try:
+            ids = {str(f.get('id')) for f in proposer_inbox.open(ROOT)}
+        except Exception as exc:
+            print('proposer: %s' % exc, file=sys.stderr)
+            return 1
+        if str(fid) not in ids:
+            print('no open finding %s' % fid)
+            return 1
+        try:
+            getattr(proposer_inbox, sub)(ROOT, fid, why)
+        except Exception as exc:
+            print('proposer: %s' % exc, file=sys.stderr)
+            return 1
+        print('proposer %s %s: %s' % (sub, fid, why))
+        return 0
+    if sub == 'stats':
+        days = 7
+        if rest:
+            if len(rest) != 2 or rest[0] != '--days':
+                print(PROPOSER_USAGE)
+                return 2
+            try:
+                days = int(rest[1])
+            except ValueError:
+                print(PROPOSER_USAGE)
+                return 2
+            if days <= 0:
+                print(PROPOSER_USAGE)
+                return 2
+        try:
+            import proposer_profile
+            home = proposer_daemon.home_dir()
+            roots = list(proposer_daemon.load_projects(home))
+            print(proposer_profile.format_stats(proposer_profile.stats(home, roots, days=days)))
+        except Exception as exc:
+            print('proposer: %s' % exc, file=sys.stderr)
+            return 1
+        return 0
+    if sub == 'mode':
+        if len(rest) > 1 or (rest and rest[0] not in ('auto', 'manual')):
+            print(PROPOSER_USAGE)
+            return 2
+        try:
+            if rest:
+                proposer_daemon.set_drive(rest[0])
+                print('drive: %s' % rest[0])
+            else:
+                print('drive: %s' % proposer_daemon.get_drive())
+        except Exception as exc:
+            print('proposer: %s' % exc, file=sys.stderr)
+            return 1
+        return 0
+    print(PROPOSER_USAGE)
+    return 2
+
+
+def cmd_park_override(args):
+    """hx park-override [MIN|off|status]: the owner's time window for ./hx unpark --remote."""
+    sys.path.insert(0, HERE)
+    import park_override
+    now = int(time.time())
+    if args == ['off']:
+        park_override.revoke()
+        return 0
+    if args == ['status']:
+        until = park_override.active(now)
+        print('%d min remaining' % ((until - now + 59) // 60) if until else 'inactive')
+        return 0
+    try:
+        minutes = int(args[0]) if args else park_override.DEFAULT_MIN
+    except ValueError:
+        minutes = None
+    if minutes is None or len(args) > 1:
+        print('usage: hx park-override [MIN|off|status]')
+        return 2
+    until = park_override.grant(minutes, now=now)
+    print('park override active for %d min (until %s): external sessions may run ./hx unpark --remote'
+          % ((until - now) // 60, time.strftime('%H:%M', time.localtime(until))))
+    return 0
+
+
+STATUSLINE_USAGE = 'usage: hx statusline [full|min|show]'
+
+
+def statusline_mode():
+    """'full' or 'min'; a missing (or unknown) `statusline` key in config.json means 'min'."""
+    cfg = _load(_models_paths()[0])
+    return 'full' if isinstance(cfg, dict) and cfg.get('statusline') == 'full' else 'min'
+
+
+def _statusline_context(data):
+    """'ctx 45k/120k' (context size / ceiling) from ctx_guard, or '' when nothing is measured yet."""
+    import ctx_guard as ctx
+    # A new session's transcript may not exist yet: never show another session's size in its place.
+    transcript = data.get('transcript_path')
+    if not isinstance(transcript, str) or not transcript:   # an int would open a file descriptor
+        transcript = ctx.newest_transcript()
+    tokens = ctx.inspect(transcript)[0] if transcript else 0
+    return 'ctx %dk/%dk' % (tokens // 1000, round(ctx.WINDOW * ctx.CEILING) // 1000) if tokens else ''
+
+
+def _statusline_quota(data):
+    """'5h 13% wk 31%' from the spend guard's fresh usage-cache reading: a file read, never the meter script."""
+    import ctx_guard as ctx
+    import spend_guard as sg
+    guard = sg._guard()
+    reading = guard._usage_reading(0)
+    if reading is None:
+        return ''
+    found = {}
+    for name, _label, value, _level, reset in guard._allowance_levels(reading):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        at = ctx.reset_epoch(reset, reading.get('ts'))
+        try:
+            found[name] = 0 if at is not None and at <= time.time() else round(value)   # reset passed: a new window
+        except (ValueError, OverflowError):
+            continue
+    return ' '.join('%s %d%%' % (label, found[name]) for name, label in (('session', '5h'), ('week', 'wk'))
+                    if name in found)
+
+
+def _statusline_park(data):
+    import ctx_guard as ctx
+    return 'parked' if ctx.park_until()[0] else ''
+
+
+def statusline_render():
+    """The line Claude Code shows; its status JSON is on stdin. Local files only, and never an error."""
+    try:
+        data = json.loads(sys.stdin.read())
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    parts = []
+    try:
+        mode = statusline_mode()
+    except Exception:
+        mode = 'min'
+    if mode == 'full':
+        for part in (_statusline_context, _statusline_quota, _statusline_park):
+            try:
+                parts.append(part(data))
+            except Exception:
+                pass   # an unavailable part is left out
+    print(' | '.join(p for p in parts if p))
+    return 0
+
+
+def cmd_statusline(args):
+    """hx statusline [full|min|show]; --render is the hidden call from .claude/settings.json."""
+    if '--render' in args:
+        return statusline_render()
+    if args in ([], ['show']):
+        print('statusline: ' + statusline_mode())
+        return 0
+    if args not in (['full'], ['min']):
+        print(STATUSLINE_USAGE)
+        return 2
+    path = _models_paths()[0]
+    try:
+        cfg = _load(path, strict=True)
+    except (OSError, ValueError):
+        cfg = None
+    if not isinstance(cfg, dict):
+        print('statusline: %s is not readable as a JSON object; nothing written' % path)   # never wipe a broken config
+        return 1
+    cfg['statusline'] = args[0]
+    _save(path, cfg)
+    print('statusline: ' + args[0])
+    return 0
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    global CALLER_CWD
+    try:
+        CALLER_CWD = os.getcwd()
+    except OSError:
+        CALLER_CWD = None
     os.chdir(ROOT)
+    if cmd == 'announce':
+        return cmd_announce(sys.argv[2:])
+    if cmd == 'proposer':
+        return cmd_proposer(sys.argv[2:])
     if cmd == 'console':
         return cmd_console(sys.argv[2:])
     if cmd == 'spend':
         return cmd_spend(sys.argv[2:])
+    if cmd == 'gemini-cap':
+        return cmd_gemini_cap(sys.argv[2:])
+    if cmd == 'colab':
+        return cmd_colab(sys.argv[2:])
+    if cmd == 'gpu':
+        return cmd_gpu(sys.argv[2:])
+    if cmd == 'cpu':
+        return cmd_cpu(sys.argv[2:])
+    if cmd == 'disk':
+        return cmd_disk(sys.argv[2:])
     if cmd == 'status':
         return cmd_status()
+    if cmd == 'statusline':
+        return cmd_statusline(sys.argv[2:])
     if cmd == 'compact':
         return subprocess.run([sys.executable, GUARD, 'compact'] + sys.argv[2:]).returncode
+    archive = cmd == 'archive'
+    if archive:     # owner /archive: an owner park that also moves this session to the archived list
+        cmd, sys.argv = 'park', [sys.argv[0], 'park', '--owner'] + [a for a in sys.argv[2:] if a != '--owner']
     if cmd == 'park':
         rc = subprocess.run([sys.executable, GUARD, 'compact', '--park'] + sys.argv[2:]).returncode
-        if rc == 0 and not any(a.startswith('--until') for a in sys.argv[2:]):
-            register_freeze_waiter()                    # a timed park wakes at its reset, not at unfreeze
+        if archive and rc == 0:
+            archive_current_session()
+        # a timed park wakes at its reset, not at unfreeze; an owner /park (--owner) wakes at neither. The parked
+        # file says whether --owner was taken (bug 20261211-055436-VoiceCloner: a model-run --owner is a model park)
+        try:
+            owner = open(os.path.join(os.environ.get('HARNESS_STATE_DIR') or os.path.join(HERE, 'state'),
+                                      'parked')).read().split()[1:2] == ['owner']
+        except OSError:
+            owner = False
+        if rc == 0 and not owner and not any(a.startswith('--until') for a in sys.argv[2:]):
+            register_freeze_waiter()
         return rc
     if cmd == 'unpark':
+        if '--remote' in sys.argv[2:]:
+            rest = [a for a in sys.argv[2:] if a != '--remote']
+            # a malformed --only must not fall back to None, which unparks every project
+            if rest and not (len(rest) == 2 and rest[0] == '--only' and rest[1] and not rest[1].startswith('--')):
+                print('usage: hx unpark --remote [--only NAME]')
+                return 2
+            sys.path.insert(0, HERE)
+            import park_override
+            result = park_override.unpark_remote(only=rest[1] if rest else None)
+            if result['refused']:
+                print(result['reason'])
+                return 3
+            for name in result['unparked']:
+                print('unparked: %s' % name)
+            for name in result['skipped']:      # names only; whether it was unparked tells the two cases apart
+                print('skipped: %s (%s)' % (name, 'unparked, but not messaged: session busy or typing failed'
+                                            if name in result['unparked']
+                                            else 'invalid session record or unpark failed'))
+            for name, command in result['restore'].items():
+                print('restore %s: %s' % (name, command))
+            return 0
         return subprocess.run([sys.executable, GUARD, 'unpark']).returncode
+    if cmd == 'park-override':
+        return cmd_park_override(sys.argv[2:])
     if cmd == 'verify':
         return cmd_verify()
     if cmd == 'tabs':
@@ -3626,6 +5344,13 @@ def main():
         return cmd_update('--hook' in sys.argv[2:])
     if cmd == 'harness-bug':
         return cmd_harness_bug(sys.argv[2:])
+    if cmd == 'ticket':
+        try:
+            import ticket_cli
+        except ImportError as exc:
+            print('ticket: ticket_cli is not available: %s' % exc)
+            return 1
+        return ticket_cli.main(sys.argv[2:])
     if cmd == 'graph':
         return cmd_graph(sys.argv[2:])
     if cmd == 'mode':
@@ -3647,6 +5372,18 @@ def main():
         sys.path.insert(0, HERE)
         import providers
         return providers.main(sys.argv[2:])
+    if cmd == 'quota':                                  # forecast note, then the providers the system switched off
+        try:
+            sys.path.insert(0, HERE)
+            import quota_note
+            lines = [quota_note.note() or 'quota: no watch or hard meters']
+            _, autooff, _ = quota_note.load()
+            # autooff.json also holds 'last_on', a map of re-enable times, not a provider
+            lines += ['%s switched off by the system' % name for name in autooff if name != 'last_on']
+            print('\n'.join(lines))
+        except Exception:
+            print('quota: forecast unavailable')
+        return 0
     if cmd == 'route':
         return subprocess.call([sys.executable, os.path.join(HERE, 'route_run.py')] + sys.argv[2:])
     if cmd == 'restart':
@@ -3661,6 +5398,14 @@ def main():
         sys.path.insert(0, HERE)
         import rename_project
         return rename_project.main(sys.argv[2:])
+    if cmd == 'selftest':
+        sys.path.insert(0, HERE)
+        import selftest
+        return selftest.main(sys.argv[2:], ROOT)
+    if cmd == 'release':
+        sys.path.insert(0, HERE)
+        import release
+        return release.main(sys.argv[2:], ROOT)
     if cmd == 'codex':
         os.execv(sys.executable, [sys.executable, CODEX] + sys.argv[2:])
     print(__doc__.strip())

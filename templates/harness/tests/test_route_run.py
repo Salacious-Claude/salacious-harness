@@ -3,6 +3,7 @@
 real CLI: a fake process runner stands in for claude, codex and gemini; git runs for real in a temp repository.
 Run: python3 .claude/harness/tests/test_route_run.py   Spec: .claude/harness/ROUTING.md"""
 import inspect
+import hashlib
 import json
 import os
 import re
@@ -10,11 +11,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
+import scratch_tmp  # noqa: F401,E402  every temp dir of this run goes under one scratch dir, removed at exit
 import time
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 # An owner freeze must not refuse the test's own route runs: point the lock at an unset scratch path before import.
 os.environ['HARNESS_FREEZE_FILE'] = os.path.join(tempfile.mkdtemp(prefix='rr-test-'), 'no-freeze.json')
+os.environ['HX_TICKETS_DIR'] = tempfile.mkdtemp()
 import route  # noqa: E402
 import route_run as rr  # noqa: E402
 
@@ -119,7 +124,8 @@ def runtime(proc=None, root=None, **kw):
     args = dict(root=root, state=os.path.join(root, '.state'), run=proc or Proc(), which=BINS.get,
                 codex_limit=lambda: None, free_key=lambda: 'FREEKEY', gemini_login=lambda: True,
                 spend=lambda: False, codex_spent=lambda thread, since, tag: {}, fallback_ok=lambda: True,
-                providers_off=lambda: {}, week_high=lambda: False, environ={'PATH': '/bin', 'GEMINI_API_KEY': 'LEAK', 'GOOGLE_API_KEY': 'LEAK',
+                providers_off=lambda: {}, week_high=lambda: False,
+                balance=lambda: {'first': 'neon', 'neon_paused': False}, environ={'PATH': '/bin', 'GEMINI_API_KEY': 'LEAK', 'GOOGLE_API_KEY': 'LEAK',
                                               'OPENAI_API_KEY': 'LEAK', 'GEMINI_FREE_API_KEY': 'FREEKEY'})
     args.update(kw)
     return rr.Runtime(**args)
@@ -137,10 +143,27 @@ def writer(files):
 
 
 def sl(sid='s1', files=('a.txt',), tag='edit', deps=()):
-    return {'id': sid, 'goal': 'g', 'tag': tag, 'files_owned': list(files), 'acceptance': ['ok'], 'depends_on': list(deps)}
+    return {'id': sid, 'goal': 'g', 'tag': tag, 'files_owned': list(files), 'acceptance': ['works as asked'], 'depends_on': list(deps)}
 
 
 # ---- commands ----
+
+def test_a_test_command_that_points_into_the_main_tree_is_refused():
+    root = tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, 'tests'))
+    with open(os.path.join(root, 'tests', 't.py'), 'w') as fh:
+        fh.write('pass\n')
+    for cmd in ('cd %s && python3 tests/t.py' % root,
+                'export X=; cd "%s/tests"; python3 t.py' % root,
+                'python3 %s/tests/t.py' % root,
+                'make -C %s check' % root):
+        assert rr.main_tree_test(cmd, root), cmd
+    for cmd in (None, '', 'python3 tests/t.py', 'cd tests && python3 t.py',
+                'cd /tmp && true', '%s/.venv/bin/python -m pytest tests' % root,
+                'python3 %s/.claude/harness/digest.py x' % root,
+                'cd %s-other && make' % root):
+        assert not rr.main_tree_test(cmd, root), cmd
+
 
 def test_claude_agent_without_tools_runs_outside_the_repository():
     proc = Proc()
@@ -180,7 +203,7 @@ def test_judge_reads_the_saved_diff_in_its_own_dir_and_falls_back_inline_on_a_ha
 
 
 def test_judge_gets_the_tracked_files_the_contract_cites():
-    """1.0.245 (TNEG ticket): a spec named in the goal is copied into the judge's dir; ignored, outside or
+    """1.0.245: a spec named in the goal is copied into the judge's dir; ignored, outside or
     missing names are not. 1.0.247: an untracked file git does not ignore is (the route worktree has it too)."""
     import hashlib
     proc = Proc()
@@ -210,8 +233,43 @@ def test_judge_gets_the_tracked_files_the_contract_cites():
     assert 'cited_files' in call['stdin'].split('INPUT (JSON):', 1)[0]
 
 
+def test_judge_of_a_later_slice_reads_cited_files_with_earlier_slices_applied():
+    """1.0.389 (VoiceCloner 20261214-224934): slice s1 changed zonos_shim.h and added new.h; the judge of s2 got the
+    live tree's header (pre-s1) and refuted a doc quoting the s1 header verbatim. Cited files come from self.head."""
+    import hashlib
+    proc = Proc()
+    rt = runtime(proc)
+    proc.replies['judge'] = '{"verdict":"pass","defects":[]}'
+    hdr = os.path.join(rt.root, 'zonos_shim.h')
+    open(hdr, 'w').write('enum zonos_err { A };\n')
+    sh(rt.root, 'git', 'add', 'zonos_shim.h')
+    sh(rt.root, 'git', 'commit', '-q', '-m', 'v1')
+    base = sh(rt.root, 'git', 'rev-parse', 'HEAD').strip()
+    open(hdr, 'w').write('typedef enum zonos_err { A } zonos_err;\n')
+    open(os.path.join(rt.root, 'new.h'), 'w').write('NEW\n')
+    sh(rt.root, 'git', 'add', 'zonos_shim.h', 'new.h')
+    sh(rt.root, 'git', 'commit', '-q', '-m', 's1 accepted')
+    head = sh(rt.root, 'git', 'rev-parse', 'HEAD').strip()
+    sh(rt.root, 'git', 'reset', '-q', '--hard', base)      # the live tree is as before s1
+    rt.base, rt.head = base, head
+    saved = os.path.join(rt.root, '.state', 'run-s2-1.diff')
+    os.makedirs(os.path.dirname(saved), exist_ok=True)
+    text = 'diff --git a/docs/spike.md b/docs/spike.md\n+typedef enum zonos_err { A } zonos_err;\n'
+    open(saved, 'w').write(text)
+    ref = {'path': saved, 'sha1': hashlib.sha1(text.encode()).hexdigest(), 'files': ['docs/spike.md'],
+           'bytes': len(text)}
+    contract = dict(sl(files=('docs/spike.md',)), goal='docs/spike.md quotes zonos_shim.h verbatim; see new.h.')
+    rt.client(A, 'claude-sonnet-5-5', 'medium', {'agent': 'judge', 'contract': contract, 'diff_file': ref,
+                                                  'test_frame': ''})
+    call = proc.calls[-1]
+    assert open(os.path.join(call['cwd'], 'zonos_shim.h')).read() == 'typedef enum zonos_err { A } zonos_err;\n'
+    assert open(os.path.join(call['cwd'], 'new.h')).read() == 'NEW\n'
+    payload = json.loads(call['stdin'].split('INPUT (JSON):', 1)[1])
+    assert payload['cited_files'] == ['new.h', 'zonos_shim.h'], payload['cited_files']
+
+
 def test_judge_gets_the_uncommitted_modules_the_contract_builds_on_and_the_diff_imports():
-    """1.0.247 (TNEG ticket 20261130-145741): "build on pkg.bits, .records and .layout" names modules, uncommitted
+    """1.0.247 (DEMO ticket 20261130-145741): "build on pkg.bits, .records and .layout" names modules, uncommitted
     (applied from an earlier slice); the diff's own imports name more. All are copied; stdlib and missing are not."""
     import hashlib
     proc = Proc()
@@ -250,7 +308,8 @@ def test_claude_worker_edits_in_its_worktree_without_a_shell():
     rt.client(A, 'claude-sonnet-5-5', 'high', {'agent': 'worker', 'contract': sl()})
     call = proc.calls[0]
     tools = call['cmd'][call['cmd'].index('--tools') + 1].split(',')
-    assert 'Edit' in tools and 'Write' in tools and 'Bash' not in tools
+    # bug 20261210-162648: Bash is given for moves and removals; the PreToolUse hook (TREE_GUARD) limits it
+    assert 'Edit' in tools and 'Write' in tools and 'Bash' in tools
     # Claude Code refuses a write under .claude/ in acceptEdits even with an allow rule (probed 2026-11-20 on
     # haiku): bypass mode, held to the worktree by a PreToolUse hook
     assert call['cmd'][call['cmd'].index('--permission-mode') + 1] == 'bypassPermissions'
@@ -282,7 +341,7 @@ def test_paid_gemini_never_gets_an_api_key():
     cmd = call['cmd']
     assert cmd[0] == BINS['agy'], cmd[0]          # owner 2026-11-20: the gemini CLI is deprecated, agy replaces it
     assert cmd[cmd.index('--mode') + 1] == 'plan'
-    assert cmd[cmd.index('--model') + 1] == 'gemini-4-neon' and cmd[cmd.index('--effort') + 1] == 'high'
+    assert cmd[cmd.index('--model') + 1] == 'gemini-4-neon-high' and '--effort' not in cmd
     assert cmd[cmd.index('--output-format') + 1] == 'json'
     assert cmd[cmd.index('--print-timeout') + 1] == '%ds' % rt.timeouts[0]
     assert cmd[-1].startswith('-p=ROLE: scout_map')
@@ -415,6 +474,42 @@ def test_agy_answer_and_failures_are_parsed():
         raise AssertionError('no error for %r' % (out or err))
 
 
+def test_agy_planner_that_tries_a_tool_it_lacks_reruns_once():
+    # ValhiemBrutal 20261223-114626-1132834: the Neon planner read a file, agy refused it, the run died
+    denied = (0, json.dumps({'status': 'SUCCESS', 'response': '', 'denied_actions': [{'action': 'read_file'}]}), '')
+    proc = Proc()
+    proc.fail[G] = [denied]
+    runtime(proc).client(G, 'gemini-4-neon', 'high', {'agent': 'planner', 'request': 'r'})
+    calls = [' '.join(c['cmd']) for c in proc.calls]
+    assert len(calls) == 2, calls
+    assert all(rr.AGY_NO_TOOLS in c for c in calls), 'the planner is told it has no tools'
+    assert 'you called a tool' in calls[1] and 'you called a tool' not in calls[0]
+    proc = Proc()
+    proc.fail[G] = [denied, denied]
+    try:
+        runtime(proc).client(G, 'gemini-4-neon', 'high', {'agent': 'planner', 'request': 'r'})
+    except rr.ProviderError as err:
+        assert err.kind == 'denied' and len(proc.calls) == 2
+    else:
+        raise AssertionError('a second refused tool is still a denial')
+
+
+def test_agy_refusing_the_model_arguments_reruns_once_then_is_a_harness_bug():
+    refused = (0, json.dumps({'status': 'ERROR', 'error': 'invalid model selection (--model "x" --effort "high")'}), '')
+    proc = Proc()
+    proc.fail[G] = [refused]
+    runtime(proc).client(G, 'gemini-4-neon', 'high', {'agent': 'scout_map', 'question': 'q'})
+    assert len(proc.calls) == 2, proc.calls
+    proc = Proc()
+    proc.fail[G] = [refused, refused]
+    try:
+        runtime(proc).client(G, 'gemini-4-neon', 'high', {'agent': 'scout_map', 'question': 'q'})
+    except rr.route.HarnessBug as bug:
+        assert bug.info['cli_refused'] and 'CLI call refused' in str(bug) and len(proc.calls) == 2, bug
+        return
+    raise AssertionError('a twice-refused agy call was not a harness bug')
+
+
 def test_prompt_too_long_for_an_argument_never_starts_agy():
     proc = Proc()
     rt = runtime(proc)
@@ -432,6 +527,17 @@ def test_provider_turned_off_by_hand_reaches_the_engine_and_stays_out_of_health(
     eng = rt.engine()
     assert eng.off == {O} and O not in rt.unavailable, (eng.off, rt.unavailable)
     assert 'provider on codex' in rt.off[O], rt.off
+
+
+def test_engine_keeps_worker_logs_in_the_run_dir():
+    # bug 1.0.264: run_slice writes <slice>.worker-<n>.log through eng._keep, never wired
+    rt = runtime()
+    rt.evidence_dir, rt.evidence = tempfile.mkdtemp(), []
+    eng = rt.engine()
+    assert eng._keep == rt._keep, eng.__dict__.get('_keep')
+    eng._keep('s8.worker-1.log', 'model said: nothing to do\n')
+    assert open(os.path.join(rt.evidence_dir, 's8.worker-1.log')).read() == 'model said: nothing to do\n'
+    assert 's8.worker-1.log' in rt.evidence
 
 
 def test_paid_lane_needs_agy_and_the_free_lane_the_gemini_cli():
@@ -452,8 +558,14 @@ def test_default_login_check_is_the_agy_token_file():
         open(os.path.join(home, '.gemini', 'oauth_creds.json'), 'w').write('{}')      # the old CLI's login
         assert not rr.default_gemini_login()
         os.makedirs(os.path.join(home, '.gemini', 'antigravity-cli'))
-        open(os.path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'w').write('x')
-        assert rr.default_gemini_login()
+        agy = os.path.join(home, '.gemini', 'antigravity-cli')
+        open(os.path.join(agy, 'antigravity-oauth-token-unified-session'), 'w').write('x')
+        assert not rr.default_gemini_login()            # the session file alone is no login
+        open(os.path.join(agy, 'antigravity-oauth-token-unified'), 'w').write('x')
+        assert rr.default_gemini_login()                # agy 1.5.30 name
+        os.remove(os.path.join(agy, 'antigravity-oauth-token-unified'))
+        open(os.path.join(agy, 'antigravity-oauth-token'), 'w').write('x')
+        assert rr.default_gemini_login()                # older agy name
     finally:
         os.environ['HOME'] = old
 
@@ -467,6 +579,31 @@ def test_free_bucket_uses_its_own_key_and_home_and_cannot_see_the_repository():
     assert call['env']['GEMINI_CLI_HOME'].startswith(rt.state)
     assert os.path.realpath(call['cwd']) != os.path.realpath(rt.root) and os.listdir(call['cwd']) == []
     assert call['cmd'][call['cmd'].index('--approval-mode') + 1] == 'plan'
+
+
+def test_free_bucket_has_no_tools_and_writes_nowhere():
+    """Bug 1.0.269 (20261201-114608): a free router call wrote docs/ARCHITECTURE.md in the main tree."""
+    proc = Proc()
+    rt = runtime(proc)
+    which = rt.which
+    rt.which = lambda name: '/usr/bin/bwrap' if name == 'bwrap' else which(name)
+    rt.client(F, 'gemini-3.5-flash-lite', 'low', {'agent': 'scout_search', 'query': 'q', 'excerpts': []})
+    call = proc.calls[0]
+    home = call['env']['GEMINI_CLI_HOME']
+    conf = json.load(open(os.path.join(home, '.gemini', 'settings.json')))
+    for tool in ('write_file', 'replace', 'run_shell_command', 'read_file', 'read_many_files', 'glob', 'web_fetch'):
+        assert tool in conf['tools']['exclude'], tool
+    cmd = call['cmd']
+    assert cmd[0] == '/usr/bin/bwrap' and cmd[1:4] == ['--ro-bind', '/', '/'], cmd
+    binds = [cmd[i + 1] for i, a in enumerate(cmd) if a == '--bind']
+    assert binds == [home], binds        # only its CLI home is writable: never the root, never cwd
+    assert cmd.index('--chdir') < cmd.index(which('gemini'))
+    proc2 = Proc()
+    rt2 = runtime(proc2)
+    which2 = rt2.which
+    rt2.which = lambda name: None if name == 'bwrap' else which2(name)
+    rt2.client(F, 'gemini-3.5-flash-lite', 'low', {'agent': 'scout_search', 'query': 'q', 'excerpts': []})
+    assert proc2.calls[0]['cmd'][0] == which2('gemini')     # no bwrap: the exclude list still holds
 
 
 def test_free_bucket_refuses_every_agent_but_scout_search():
@@ -510,17 +647,34 @@ def test_codex_usage_limit_is_quota_with_the_reset_time():
 
 
 def test_astra_bucket_error_is_model_quota_only_for_astra():
-    text = "You've hit your usage limit for gpt-6.2-astra. Switch to another model or try again later."
+    # the live ids: model pins move them (gpt-6.2-astra -> gpt-6.3-astra on 2026-12-16 broke a hardcoded id)
+    astra, sol = rr.route.MODELS['astra'][1], rr.route.MODELS['sol'][1]
+    text = "You've hit your usage limit for %s. Switch to another model or try again later." % astra
     out = json.dumps({'type': 'turn.failed', 'error': {'message': text}})
-    assert kind_of(O, 'gpt-6.2-astra', 1, out, '').kind == 'model_quota'
+    assert kind_of(O, astra, 1, out, '').kind == 'model_quota'
     plain = json.dumps({'type': 'turn.failed', 'error': {'message': "You've hit your usage limit."}})
-    assert kind_of(O, 'gpt-6.2-astra', 1, plain, '').kind == 'quota'
-    assert kind_of(O, 'gpt-6.2-sol', 1, out.replace('astra', 'sol'), '').kind == 'quota'
+    assert kind_of(O, astra, 1, plain, '').kind == 'quota'
+    assert kind_of(O, sol, 1, out.replace(astra, sol), '').kind == 'quota'
 
 
 def test_gemini_short_rate_limit_is_rate_and_daily_quota_is_quota():
     assert kind_of(G, 'gemini-4-neon', 1, '', 'Error 429: rate limit, retry shortly').kind == 'rate'
     assert kind_of(G, 'gemini-4-neon', 1, '', 'You have exhausted your daily quota on this model.').kind == 'quota'
+
+
+def test_agy_empty_zero_token_success_is_a_cap_not_an_attempt():
+    # bug 20261215-030046: neon at its usage cap gave SUCCESS, an empty response, 0 tokens and 0 s;
+    # it was 'other' (no output) and burned one of the slice's three attempts
+    zero = {'input_tokens': 0, 'output_tokens': 0, 'thinking_tokens': 0}
+    capped = json.dumps({'status': 'SUCCESS', 'response': '', 'duration_seconds': 0, 'usage': zero})
+    t0 = time.time()
+    err = kind_of(G, 'gemini-4-neon', 0, capped, '')
+    assert err.kind == 'quota' and 'usage cap' in err.text, err.text
+    assert err.until and t0 + rr.AGY_EMPTY_PAUSE - 5 <= err.until <= time.time() + rr.AGY_EMPTY_PAUSE
+    # an empty reply after real work (tokens or time spent) stays an ordinary failure
+    spent = json.dumps({'status': 'SUCCESS', 'response': '', 'duration_seconds': 40,
+                        'usage': dict(zero, input_tokens=900)})
+    assert kind_of(G, 'gemini-4-neon', 0, spent, '').kind == 'other'
 
 
 def test_free_bucket_429_is_quota_and_leaves_paid_gemini_up():
@@ -669,6 +823,74 @@ def test_working_tree_snapshot_includes_uncommitted_work():
     assert sh(root, 'git', 'status', '--porcelain').strip() == 'M a.txt'      # the real index is untouched
 
 
+def _snap_repo(root, ignore='.state/\n'):
+    """A committed repo in ROOT (a fresh tempfile dir): a.txt, src/m.py and .gitignore."""
+    sh(root, 'git', 'init', '-q', '-b', 'main')
+    sh(root, 'git', 'config', 'user.email', 't@localhost')
+    sh(root, 'git', 'config', 'user.name', 't')
+    open(os.path.join(root, 'a.txt'), 'w').write('one\n')
+    os.makedirs(os.path.join(root, 'src'))
+    open(os.path.join(root, 'src', 'm.py'), 'w').write('x = 1\n')
+    open(os.path.join(root, '.gitignore'), 'w').write(ignore)
+    sh(root, 'git', 'add', '-A')
+    sh(root, 'git', 'commit', '-q', '-m', 'init')
+    return root
+
+
+def _snap_files(root, commit):
+    return set(sh(root, 'git', 'ls-tree', '-r', '--name-only', commit).splitlines())
+
+
+def test_snapshot_skips_untracked_file_over_per_file_cap():
+    root = _snap_repo(tempfile.mkdtemp(prefix='route_snap_'))
+    open(os.path.join(root, 'big.bin'), 'wb').write(b'x' * 10240)
+    open(os.path.join(root, 'small.txt'), 'w').write('hi\n')
+    open(os.path.join(root, 'a.txt'), 'w').write('dirty\n')     # tracked edit
+    os.remove(os.path.join(root, 'src', 'm.py'))                # tracked deletion
+    rt = runtime(Proc(), root=root, snapshot_max_file_mb=0.001)
+    commit = rt.snapshot()
+    files = _snap_files(root, commit)
+    assert 'big.bin' not in files, files
+    assert 'small.txt' in files and 'src/m.py' not in files, files
+    assert sh(root, 'git', 'show', commit + ':a.txt') == 'dirty\n'
+    assert rt.snapshot_skipped == [('big.bin', 10240)], rt.snapshot_skipped
+    assert sh(root, 'git', 'status', '--porcelain').count('??') == 2     # the real index is untouched
+
+
+def test_snapshot_total_cap_limits_untracked_files():
+    root = _snap_repo(tempfile.mkdtemp(prefix='route_snap_'))
+    names = ['u1.txt', 'u2.txt', 'u3.txt']
+    for name in names:
+        open(os.path.join(root, name), 'w').write('y' * 1000)
+    rt = runtime(Proc(), root=root, snapshot_max_file_mb=50, snapshot_max_total_mb=0.002)   # 2097 bytes in total
+    files = _snap_files(root, rt.snapshot())
+    assert not all(n in files for n in names), files
+    assert rt.snapshot_skipped, rt.snapshot_skipped
+    assert sum(n in files for n in names) == 2 and len(rt.snapshot_skipped) == 1, (files, rt.snapshot_skipped)
+
+
+def test_snapshot_never_adds_ignored_file():
+    root = _snap_repo(tempfile.mkdtemp(prefix='route_snap_'), ignore='.state/\nignored.log\n')
+    open(os.path.join(root, 'ignored.log'), 'w').write('z' * 10240)
+    open(os.path.join(root, 'new.txt'), 'w').write('new\n')
+    rt = runtime(Proc(), root=root, snapshot_max_file_mb=0.001)
+    files = _snap_files(root, rt.snapshot())
+    assert 'ignored.log' not in files and 'new.txt' in files, files
+    assert 'ignored.log' not in [p for p, _ in rt.snapshot_skipped], rt.snapshot_skipped
+
+
+def test_git_timeout_raises_runtime_error():
+    root = _snap_repo(tempfile.mkdtemp(prefix='route_snap_'))
+    rt = runtime(Proc(), root=root)
+    with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired(['git'], 5)):
+        try:
+            rt.git('hash-object', '--stdin', input='blob\n', timeout=5)
+        except RuntimeError as err:
+            assert 'timed out' in str(err), err
+        else:
+            raise AssertionError('no RuntimeError on a git timeout')
+
+
 def test_a_repository_with_no_commits_runs_and_applies():
     root = tempfile.mkdtemp(prefix='route_run_')
     sh(root, 'git', 'init', '-q', '-b', 'main')
@@ -751,6 +973,50 @@ def scripted(proc, lane='scoped', needs_plan=True):
     proc.replies['judge'] = '{"verdict":"pass","defects":[]}'
     proc.replies['conductor'] = 'merge note'
 
+
+@legacy_route
+def test_the_planner_gets_the_test_command_and_a_doc_cited_test_line_is_reasked():
+    # bug 20261204-075621: the planner never saw --test and wrote 'The repository test command
+    # documented in CLAUDE.md (the hx wrapper's test target) builds and exits 0'; CLAUDE.md had no checks
+    proc = Proc()
+    rt = runtime(proc)
+    scripted(proc)
+    invented = dict(sl('s1', ['a.txt']), acceptance=["The repository test command documented in CLAUDE.md (the hx "
+                                                     "wrapper's test target) builds and exits 0"])
+    good = plan_json(sl('s1', ['a.txt']))
+    proc.replies['planner'] = lambda payload, cwd: good if payload.get('rejected') else plan_json(invented)
+    out = rr.drive(rt, 'change a.txt', test_cmd='test -f a.txt')
+    calls = proc.of('planner')
+    assert [c['payload'].get('request_test') for c in calls] == ['test -f a.txt'] * 2, calls
+    assert 'cites a command from a doc' in ' '.join(calls[1]['payload']['rejected'])
+    assert out['status'] == 'done', out.get('errors')
+    assert '"request_test"' in rr.INSTRUCTIONS['planner'] and 'Never invent a test command' in rr.INSTRUCTIONS['planner']
+    assert 'test_command' not in rr.INSTRUCTIONS['planner']
+    # the request itself may name a documented command; then the line is the caller's, not invented
+    plan = {'slices': [invented]}
+    assert rr.plan_doc_cited_tests(plan, 'run the test command documented in CLAUDE.md') == []
+    assert rr.plan_doc_cited_tests({'slices': [dict(sl('s1', ['a.txt']), acceptance=['grep -q X CLAUDE.md'])]}, 'r') == []
+
+
+@legacy_route
+def test_a_plan_line_naming_the_planner_key_is_reasked_and_the_key_is_no_contract_test():
+    # bug 20261204-085538: 1.0.328 sent --test as "test_command"; the planner wrote "The request's test_command,
+    # run exactly as given ..., exits 0" and the contract gate demanded `def test_command` in the diff
+    import contract_gate
+    assert contract_gate.contract_tests({'goal': 'g', 'acceptance': ["The request's request_test exits 0"]}) == []
+    proc = Proc()
+    rt = runtime(proc)
+    scripted(proc)
+    leaked = dict(sl('s1', ['a.txt']), acceptance=["The request's test_command, run exactly as given, exits 0"])
+    good = plan_json(sl('s1', ['a.txt']))
+    proc.replies['planner'] = lambda payload, cwd: good if payload.get('rejected') else plan_json(leaked)
+    out = rr.drive(rt, 'change a.txt', test_cmd='test -f a.txt')
+    calls = proc.of('planner')
+    assert len(calls) == 2 and 'names the planner key' in ' '.join(calls[1]['payload']['rejected']), calls
+    assert out['status'] == 'done', out.get('errors')
+    assert not [r for r in out.get('refusals') or [] if r.get('kind') == 'missing_test']
+    # a request that itself names test_command (a real test of that name) keeps the line
+    assert rr.plan_doc_cited_tests({'slices': [leaked]}, 'add test_command to tests/t.py') == []
 
 @legacy_route
 def test_drive_runs_router_planner_slices_tests_judge_and_merge_note():
@@ -836,6 +1102,13 @@ def test_plan_path_outside_root_is_a_brief_defect_before_any_model_call():
     assert rr.exit_code(out) == 6 and 'BRIEF DEFECT' in rr._summary(out)
 
 
+def test_plan_path_placeholder_is_not_a_path():
+    root = '/home/x/proj'
+    plan = {'invariants': ['a destination on /mnt/<letter> is checked against that drive'], 'slices': []}
+    assert rr.plan_path_problems(plan, root) == []
+    assert rr.plan_path_problems({'invariants': ['writes /mnt/e/out.bin'], 'slices': []}, root)
+
+
 def test_plan_path_inside_root_or_relative_passes():
     root = '/r/repo'
     plan = {'invariants': ['keep /r/repo/web/a.js', 'nothing under /home/x/game is edited'], 'slices': [dict(sl('s1', ['web/a.js']), goal='edit web/a.js, '
@@ -853,6 +1126,66 @@ def test_plan_http_endpoints_are_not_paths():
     assert rr.plan_path_problems({'slices': [item]}, root) == []
     item['acceptance'].append('writes /home/x/out.png')
     assert rr.plan_path_problems({'slices': [item]}, root)
+
+
+def test_plan_edit_arrow_values_are_not_paths():
+    # bug 20261216-154948: a path-migration goal names old -> new path strings; they are values, not files
+    root = '/r/repo'
+    item = dict(sl('s1b', ['tools/x.sh']),
+                goal='tools/x.sh:15 ${GAME_DIR:-/mnt/f/Old} -> ${GAME_DIR:-/mnt/f/Steam/New}; '
+                     'tools/y.py:177 /mnt/f/Old -> /mnt/f/Steam/New and /home/a/b => /home/c/d',
+                invariants=['paths /home/z/keep1 and /mnt/f/keep2 stay unchanged'])
+    assert rr.plan_path_problems({'slices': [item]}, root) == []
+    item['goal'] += '; then write the log to /home/x/out.log'           # a plain path outside is still refused
+    probs = rr.plan_path_problems({'slices': [item]}, root)
+    assert len(probs) == 1 and '/home/x/out.log' in probs[0], probs
+
+
+def test_plan_existing_system_tool_paths_are_not_repo_paths():
+    # bug 20261210-061543: cmake -DCMAKE_CUDA_COMPILER=/usr/bin/nvcc in the test was refused as outside root
+    root = '/r/repo'
+    item = dict(sl('s3', ['a.py']), acceptance=['cmake -S . -B build -DCMAKE_CUDA_COMPILER=/usr/bin/env && /bin/sh -c true'])
+    assert rr.plan_path_problems({'slices': [item]}, root) == []
+    item['acceptance'].append('run /usr/bin/zz-missing-tool-xyz')     # a system path that does not exist is still refused
+    assert rr.plan_path_problems({'slices': [item]}, root)
+
+
+def test_plan_test_cmd_interpreter_outside_root_is_allowed():
+    # bug 20261214-030110: the planner copied the --test (venv python under ~/.venvs) into acceptance; refused
+    root = '/r/repo'
+    test = 'CUDA_VISIBLE_DEVICES= ~/.venvs/zz-none/bin/python -m pytest tests/t.py -q'
+    item = dict(sl('s1', ['a.py']), acceptance=[test])
+    assert rr.plan_path_problems({'slices': [item]}, root)                    # no test named: still refused
+    assert rr.plan_path_problems({'slices': [item]}, root, test) == []
+    item['acceptance'].append('writes ~/.venvs/zz-none/out.txt')            # another path outside is still refused
+    assert rr.plan_path_problems({'slices': [item]}, root, test)
+    exe = dict(sl('s2', ['a.py']), acceptance=[sys.executable + ' -m pytest -q'])   # an existing interpreter: run
+    assert rr.plan_path_problems({'slices': [exe]}, root) == []
+
+
+def test_plan_env_value_naming_an_existing_path_is_allowed():
+    # T-0222: 'VALHEIM_DIR=/mnt/.../Valheim cmd' in acceptance was refused as a path outside the root
+    root = '/r/repo'
+    seen = tempfile.mkdtemp()
+
+    def problems(line):
+        return rr.plan_path_problems({'slices': [dict(sl('s1', ['a.py']), acceptance=[line])]}, root)
+    assert problems('GAME_DIR=%s python3 t.py exits 0' % seen) == []
+    assert problems('GAME_DIR="%s" python3 t.py exits 0' % seen) == []
+    assert problems('GAME_DIR=%s/nope python3 t.py' % seen)                 # a path that is not there
+    assert problems('python3 t.py --out=%s' % seen)                         # not an environment value
+    assert problems('writes %s/out.txt' % seen)
+
+
+def test_plan_kernel_pseudo_files_are_not_repo_paths():
+    # 2026-12-04 GPU plan: "/proc/PID/stat" and "/proc/uptime" in invariants were refused as outside the root;
+    # /proc, /sys and /dev are kernel files every worker reads from any worktree.
+    root = '/r/repo'
+    plan = {'invariants': ['read /proc/PID/stat and /proc/uptime; /sys/class/drm/card0 and /dev/nvidia0'],
+            'slices': [sl('s1', ['a.py'])]}
+    assert rr.plan_path_problems(plan, root) == []
+    plan['invariants'].append('writes /tmp/x/out.json')
+    assert rr.plan_path_problems(plan, root)
 
 
 def test_run_args_reads_the_plan_and_slice_flags():
@@ -883,8 +1216,9 @@ def test_drive_keeps_the_diff_and_the_test_output_of_every_attempt():
     assert out['status'] == 'refusal_hold', out['status']
     names = out['evidence']
     diffs = [n for n in names if n.endswith('.diff')]
-    logs = [n for n in names if n.endswith('.log')]
+    logs = [n for n in names if n.endswith('.log') and '.test-' in n]
     assert diffs and logs, names
+    assert any('.worker-' in n for n in names), names   # bug 1.0.264: the worker log is kept too
     assert '+changed by s1' in open(os.path.join(out['dir'], diffs[0])).read()
     assert 'BOOM-OUTPUT' in open(os.path.join(out['dir'], logs[0])).read()
     assert json.load(open(out['report_path']))['evidence'] == names
@@ -904,7 +1238,7 @@ def test_drive_does_not_start_a_slice_whose_dependency_failed():
     proc = Proc()
     rt = runtime(proc)
     scripted(proc)
-    proc.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [{'defect': 'wrong', 'where': 'a.txt:1', 'to_pass': 'right'}]})
+    proc.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [{'defect': 'wrong', 'where': 'a.txt:1', 'to_pass': 'right', 'quote': 'works as asked'}]})
     out = rr.drive(rt, 'r')
     assert out['status'] == 'refusal_hold' and len(proc.of('worker')) == 3
     assert [(s['slice_id'], s['status']) for s in out['slices']] == [('s1', 'failed'), ('s2', 'blocked')]
@@ -1045,6 +1379,11 @@ def test_claude_writer_has_a_turn_cap_and_stops_at_its_first_denied_write():
     hook = settings['hooks']['PreToolUse'][0]['hooks'][0]['command']
     r = subprocess.run(hook, shell=True, cwd=tree, capture_output=True, text=True,
                        input=json.dumps({'tool_name': 'Edit', 'cwd': tree, 'tool_input': {'file_path': '/etc/x'}}))
+    # bug 20261211-023653: the first stray write is denied with a hint, the second stops the call
+    assert json.loads(r.stdout).get('continue') is not False
+    assert 'Your worktree is' in json.loads(r.stdout)['hookSpecificOutput']['permissionDecisionReason']
+    r = subprocess.run(hook, shell=True, cwd=tree, capture_output=True, text=True,
+                       input=json.dumps({'tool_name': 'Edit', 'cwd': tree, 'tool_input': {'file_path': '/etc/x'}}))
     assert json.loads(r.stdout).get('continue') is False
 
 
@@ -1056,6 +1395,53 @@ def test_turn_cap_or_denied_write_is_a_failed_attempt_not_a_provider_error():
     denied = json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'gave up',
                          'permission_denials': [{'tool_name': 'Edit'}], 'usage': {}})
     assert 'denied' in rr.parse(A, 'claude-opus-5-5', 0, denied, '')['text']
+
+
+def test_denied_read_only_calls_are_not_called_a_denied_write():
+    # bug 20261214-235843-VoiceCloner: a user-level hook (context-mode) refused a whole-file Read in the worktree and
+    # a cat of the run's notes; the worker went on to its verdict, but the log said 'stopped: a write was denied'
+    wt = '/x/wt/run-s1-1/src/a.cpp'
+    reads = json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'BRIEF DEFECT: stubs exist',
+                        'permission_denials': [{'tool_name': 'Bash', 'tool_input': {'command': 'cat /x/notes.md'}},
+                                               {'tool_name': 'Read', 'tool_input': {'file_path': wt}}], 'usage': {}})
+    for code in (0, 1):
+        text = rr.parse(A, 'claude-opus-5-5', code, reads, '')['text']
+        assert 'write' not in text.split('none a file write')[0] and not text.startswith('stopped'), text
+        assert text.startswith('denied: 2 tool call(s), none a file write (Bash cat /x/notes.md; Read ' + wt + ')'), text
+        assert 'the worker went on. BRIEF DEFECT: stubs exist' in text, text
+    mixed = json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'gave up',
+                        'permission_denials': [{'tool_name': 'Read', 'tool_input': {'file_path': wt}},
+                                               {'tool_name': 'Write', 'tool_input': {'file_path': '/etc/x'}}], 'usage': {}})
+    assert rr.parse(A, 'claude-opus-5-5', 0, mixed, '')['text'].startswith('stopped: a write was denied (2: '), mixed
+
+
+def test_a_stray_write_warns_once_then_stops_and_the_stop_is_a_plain_failed_attempt():
+    # bug 20261211-023653: one write to the worktree path without its -2 suffix stopped the call, the
+    # stop came back as a raw result-JSON fragment classed 'other', and the only worker model was burned
+    root = tempfile.mkdtemp()
+    stray = os.path.join(root + '-x', 'a.rs')
+    hook = rr.tree_guard(root)
+    def say(sid):
+        r = subprocess.run(hook, shell=True, capture_output=True, text=True, input=json.dumps(
+            {'tool_name': 'Write', 'cwd': root, 'session_id': sid, 'tool_input': {'file_path': stray}}))
+        return json.loads(r.stdout)
+    first, second, other = say('s1'), say('s1'), say('s2')
+    assert first.get('continue') is not False and root in first['hookSpecificOutput']['permissionDecisionReason']
+    assert second.get('continue') is False and stray in second['stopReason'], second
+    assert other.get('continue') is not False      # a new call (session) gets its own warning
+    stop = second['stopReason']
+    stream = '\n'.join([
+        json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'is_error': True,
+                    'content': 'PreToolUse:Write hook error: ' + stop}]}}),
+        json.dumps({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': '',
+                    'session_id': 'x', 'usage': {'input_tokens': 5, 'output_tokens': 3}})])
+    out = rr.parse(A, 'claude-opus-5-5', 1, stream, '')
+    assert out['text'].startswith('stopped: wrote outside the worktree ' + root) and stray in out['text'], out['text']
+    assert 'total_cost_usd' not in out['text']
+    for sid in ('s1', 's2'):     # root is no git worktree: the marks went to the temp dir
+        key = hashlib.md5((os.path.realpath(root) + '|' + sid).encode()).hexdigest()[:16]
+        os.remove(os.path.join(tempfile.gettempdir(), 'hx-tree-guard-' + key))
+    shutil.rmtree(root)
 
 
 def test_worktrees_never_sit_under_a_dot_claude_folder():
@@ -1074,6 +1460,48 @@ def test_fingerprint_is_30_lines_or_fewer_and_cached():
     assert 0 < len(text.splitlines()) <= 30 and 'src' in text
     open(os.path.join(rt.root, 'zzz.txt'), 'w').write('z\n')
     assert rt.fingerprint() == text          # cached per commit
+
+
+def test_run_refuses_an_empty_request_before_any_model_call():
+    called = []
+    real_drive, real_runtime = rr.drive, rr._real_runtime
+    rr.drive = lambda *a, **k: called.append('drive')
+    rr._real_runtime = lambda *a, **k: called.append('runtime')
+    try:
+        for request in ('', '   \n\t'):
+            try:
+                rr.main(['run', request, '--test', 'true'])
+                assert False, 'an empty request must refuse'
+            except SystemExit as e:
+                assert 'request is empty' in str(e)
+    finally:
+        rr.drive, rr._real_runtime = real_drive, real_runtime
+    assert called == []
+
+
+def test_run_refuses_a_gpu_test_with_exit_2_and_names_the_cpu_pin():
+    # bug 20261210-111434: the refusal was the bare Bash-guard line, said nothing about --test or a CPU-only
+    # torch import, and a 2>&1 | tail made it look like success
+    import io
+    import tool_rules
+    called = []
+    real_drive, real_runtime, real_gl = rr.drive, rr._real_runtime, tool_rules.gpu_launch
+    rr.drive = lambda *a, **k: called.append('drive')
+    rr._real_runtime = lambda *a, **k: called.append('runtime')
+    tool_rules.gpu_launch = lambda cmd, root=None, config=None: 'Local GPU job' if 'pytest' in cmd else ''
+    out, err = io.StringIO(), io.StringIO()
+    real_out, real_err = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = out, err
+    try:
+        rc = rr.main(['run', 'slice x', '--test', 'V=1 python -m pytest -q tests/test_a.py && git diff --quiet'])
+    finally:
+        sys.stdout, sys.stderr = real_out, real_err
+        rr.drive, rr._real_runtime, tool_rules.gpu_launch = real_drive, real_runtime, real_gl
+    assert rc == 2 and called == [], (rc, called)
+    for text in (out.getvalue(), err.getvalue()):
+        assert 'REFUSED, no run started' in text and '--test' in text, text
+        assert './hx gpu run -- <cmd>' in text and 'CUDA_VISIBLE_DEVICES= <cmd>' in text, text
+        assert 'python -m pytest -q tests/test_a.py' in text, text
 
 
 def test_run_args_take_a_root_for_another_repository():
@@ -1099,6 +1527,22 @@ def test_trivial_change_with_no_test_and_no_judge_verdict_is_not_done():
     assert out['status'] == 'refusal_hold' and out['applied'] is False, out['status']
     assert out['slices'][0]['review'] == 'unverified' and 'no test' in out['slices'][0]['defects'][0]
     assert open(os.path.join(rt.root, 'a.txt')).read() == 'one\n'
+
+
+def test_already_done_slice_is_verified_and_applies_an_empty_patch():
+    # T-0223: the slice asked for what the tree already had; the empty diff held the run as a failed attempt
+    proc = Proc()
+    rt = runtime(proc)
+    scripted(proc)
+    contract = sl('s1', ['a.txt'])
+    proc.replies['planner'] = plan_json(contract)
+    proc.replies['worker'] = 'ALREADY DONE: "%s" shown by a.txt:1' % contract['acceptance'][0]
+    seen = []
+    proc.replies['judge'] = lambda payload, cwd: (seen.append(payload), '{"verdict":"pass","defects":[]}')[1]
+    out = rr.drive(rt, 'change a.txt', test_cmd='grep -q one a.txt', apply=True)
+    assert out['status'] == 'done' and out['slices'][0].get('already_done') == 'a.txt:1', (out['status'], out['slices'])
+    assert seen[0]['already_done']['files'] == {'a.txt': 'one\n'} and seen[0]['diff'] == '', seen
+    assert not out.get('apply_error'), out
 
 
 def test_files_the_test_command_writes_stay_out_of_the_patch():
@@ -1199,7 +1643,7 @@ def test_failed_slices_do_not_stop_an_independent_fifth_slice():
     scripted(proc)
     proc.replies['planner'] = plan_json(*[sl('s%d' % n, ['f%d.txt' % n]) for n in range(1, 6)])
     proc.replies['judge'] = lambda payload, cwd: json.dumps(
-        {'verdict': 'pass', 'defects': []} if payload['contract']['id'] == 's5' else {'verdict': 'fail', 'defects': [{'defect': 'wrong', 'where': 'a.txt:1', 'to_pass': 'right'}]})
+        {'verdict': 'pass', 'defects': []} if payload['contract']['id'] == 's5' else {'verdict': 'fail', 'defects': [{'defect': 'wrong', 'where': 'a.txt:1', 'to_pass': 'right', 'quote': 'works as asked'}]})
     out = rr.drive(rt, 'r')
     assert [s['status'] for s in out['slices']] == ['failed'] * 4 + ['done'], [s['status'] for s in out['slices']]
     assert out['status'] == 'refusal_hold' and len(out['refusals']) >= 4, out['status']
@@ -1296,6 +1740,29 @@ def test_agy_dead_only_for_a_failed_last_step_after_the_grace():
         with open(path, 'a') as f:     # a later step: agy recovered, the call lives on
             f.write(json.dumps({'step_index': 19, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE'}) + '\n')
         assert rr.agy_dead('/wt/B-3', now - 60, home=home, now=now + 31) == ''
+
+
+def test_agy_dead_waits_for_agy_own_retry_of_a_cut_stream():
+    # bug 1.0.260: 'API error (attempt 1): stream reading error: unexpected EOF', then
+    # silence: agy was streaming its own retry (logged only at its end); the 30 s grace killed it every time
+    with tempfile.TemporaryDirectory() as home:
+        logs = os.path.join(home, '.gemini', 'antigravity-cli', 'brain', 'cid-9', '.system_generated', 'logs')
+        os.makedirs(logs)
+        path = os.path.join(logs, 'transcript.jsonl')
+        with open(path, 'w') as f:
+            f.write(json.dumps({'step_index': 0, 'source': 'USER', 'type': 'USER_INPUT', 'content': '/wt/B-9'}) + '\n')
+            f.write(json.dumps({'step_index': 17, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'ERROR',
+                                'error': 'stream reading error: unexpected EOF'}) + '\n')
+            f.write(json.dumps({'step_index': 18, 'source': 'SYSTEM', 'type': 'ERROR_MESSAGE', 'status': 'DONE',
+                                'error': 'API error (attempt 1): stream reading error: unexpected EOF'}) + '\n')
+        now = time.time()
+        stall = rr.agy_stall('/wt/B-9', now - 60, home=home, now=now + 31)
+        assert stall.dead and stall.retrying, stall
+        assert rr.agy_dead('/wt/B-9', now - 60, home=home, now=now + 31) == ''      # agy's retry is streaming
+        assert rr.agy_dead('/wt/B-9', now - 60, home=home, now=now + 200) == ''
+        got = rr.agy_dead('/wt/B-9', now - 60, home=home, now=now + rr.AGY_RETRY_GRACE + 5)
+        assert 'step 18 ERROR_MESSAGE failed: API error (attempt 1)' in got, got     # a retry that never ends
+        assert rr.STREAM_RE.search(got), got
 
 
 def test_agy_tool_error_is_not_a_dead_call_and_names_the_file():
@@ -1475,9 +1942,27 @@ def test_real_runtime_holds_a_fallback_without_the_approval_file():
 
 def test_model_cannot_run_allow_fallback():
     import spend_guard as sg
-    for command in ('./hx route allow-fallback', 'python3 .claude/harness/route_run.py allow-fallback 30'):
+    for command in ('./hx route allow-fallback', 'python3 .claude/harness/route_run.py allow-fallback 30',
+                    '"./hx" route allow-fallback', './hx "route" "allow-fallback"',
+                    'bash -c "./hx route allow-fallback 30"', 'echo "$(./hx route allow-fallback)"',
+                    'eval "./hx route allow-fallback"', 'echo hi; ./hx route allow-fallback',
+                    "timeout 60 bash -c './hx route allow-fallback 30'",
+                    "python3 - <<'EOF'\nimport os; os.system('./hx route allow-fallback')\nEOF\n"):
         assert sg.owner_only_command({'tool_name': 'Bash', 'tool_input': {'command': command}}), command
-    assert not sg.owner_only_command({'tool_name': 'Bash', 'tool_input': {'command': 'grep -n allow-fallback x'}})
+    # Text that only names the command (a note, a commit message, a heredoc body) does not run it
+    #.
+    for command in ('grep -n allow-fallback x',
+                    'echo "- waiting: owner types ! ./hx route allow-fallback 30" >> docs/RESUME.md',
+                    "git commit -m 'owner types ./hx route allow-fallback'",
+                    "cat >> docs/RESUME.md <<'EOF'\nowner types ! ./hx route allow-fallback 30\nEOF\n",
+                    # Prose that names a runner word (timeout, env, system) is still only a note
+                    #.
+                    "echo '- held after the test timeout in the build env; owner types ! ./hx route "
+                    "allow-fallback 30' >> docs/RESUME.md && ./hx compact",
+                    "cat >> docs/RESUME.md <<'EOF'\nsystem timeout; owner types ./hx route allow-fallback\nEOF\n"):
+        assert not sg.owner_only_command({'tool_name': 'Bash', 'tool_input': {'command': command}}), command
+    assert not sg.owner_resume_command({'tool_name': 'Bash',
+                                        'tool_input': {'command': 'echo "note: ./hx spend resume" >> r'}})
 
 
 def _fallback_ask(answer=None, prefilled=None):
@@ -1613,15 +2098,117 @@ def test_brief_check_is_told_which_named_files_exist_unowned_and_that_running_on
     preset = {'invariants': [], 'non_goals': [], 'slices': [item], 'tag': 'ui'}
     rr.drive(rt, 'r', test_cmd='true', preset=preset)
     call = proc.of('brief_check')[0]
-    assert call['payload']['run_only'] == ['hg'], call['payload']
+    assert call['payload']['run_only'] == [{'path': 'hg', 'text': '#!/bin/sh\n'}], call['payload']
     assert 'Running, reading or importing a file is not editing it' in rr.INSTRUCTIONS['brief_check']
 
+
+
+def test_brief_check_sees_the_text_of_run_only_files_and_dotted_modules():
+    # bug 20261201-032112: a dependency slice had written a graph_v11 shim in run_only fixtures.py; the check
+    # got only the name and called it absent (brief_defect)
+    root = repo()
+    os.makedirs(os.path.join(root, 'pkg'))
+    open(os.path.join(root, 'pkg', '__init__.py'), 'w').write('')
+    open(os.path.join(root, 'pkg', 'fixtures.py'), 'w').write('def graph_v11():\n    return 1\n')
+    open(os.path.join(root, 'pkg', 'policy.py'), 'w').write('KEY = 1\n')
+    item = dict(sl('s3b2', ['pkg/fixtures_v11.py']), goal='pkg/fixtures.py is present; import pkg.policy',
+                acceptance=['python3 -c "from pkg import fixtures as f; f.graph_v11()"'])
+    assert rr.run_only_files(root, item) == ['pkg/fixtures.py', 'pkg/policy.py'], rr.run_only_files(root, item)
+    proc = Proc()
+    rt = runtime(proc, root=root)
+    scripted(proc)
+    proc.replies['brief_check'] = json.dumps({'ok': True, 'problems': []})
+    rr.drive(rt, 'r', test_cmd='true', preset={'invariants': [], 'non_goals': [], 'slices': [item], 'tag': 'ui'})
+    run_only = proc.of('brief_check')[0]['payload']['run_only']
+    assert run_only[0] == {'path': 'pkg/fixtures.py', 'text': 'def graph_v11():\n    return 1\n'}, run_only
+
+
+def test_missing_symbols_takes_a_real_filename_as_a_file_not_a_symbol():
+    # bug 20261205-063052-VoiceCloner: 'fused_band.cu' and 'Cargo.lock' are files beside fused_band.rs and Cargo.toml
+    root = repo()
+    os.makedirs(os.path.join(root, 'eng', 'src'))
+    open(os.path.join(root, 'eng', 'src', 'fused_band.rs'), 'w').write('pub fn band() {}\n')
+    open(os.path.join(root, 'eng', 'src', 'fused_band.cu'), 'w').write('__global__ void k() {}\n')
+    open(os.path.join(root, 'eng', 'Cargo.toml'), 'w').write('[package]\n')
+    open(os.path.join(root, 'Cargo.lock'), 'w').write('# lock\n')
+    item = dict(sl('s6', ['eng/src/lib.rs']), goal='compiled by build.rs like fused_band.cu; keep Cargo.lock; '
+                'call fused_band.band and fused_band.missing_fn. Read eng/src/fused_band.rs and eng/Cargo.toml.')
+    probs = rr.missing_symbols(root, {'slices': [item]}, item)
+    assert len(probs) == 1 and 'fused_band.missing_fn' in probs[0], probs
+
+
+def test_missing_symbols_resolves_a_module_to_the_owned_package_not_a_root_script():
+    # bug 20261207-114747: hg.export_glb was checked against the root bash driver 'hg', not the owned
+    # package pipeline/blender/hg/__init__.py
+    root = repo()
+    os.makedirs(os.path.join(root, 'pipeline', 'blender', 'hg'))
+    open(os.path.join(root, 'hg'), 'w').write('#!/bin/bash\necho hi\n')
+    open(os.path.join(root, 'pipeline', 'blender', 'hg', '__init__.py'), 'w').write('def export_glb():\n    pass\n')
+    open(os.path.join(root, 'hg.py'), 'w').write('def other():\n    pass\n')
+    item = dict(sl('s4b', ['pipeline/blender/hg/__init__.py']),
+                goal='call hg.export_glb. Read hg and hg.py for the driver.')
+    assert rr.missing_symbols(root, {'slices': [item]}, item) == []
+    item = dict(sl('s4b', ['pipeline/trees.py']), goal='call hg.other and hg.missing_fn. Read hg and hg.py.')
+    probs = rr.missing_symbols(root, {'slices': [item]}, item)          # the extensionless script is not module hg
+    assert len(probs) == 1 and 'hg.missing_fn' in probs[0] and 'hg.py' in probs[0] and 'hg, ' not in probs[0], probs
+
+
+def test_brief_check_refuses_a_missing_symbol_of_an_unowned_file_before_any_worker():
+    # bug 20261202-062559: the contract required wormhole.wh_project, ... in vdemo_func/wormhole.py, which has
+    # none of them, and forbade editing it; the free check passed and only the judge caught it after a worker ran
+    root = repo()
+    os.makedirs(os.path.join(root, 'vf'))
+    open(os.path.join(root, 'vf', 'wormhole.py'), 'w').write('def project(x):\n    return x\n\nclass Mailbox:\n'
+                                                            '    pass\n' + '# pad\n' * 300 + 'def gate_alpha():\n'
+                                                            '    pass\n')
+    item = dict(sl('s2', ['vf/lens.py']), goal='Each one calls the same-named function in vf/wormhole.py: '
+                'wormhole.wh_project, wormhole.wh_send. Also use wormhole.project, wormhole.gate_alpha and '
+                'wormhole.Mailbox.',
+                acceptance=['git diff --exit-code vf/wormhole.py'])
+    plan = {'slices': [item]}
+    probs = rr.missing_symbols(root, plan, item)
+    assert len(probs) == 2 and 'wormhole.wh_project' in probs[0] and 'vf/wormhole.py' in probs[0], probs
+    assert 'wormhole.wh_send' in probs[1], probs
+    other = dict(sl('s1', ['vf/wormhole.py']), goal='add wh_project')       # a slice of the plan writes it
+    assert rr.missing_symbols(root, {'slices': [other, item]}, item) == []
+    proc = Proc()
+    rt = runtime(proc, root=root)
+    scripted(proc)
+    proc.replies['brief_check'] = json.dumps({'ok': True, 'problems': []})
+    res = rr.drive(rt, 'r', test_cmd='true', preset={'invariants': [], 'non_goals': [], 'slices': [item], 'tag': 'ui'})
+    assert res['status'] == 'brief_defect' and 'wh_project' in res['errors'][0], res
+    assert proc.of('worker') == [], proc.of('worker')
+
+
+def test_brief_check_sees_unowned_tests_that_pin_a_changed_symbol():
+    # bug 20261202-013436: tests/test_func_perf.py:153 pinned 2 matmul calls of tmatmul_int; the brief named
+    # only kernels.py and test_func_ops.py, so the free check passed and the slice failed on a test it could not edit
+    root = repo()
+    os.makedirs(os.path.join(root, 'tests'))
+    open(os.path.join(root, 'src', 'k.py'), 'w').write('def tmat_int(a):\n    return a\n\ndef other_fn():\n    pass\n')
+    open(os.path.join(root, 'tests', 'test_perf.py'), 'w').write(
+        'import k\n\ndef test_calls():\n    calls = k.tmat_int(1)\n    assert len(calls) == 2\n\n'
+        'def test_other():\n    k.other_fn()\n')
+    open(os.path.join(root, 'tests', 'test_ops.py'), 'w').write('def test_owned():\n    tmat_int(1)\n')
+    item = dict(sl('s1', ['src/k.py', 'tests/test_ops.py']), goal='In src/k.py change tmat_int to stay on the GPU.')
+    assert rr._changed_symbols(root, item) == ['tmat_int']
+    pins = rr.pinning_tests(root, item)       # untracked files count; the owned test and test_other do not
+    assert [(p['path'], p['test'], p['symbols']) for p in pins] == [('tests/test_perf.py', 'test_calls', ['tmat_int'])]
+    assert '5:     assert len(calls) == 2' in pins[0]['text'], pins
+    assert rr.pinning_tests(root, dict(item, goal='Rename nothing.')) == []
+    proc = Proc()
+    rt = runtime(proc, root=root)
+    scripted(proc)
+    proc.replies['brief_check'] = json.dumps({'ok': True, 'problems': []})
+    rr.drive(rt, 'r', test_cmd='true', preset={'invariants': [], 'non_goals': [], 'slices': [item], 'tag': 'ui'})
+    assert proc.of('brief_check')[0]['payload']['pinning_tests'] == pins
+    assert 'pinning_tests' in rr.INSTRUCTIONS['brief_check']
 
 def test_drive_reports_a_judge_fail_blamed_on_the_brief_as_a_brief_defect():
     proc = Proc()
     rt = runtime(proc)
     scripted(proc)
-    proc.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [{'defect': 'acceptance cannot pass', 'where': 'a.txt:1', 'to_pass': 'fix the acceptance'}]})
+    proc.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [{'defect': 'acceptance cannot pass', 'where': 'a.txt:1', 'to_pass': 'fix the acceptance', 'quote': 'works as asked'}]})
     proc.replies['fault'] = json.dumps({'fault': 'brief', 'why': 'acceptance contradicts the invariants',
                                         'evidence': '+changed by s2'})
     preset = {'invariants': ['i'], 'non_goals': [], 'slices': [sl('s2', ['a.txt'])], 'tag': 'ui'}
@@ -1738,14 +2325,55 @@ def test_summary_held_fallback_reports_token_cap():
     report = {'calls': [], 'substitutions': [], 'tokens_by_provider': {}, 'fable_share': 0.0,
               'astra_calls': 0, 'luna_calls': 0, 'free_requests_today': 0}
     held_slice = {'slice_id': 's3', 'status': 'needs_fallback_approval', 'attempts': 0, 'models': [],
-                  'fallback': {'from': 'neon', 'to': 'opus', 'effort': 'high', 'reason': 'quota'}}
+                  'fallback': {'from': 'neon', 'to': 'opus', 'effort': 'high', 'reason': 'claude_cap'}}
     text = rr._summary({'run': 'r', 'status': 'failed', 'unavailable': {}, 'slices': [held_slice],
                         'report': report, 'report_path': 'p'})
     held_lines = [line for line in text.splitlines() if 'FALLBACK HELD' in line]
     assert len(held_lines) == 1 and 'token cap' in held_lines[0], text
-    assert held_lines[0] == ('  FALLBACK HELD: slice s3: neon is at its token cap (quota); '
+    assert held_lines[0] == ('  FALLBACK HELD: slice s3: neon is at its token cap (claude_cap); '
                              'the next model would be opus high. Nothing ran on it.'), held_lines[0]
     assert 'First check the brief' in text and '! ./hx route allow-fallback' in text, text
+
+
+
+def test_worker_quota_hold_is_the_run_status_not_failed():
+    # bug 20261210-115016: Sol quota, next worker Opus held for the click; report, done event and summary
+    # said 'failed' and the session read it as a failed slice
+    from unittest import mock as _mock
+    proc = Proc()
+    rt = runtime(proc)
+    scripted(proc)
+    held = {'agent': 'worker', 'from': 'sol', 'to': 'opus', 'effort': 'high', 'reason': 'quota',
+            'detail': 'try again at 2:35 PM', 'cap': True}
+
+    def fake_drive(rt, eng, out, *a, **kw):
+        out['slices'] = [{'slice_id': 's1', 'status': 'needs_fallback_approval', 'attempts': 0, 'models': [],
+                          'defects': [], 'fallback': held}]
+    with _mock.patch.object(rr, '_drive', fake_drive):
+        out = rr.drive(rt, 'r')
+    assert out['status'] == 'needs_fallback_approval' and out['fallback'] == held, out['status']
+    assert rr.exit_code(out) == 5 and not out.get('refusals'), out
+    assert json.load(open(out['report_path']))['status'] == 'needs_fallback_approval'
+    done = [json.loads(l) for l in open(os.path.join(out['dir'], 'events.jsonl')) if '"done"' in l]
+    assert done and done[-1]['status'] == 'needs_fallback_approval', done
+    text = rr._summary(out)
+    held_lines = [line for line in text.splitlines() if 'FALLBACK HELD' in line]
+    assert len(held_lines) == 1, text
+    assert held_lines[0] == ('  FALLBACK HELD: slice s1: sol hit its provider usage limit (quota: try again at '
+                             '2:35 PM), not a token cap and not a model defect; the next model would be opus high. '
+                             'Nothing ran on it.'), held_lines[0]
+    assert 'The slice did not fail' in text and 'First check the brief' not in text, text
+    assert "header 'Fallback'" in text, text
+
+def test_summary_provider_off_substitution_names_the_attempt():
+    # bug 20261203-004208: 'worker neon -> sol' read as "Sol writes" while Opus wrote attempt 1
+    sub = {'agent': 'worker', 'from': 'neon', 'to': 'sol', 'attempt': 2, 'first': 'opus', 'reason': 'provider_off'}
+    report = {'calls': [], 'substitutions': [sub], 'tokens_by_provider': {}, 'fable_share': 0.0,
+              'astra_calls': 0, 'luna_calls': 0, 'free_requests_today': 0}
+    text = rr._summary({'run': 'r', 'status': 'failed', 'unavailable': {}, 'slices': [],
+                        'report': report, 'report_path': 'p'})
+    assert ('  substitution: worker table cell 2 neon -> sol (provider_off); cell 1 stays opus'
+            in text.splitlines()), text
 
 
 def test_summary_held_opus_to_neon_asks_for_the_fallback_click():
@@ -1765,6 +2393,50 @@ def test_summary_held_opus_to_neon_asks_for_the_fallback_click():
                     'ran on it.'], text
     assert "header 'Fallback'" in text and 'no Fallback prompt' not in text, text
     assert 'still goes to neon, which still needs the Fallback click (opus never writes this slice again)' in text, text
+
+
+def test_agy_network_error_is_a_transient_provider_error():
+    # bug 1.0.263 (2026-12-01, DEMO s4): this was 'other', so no same-model rerun and a fallback ask
+    text = ('EOF","status":"UNKNOWN","error_code":2,"code_kind":"grpc","retryable":true} {"status":"ERROR",'
+            '"error":"There was a network issue connecting to the server, please try again."}')
+    assert rr.classify(G, route.MODELS['neon'][1], text).kind == 'transient'
+    assert rr.classify(G, route.MODELS['neon'][1], 'There was a network issue connecting to the server').kind == 'transient'
+    assert rr.classify(G, route.MODELS['neon'][1], '{"retryable": true}').kind == 'transient'
+    assert rr.classify(G, route.MODELS['neon'][1], '{"retryable": false, "error": "bad request"}').kind == 'other'
+    assert rr.classify(G, route.MODELS['neon'][1], '429 Too Many Requests "retryable":true').kind == 'rate'
+
+
+def test_small_writes_line_goes_to_gemini_workers_only():
+    # bug 1.0.263: Neon wrote whole files in one 45k-token reply and Google cut the stream
+    payload = {'agent': 'worker', 'contract': {'id': 's1'}}
+    for name, (provider, model_id) in ((n, v[:2]) for n, v in route.MODELS.items()):
+        assert (rr.AGY_SMALL_WRITES in rr.prompt_for(payload, model_id)) == (provider == G), name
+    assert rr.AGY_SMALL_WRITES not in rr.prompt_for({'agent': 'judge', 'contract': {'id': 's1'}}, route.MODELS['neon'][1])
+
+
+def test_turn_budget_line_goes_to_claude_workers_only():
+    # bug 20261205-034943-HausSight: Opus read one file per turn and ran out of its 25 turns before the test file
+    payload = {'agent': 'worker', 'contract': {'id': 's1'}}
+    line = rr.CLAUDE_TURNS % rr.WORKER_MAX_TURNS
+    for name, (provider, model_id) in ((n, v[:2]) for n, v in route.MODELS.items()):
+        assert (line in rr.prompt_for(payload, model_id)) == (provider == A), name
+    assert line not in rr.prompt_for({'agent': 'judge', 'contract': {'id': 's1'}}, route.MODELS['opus'][1])
+
+
+def test_save_tree_says_whether_the_failed_call_left_a_diff():
+    # bug 1.0.263: route.call skips the blind rerun of a cut call that left a diff (err.info['diff_left'])
+    tmp = tempfile.mkdtemp()
+    subprocess.run(['git', 'init', '-q', tmp], check=True)
+    open(os.path.join(tmp, 'a.py'), 'w').write('x = 1\n')
+    subprocess.run(['git', '-C', tmp, 'add', '-A'], check=True)
+    subprocess.run(['git', '-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'i'], check=True)
+    eng = rr.Runtime.__new__(rr.Runtime)
+    eng.evidence_dir, eng.evidence, eng.carry = None, [], {}
+    eng.git = lambda *a, cwd=None: subprocess.run(['git'] + list(a), cwd=cwd, capture_output=True, text=True,
+                                                  check=True).stdout
+    assert eng._save_tree(tmp, 'clean') is False
+    open(os.path.join(tmp, 'a.py'), 'a').write('y = 2\n')
+    assert eng._save_tree(tmp, 'cut', carry_for='s1') is True and eng.carry.get('s1')
 
 
 def test_smallest_change_line_goes_to_the_neon_worker_only():
@@ -1888,6 +2560,25 @@ def test_agy_stall_names_a_failed_step_and_counts_its_tokens():
         assert got.tokens_in == 100 + 3374 + 71179 and got.tokens_out == 52603, got
 
 
+def test_agy_stall_counts_the_cut_reply_tokens_not_agys_error_message_step():
+    # bug 1.0.262 (2026-12-01, DEMO s3b2): step 24 was a 45410-token reply cut by 'unexpected EOF', step 25
+    # agy's own ERROR_MESSAGE 'API error (attempt 1)' with no tokens; the report said '(0 output tokens)'
+    with tempfile.TemporaryDirectory() as home:
+        logs = os.path.join(home, '.gemini', 'antigravity-cli', 'brain', 'cid-3', '.system_generated', 'logs')
+        os.makedirs(logs)
+        with open(os.path.join(logs, 'transcript.jsonl'), 'w') as f:
+            f.write(json.dumps({'step_index': 0, 'source': 'USER', 'type': 'USER_INPUT', 'content': '/wt/B-3'}) + '\n')
+            f.write(json.dumps({'step_index': 24, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'ERROR',
+                                'error': 'stream reading error: unexpected EOF', 'output_tokens': 45410}) + '\n')
+            f.write(json.dumps({'step_index': 25, 'source': 'SYSTEM', 'type': 'ERROR_MESSAGE', 'status': 'DONE',
+                                'error': 'API error (attempt 1): stream reading error: unexpected EOF'}) + '\n')
+        now = time.time()
+        got = rr.agy_stall('/wt/B-3', now - 60, now=now + 600, home=home)
+        assert ('step 25 ERROR_MESSAGE failed: API error (attempt 1): stream reading error: unexpected EOF '
+                '(45410 output tokens in the cut reply, step 24)') in got, got
+        assert '(0 output tokens' not in got and got.tokens_out == 45410, got
+
+
 def test_agy_stream_error_is_transient_with_its_tokens():
     proc = Proc()
     proc.fail[G] = [(124, '', 'no output and no file change for 600 s (timeout after 1800 s cap not reached)')]
@@ -1902,7 +2593,7 @@ def test_agy_stream_error_is_transient_with_its_tokens():
 
 
 def test_agy_idle_stop_carries_the_transcript_tokens():
-    # bug 1.0.246 (oni): a stopped neon worker read 1193534 tokens, tokens_by_provider counted them,
+    # bug 1.0.246: a stopped neon worker read 1193534 tokens, tokens_by_provider counted them,
     # but its call row said 0 tokens and the summary called it silent with zero tokens
     proc = Proc()
     proc.fail[G] = [(124, '', 'no output and no file change for 600 s (timeout after 1800 s cap not reached)')]
@@ -1916,7 +2607,7 @@ def test_agy_idle_stop_carries_the_transcript_tokens():
 
 
 def test_run_proc_counts_new_agy_steps_as_progress():
-    # bug 1.0.246 (oni): neon read and planned for 10 min (50 steps, the last 58 s before the stop)
+    # bug 1.0.246: neon read and planned for 10 min (50 steps, the last 58 s before the stop)
     # with no output and no file change; the idle watch stopped it as silent
     with tempfile.TemporaryDirectory() as tree:
         started = time.time()
@@ -2120,6 +2811,48 @@ def test_nested_or_ignored_target_is_refused_before_any_model_call():
     assert rr.plan_path_problems({'slices': [sl('s1', [os.path.join(rt.root, 'build', 'x.js')])]}, rt.root)
     assert rr.out_of_tree(rt.root, [], rr._owned_rel(rt.root, ['.', './'])) == []
     assert rr.plan_path_problems({'slices': [sl('s1', ['a\x00b'])]}, rt.root) == []
+    # 2026-12-01: the test shell adds existing per-user tool dirs (cargo) to PATH; a tool it still
+    # cannot find is refused at intake, before any model call
+    home = tempfile.mkdtemp()
+    os.makedirs(os.path.join(home, '.cargo', 'bin'))
+    with mock.patch.dict(os.environ, {'HOME': home}):
+        env = rr.test_env({'PATH': '/usr/bin:/bin'})
+        assert env['PATH'] == '/usr/bin:/bin:' + os.path.join(home, '.cargo', 'bin')
+        assert rr.test_env({'PATH': os.path.join(home, '.cargo', 'bin')})['PATH'].count('.cargo') == 1
+        # bug 20261203-103857-VoiceCloner: a rustup-managed ~/.cargo/bin goes first, also when PATH has it late
+        open(os.path.join(home, '.cargo', 'bin', 'rustup'), 'w').close()
+        cargo = os.path.join(home, '.cargo', 'bin')
+        assert rr.test_env({'PATH': '/usr/bin:/bin'})['PATH'] == cargo + ':/usr/bin:/bin'
+        assert rr.test_env({'PATH': '/usr/bin:' + cargo + ':/bin'})['PATH'] == cargo + ':/usr/bin:/bin'
+    assert rr.missing_commands('cd native && no-such-tool-xyz test -q 2>&1 | tail -n 40 && true') == ['no-such-tool-xyz']
+    assert rr.missing_commands('FOO=1 timeout 60 python3 -c 1; test -f a.txt') == []
+    assert rr.missing_commands('source .venv/bin/activate && no-such-tool-xyz') == []
+    assert rr.missing_commands('./run.sh && $X') == []
+    assert rr.missing_commands('cd web && for t in *_test.mjs; do node $t || exit 1; done') == []
+    assert rr.missing_commands('for t in a b; do no-such-tool-xyz $t; done') == ['no-such-tool-xyz']
+    # 2026-12-03: operands after $( ... ) are not commands; a command inside $( ) still is
+    assert rr.missing_commands('cd a && test $(true 2>&1 | grep -c warning) -eq 0') == []
+    assert rr.missing_commands('test $(no-such-tool-xyz | wc -l) -eq 0 && (true) && true') == ['no-such-tool-xyz']
+    assert rr.missing_commands('[ -n "$(echo x)" ] || -eq') == []
+    proc = Proc()
+    out = rr.drive(runtime(proc, root=rt.root), 'edit a.txt', test_cmd='no-such-tool-xyz test')
+    assert out['status'] in ('brief_defect', 'refusal_hold') and not proc.calls
+    assert 'no-such-tool-xyz' in json.dumps(out)
+    # 2026-12-01: a contract with an Owned files line cites a nested-repo doc only for reference
+    contract = ('Add a hold (D-310, subrepo/host/K.cs section 5.3)\nOwned files: a.txt only\nTest: true\n')
+    assert rr.out_of_tree(rt.root, [contract]) == []
+    assert rr.out_of_tree(rt.root, ['ref subrepo/host/K.cs\n- **Owned files:** subrepo/host/K.cs, a.txt'])
+    assert rr.out_of_tree(rt.root, ['see build/x.js\nfiles_owned: a.txt']) == []
+    # bug 20261210-061328: prose with no Owned line cites a nested-repo doc as context for an in-tree target
+    ctx = 'Context (see subrepo/host/K.cs). Create tools/x.py printing ok.'
+    assert rr.out_of_tree(rt.root, [ctx]) == []
+    assert rr.out_of_tree(rt.root, ['Context (D-322, %s): edit lib/a.rs' % os.path.join(rt.root, 'subrepo', 'host', 'K.cs')]) == []
+    assert rr.out_of_tree(rt.root, [ctx], ['tools/x.py']) == []
+    assert rr.out_of_tree(rt.root, ['edit subrepo/host/K.cs'], ['tools/x.py']) == []    # preset owned files decide
+    assert rr.out_of_tree(rt.root, ['edit subrepo/host/K.cs'], ['subrepo/host/K.cs'])
+    assert rr.out_of_tree(rt.root, ['fix subrepo/host/K.cs and subrepo/host/L.cs'])      # only nested paths: refused
+    proc = Proc()
+    assert rr.drive(runtime(proc, root=rt.root), ctx, test_cmd='true')['status'] != 'out_of_tree'
 
 
 def test_a_contract_that_names_its_slice_keeps_that_id_in_every_run():
@@ -2152,6 +2885,21 @@ def test_budget_stop_has_its_exit_code_and_report_line():
     text = rr._summary(out)
     assert rr.exit_code(out) == 8 and 'CLAUDE TOKEN CAP' in text and '260000' in text and '300000' in text, text
     assert rr.Runtime(state=tempfile.mkdtemp()).claude_cap == route.CLAUDE_CAP == 300000
+
+
+def test_summary_names_partial_diff():
+    # fix 4 (owner 2026-12-01): an in-call cap stop keeps the partial diff; the summary names it once
+    kept = {'path': 'd/r-s1-1.diff', 'files': ['a.py', 'b.py'], 'sha1': 'abc123', 'lines': 42}
+    budget = {'agent': 'worker', 'model': 'opus', 'used': 290000, 'cap': 300000, 'in_call': True,
+              'partial_diff': kept}
+    out = {'run': 'r', 'status': 'budget_stop', 'budget': budget, 'report_path': 'r.json', 'dir': 'd',
+           'unavailable': {}, 'report': route.Engine(None).report(),
+           'slices': [{'slice_id': 's1', 'status': 'budget_stop', 'budget': budget, 'models': ['opus']}]}
+    lines = [l for l in rr._summary(out).splitlines() if 'PARTIAL DIFF KEPT' in l]
+    assert lines == ['  PARTIAL DIFF KEPT: d/r-s1-1.diff (2 files, 42 lines, sha1 abc123); not tested, not judged, '
+                     'not applied. Review it, then `git apply d/r-s1-1.diff` or discard.'], lines
+    del budget['partial_diff']
+    assert 'PARTIAL DIFF KEPT' not in rr._summary(out)
 
 
 def test_week_high_reads_only_a_fresh_cache_above_the_line():
@@ -2194,6 +2942,7 @@ def test_engine_passes_claude_shared_and_creates_state_dir():
 
 def test_claude_command_json_without_claude_left():
     rt = runtime()
+    rt.no_edit_turns = 0     # the no-edit watch (owner 2026-12-01) reads the stream too; off here
     for payload in (
         {'agent': 'worker', 'contract': sl()},
         {'agent': 'worker', 'contract': sl(), 'claude_left': None},
@@ -2208,6 +2957,9 @@ def test_claude_command_json_without_claude_left():
                             {'agent': 'worker', 'contract': sl(), 'claude_left': left}, rt.root)
         assert cmd[cmd.index('--output-format') + 1] == 'stream-json', cmd
         assert '--verbose' in cmd, cmd
+    rt.no_edit_turns = 12    # no cap, but the no-edit watch is on: an edit call streams
+    cmd, _ = rt.command(A, 'claude-sonnet-5-5', 'high', {'agent': 'worker', 'contract': sl()}, rt.root)
+    assert cmd[cmd.index('--output-format') + 1] == 'stream-json' and '--verbose' in cmd, cmd
 
 
 def test_claude_stream_result_line_parses_like_json():
@@ -2288,6 +3040,9 @@ def test_claude_stream_over_cap_killed_budget_stop():
         info = out.get('budget') or {}
         assert info.get('used') == 420, info
         assert info.get('in_call') is True and info.get('cap') == left and info.get('next') == 0, info
+        # bug 20261219-120511-AnonGit: a cap stop is no model failure; its tried row must carry cap_stop
+        src = open(os.path.join(os.path.dirname(os.path.abspath(rr.__file__)), 'route.py')).read()
+        assert "'Claude cap stop: %s' % stop, kept, cap_stop=True)" in src
 
 
 def test_claude_planner_over_cap_budget_stop():
@@ -2760,6 +3515,12 @@ def test_summary_estimate_lines():
     assert plain[0].endswith('Ask the owner before any rerun on Claude.'), plain
     assert with_est.replace(' The no-LLM estimate for this slice was 75000 weighted (300000 raw) Claude tokens.',
                             '') == stop(base), with_est
+    # bug 1.0.265: an in-call stop counted other live runs; the line names them and the shared total
+    shared = [ln for ln in stop({'used': 168011, 'agent': 'worker', 'next': 0, 'cap': 300000, 'others': 137896,
+                                 'in_call': True}).splitlines() if 'CLAUDE TOKEN CAP' in ln][0]
+    assert 'this run used 168011' in shared and 'other live runs of this project 137896' in shared, shared
+    assert 'shared total 305907' in shared and 'stopped during its worker call' in shared, shared
+    assert '(about 0)' not in shared and 'wait for the other runs to end' in shared, shared
 
 
 def _read_jsonl(path):
@@ -2774,7 +3535,7 @@ def test_route_log_events_in_order():
     scripted(proc)
     proc.replies['planner'] = plan_json(sl('s1', ['a.txt']))
     verdicts = [
-        json.dumps({'verdict': 'fail', 'defects': [{'defect': 'bad', 'where': 'a.txt:1', 'to_pass': 'good'}]}),
+        json.dumps({'verdict': 'fail', 'defects': [{'defect': 'bad', 'where': 'a.txt:1', 'to_pass': 'good', 'quote': 'works as asked'}]}),
         '{"verdict":"pass","defects":[]}',
     ]
     proc.replies['judge'] = lambda payload, cwd: verdicts.pop(0)
@@ -2823,7 +3584,7 @@ def test_partial_report_then_final():
     scripted(proc)
     proc.replies['planner'] = plan_json(sl('s1', ['a.txt']))
     verdicts = [
-        json.dumps({'verdict': 'fail', 'defects': [{'defect': 'bad', 'where': 'a.txt:1', 'to_pass': 'good'}]}),
+        json.dumps({'verdict': 'fail', 'defects': [{'defect': 'bad', 'where': 'a.txt:1', 'to_pass': 'good', 'quote': 'works as asked'}]}),
         '{"verdict":"pass","defects":[]}',
     ]
     proc.replies['judge'] = lambda payload, cwd: verdicts.pop(0)
@@ -2863,7 +3624,7 @@ def test_attempts_for_brief():
         proc.replies['planner'] = plan_json(s)
         if fail_first:
             verdicts = [
-                json.dumps({'verdict': 'fail', 'defects': [{'defect': 'bad', 'where': 'a.txt:1', 'to_pass': 'good'}]}),
+                json.dumps({'verdict': 'fail', 'defects': [{'defect': 'bad', 'where': 'a.txt:1', 'to_pass': 'good', 'quote': 'works as asked'}]}),
                 '{"verdict":"pass","defects":[]}',
             ]
             proc.replies['judge'] = lambda payload, cwd: verdicts.pop(0)
@@ -2881,6 +3642,38 @@ def test_attempts_for_brief():
     with open(log_path, 'a') as fh:
         fh.write('{corrupt json line\n')
     assert rr.attempts_for_brief(log_path, goal1) == 3
+
+
+def test_crlf_patch_keeps_cr_and_applied_refuses_an_unapplied_patch():
+    import contextlib
+    import io
+    root = repo()
+    path = os.path.join(root, 'crlf.txt')
+    open(path, 'wb').write(b'one\r\n')
+    sh(root, 'git', 'add', '-A')
+    sh(root, 'git', 'commit', '-q', '-m', 'crlf')
+    open(path, 'wb').write(b'one\r\ntwo\r\n')
+    patch = runtime(root=root).git('diff', '--binary', 'HEAD')
+    assert '+two\r\n' in patch, repr(patch)
+    sh(root, 'git', 'checkout', '-q', 'crlf.txt')
+    here = os.path.join(root, '.state', 'harness')
+    rdir = os.path.join(here, 'state', 'route', 'runs', 'r1')
+    os.makedirs(rdir)
+    with open(os.path.join(rdir, 'final.patch'), 'w', newline='') as fh:
+        fh.write(patch)
+    rr.write_json_atomic(os.path.join(rdir, 'report.json'), {'run': 'r1', 'applied': False})
+    orig_here = rr.HERE
+    try:
+        rr.HERE = os.path.join(root, '.claude', 'harness')
+        shutil.copytree(here, rr.HERE)
+        rdir = os.path.join(rr.HERE, 'state', 'route', 'runs', 'r1')
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert rr.main(['applied', 'r1']) == 2
+            sh(root, 'git', 'apply', os.path.join(rdir, 'final.patch'))
+            assert open(path, 'rb').read() == b'one\r\ntwo\r\n'
+            assert rr.main(['applied', 'r1']) == 0
+    finally:
+        rr.HERE = orig_here
 
 
 def test_applied_subcommand():
@@ -3402,7 +4195,7 @@ def _reject_then(verdicts):
 
 
 REJECT = json.dumps({'verdict': 'fail', 'defects': [{'defect': 'goal (a) not met', 'where': 'a.txt:1',
-                                                      'to_pass': 'write the exact text'}]})
+                                                      'to_pass': 'write the exact text', 'quote': 'works as asked'}]})
 
 
 def _trees(rt):
@@ -3425,7 +4218,7 @@ def test_res36_judge_rejection_hands_off_to_neon_with_the_reasons():
     assert 'stop' not in s1 and s1['judge_rejects'] == 1 and s1['judge_handoffs'][0]['from'] == 'opus', s1
     assert [c['provider'] for c in proc.of('worker')] == [A, G], proc.of('worker')
     cmd = proc.of('worker')[0]['cmd']
-    assert 'claude-opus-5-5' in cmd and cmd[cmd.index('--effort') + 1] == 'medium', cmd   # Opus 5.5 at medium
+    assert route.MODELS['opus'][1] in cmd and cmd[cmd.index('--effort') + 1] == 'medium', cmd   # Opus (the adopted pin, if any) at medium
     rej = proc.of('worker')[1]['payload']['previous']['rejection']
     assert rej['defects'][0] == {'where': 'a.txt:1', 'defect': 'goal (a) not met', 'to_pass': 'write the exact text'}
     assert '+changed by s1' in rej['diff_excerpt'] and rej['judge'] == 'sol', rej
@@ -3484,14 +4277,284 @@ def test_res36_warm_tree_is_reused_and_each_attempt_keeps_a_correct_diff():
     assert a2 == 'line1\n' and not junk2, (a2, junk2)       # kept the edit, dropped what the test wrote
     assert p2['warm_tree'] == {'files': ['a.txt'], 'reset_outside_owned': []}, p2.get('warm_tree')
     assert p2['previous']['rejection']['defects'][0]['where'] == 'a.txt:1' and p2['rejection_rule']
-    assert cwd1 != cwd2 and not os.path.exists(cwd1)        # renamed to the attempt-2 name
-    d1 = open(os.path.join(out['dir'], os.path.basename(cwd1) + '.diff')).read()
-    d2 = open(os.path.join(out['dir'], os.path.basename(cwd2) + '.diff')).read()
+    # 20261207-161556: the tree keeps its path (cargo's target/ bakes it in), only the attempt name moves on
+    assert cwd1 == cwd2, (cwd1, cwd2)
+    name1 = os.path.basename(cwd1)
+    name2 = name1[:-1] + '3'
+    assert name1.endswith('-2'), name1      # tree -1 ran the test on the untouched tree (route.test_baseline)
+    d1 = open(os.path.join(out['dir'], name1 + '.diff')).read()
+    d2 = open(os.path.join(out['dir'], name2 + '.diff')).read()
+    logs = sorted(f for f in os.listdir(out['dir']) if '.test-' in f)
+    assert any(f.startswith(name1 + '.test-') for f in logs) and any(f.startswith(name2 + '.test-') for f in logs), logs
     assert '+line1' in d1 and '+line2' not in d1 and 'junk' not in d1
     assert '-one' in d2 and '+line1' in d2 and '+line2' in d2 and 'junk' not in d2, d2   # against the base
     patch = open(out['patch']).read()
     assert '+line1' in patch and '+line2' in patch and 'junk' not in patch
-    assert not _trees(rt) and os.path.basename(cwd2) not in sh(rt.root, 'git', 'worktree', 'list')
+    assert not _trees(rt) and name1 not in sh(rt.root, 'git', 'worktree', 'list')
+
+
+def test_attempt_tree_gets_ignored_tool_links_and_godot_cache_copy():
+    # 20261206-101603: a Godot slice test needs .tools/godot and game/.godot, both git-ignored
+    root = repo()
+    open(os.path.join(root, '.gitignore'), 'a').write('.tools/\n.godot/\nbig/\n')
+    os.makedirs(os.path.join(root, 'game', '.godot'))
+    open(os.path.join(root, 'game', 'project.godot'), 'w').write('config_version=5\n')
+    sh(root, 'git', 'add', '-A')
+    sh(root, 'git', 'commit', '-qm', 'godot')
+    os.makedirs(os.path.join(root, '.tools'))
+    open(os.path.join(root, '.tools', 'godot'), 'w').write('bin\n')
+    open(os.path.join(root, 'game', '.godot', 'cache'), 'w').write('imported\n')
+    os.makedirs(os.path.join(root, 'big'))
+    open(os.path.join(root, 'big', 'x'), 'w').write('x\n')
+    proc = Proc()
+    _one_slice(proc)
+    seen = []
+
+    def worker(payload, cwd):
+        seen.append((os.path.islink(os.path.join(cwd, '.tools')), os.path.islink(os.path.join(cwd, '.tools', 'godot')),
+                     open(os.path.join(cwd, '.tools', 'godot')).read(),
+                     os.path.islink(os.path.join(cwd, 'game', '.godot')),
+                     open(os.path.join(cwd, 'game', '.godot', 'cache')).read(), os.path.exists(os.path.join(cwd, 'big'))))
+        return writer({'a.txt': 'two\n'})(payload, cwd)
+    proc.replies['worker'] = worker
+    rt = runtime(proc, root=root)
+    out = rr.drive(rt, 'fix a.txt', test_cmd='test -f .tools/godot && echo w >> game/.godot/cache')
+    assert out['status'] == 'done', out
+    assert seen == [(False, True, 'bin\n', False, 'imported\n', False)], seen
+    patch = open(out['patch']).read()
+    assert '+two' in patch and '.tools' not in patch and '.godot' not in patch, patch
+    assert open(os.path.join(root, 'game', '.godot', 'cache')).read() == 'imported\n'   # the copy took the write
+    assert open(os.path.join(root, '.tools', 'godot')).read() == 'bin\n'
+    # an explicit list replaces the default; a path that is not ignored or escapes the root is skipped
+    rt2 = runtime(Proc(), root=root, worktree_links=['big', 'src', '../x'], worktree_copies=[])
+    rt2.head = sh(root, 'git', 'rev-parse', 'HEAD').strip()
+    tree = rt2._fresh_tree('s9')
+    try:
+        assert os.path.islink(os.path.join(tree, 'big', 'x')) and not os.path.exists(os.path.join(tree, '.tools'))
+        assert not os.path.exists(os.path.join(tree, 'game', '.godot')) and not os.path.islink(os.path.join(tree, 'src'))
+    finally:
+        rt2._drop('s9')
+    assert open(os.path.join(root, 'big', 'x')).read() == 'x\n'
+
+
+def test_attempt_tree_gets_the_installed_harness_without_its_state():
+    # 20261207-103057: './hg test lint' loads .claude/harness/codex_delegate.py, ignored but for config.json
+    for partly in (True, False):
+        root = repo()
+        h = os.path.join(root, '.claude', 'harness')
+        os.makedirs(os.path.join(h, 'state'))
+        os.makedirs(os.path.join(h, 'console'))
+        open(os.path.join(root, '.claude', 'CLAUDE.md'), 'w').write('x\n')
+        open(os.path.join(h, 'config.json'), 'w').write('{}\n')
+        open(os.path.join(h, 'codex_delegate.py'), 'w').write('X = 1\n')
+        open(os.path.join(h, 'console', 'b.py'), 'w').write('b\n')
+        open(os.path.join(h, 'state', 'live.json'), 'w').write('live\n')
+        open(os.path.join(root, '.gitignore'), 'a').write(
+            '.claude/harness/*\n!.claude/harness/config.json\n' if partly else '.claude/harness/\n')
+        sh(root, 'git', 'add', '-A')
+        sh(root, 'git', 'commit', '-qm', 'harness')
+        rt = runtime(Proc(), root=root)
+        rt.head = sh(root, 'git', 'rev-parse', 'HEAD').strip()
+        tree = rt._fresh_tree('s1')
+        try:
+            t = os.path.join(tree, '.claude', 'harness')
+            assert os.path.isdir(t) and not os.path.islink(t), partly
+            assert open(os.path.join(t, 'codex_delegate.py')).read() == 'X = 1\n'
+            c = os.path.join(t, 'console')   # a link, or a real folder of links
+            assert os.path.islink(c) or os.path.islink(os.path.join(c, 'b.py')), partly
+            assert open(os.path.join(c, 'b.py')).read() == 'b\n' and not os.path.exists(os.path.join(t, 'state')), partly
+            assert os.path.islink(os.path.join(t, 'config.json')) != partly       # tracked: the tree's own copy
+            assert sh(tree, 'git', 'status', '--porcelain').strip() == '', partly
+            os.makedirs(os.path.join(t, 'state'))                                # a test writes its own state
+            open(os.path.join(t, 'state', 'live.json'), 'w').write('test\n')
+        finally:
+            rt._drop('s1')
+        assert open(os.path.join(h, 'state', 'live.json')).read() == 'live\n'
+        # an explicit list without .claude/harness replaces the default
+        rt2 = runtime(Proc(), root=root, worktree_links=[], worktree_copies=[])
+        rt2.head = rt.head
+        tree = rt2._fresh_tree('s2')
+        try:
+            assert not os.path.exists(os.path.join(tree, '.claude', 'harness', 'codex_delegate.py'))
+        finally:
+            rt2._drop('s2')
+
+
+def test_linked_harness_dirs_ignored_by_a_slash_line_stay_out_of_the_diff():
+    # Acme 20261207-152327: '__pycache__/' and '.claude/harness/backup/' match only a directory; linked as
+    # symlinks they entered the attempt diff and every attempt was refused as 'wrote outside files_owned'
+    root = repo()
+    h = os.path.join(root, '.claude', 'harness')
+    for d in ('__pycache__', 'backup', 'state'):
+        os.makedirs(os.path.join(h, d))
+    open(os.path.join(h, 'config.json'), 'w').write('{}\n')
+    open(os.path.join(h, '__pycache__', 'route.cpython-312.pyc'), 'w').write('pyc\n')
+    open(os.path.join(h, 'backup', 'old.py'), 'w').write('old\n')
+    open(os.path.join(root, '.gitignore'), 'a').write('.claude/harness/backup/\n__pycache__/\n.claude/harness/state/\n')
+    sh(root, 'git', 'add', '-A')
+    sh(root, 'git', 'commit', '-qm', 'harness')
+    rt = runtime(Proc(), root=root)
+    rt.head = sh(root, 'git', 'rev-parse', 'HEAD').strip()
+    tree = rt._fresh_tree('s1')
+    try:
+        t = os.path.join(tree, '.claude', 'harness')
+        for d in ('__pycache__', 'backup'):
+            assert os.path.isdir(os.path.join(t, d)) and not os.path.islink(os.path.join(t, d)), d
+        assert open(os.path.join(t, 'backup', 'old.py')).read() == 'old\n'
+        assert open(os.path.join(t, '__pycache__', 'route.cpython-312.pyc')).read() == 'pyc\n'
+        assert sh(tree, 'git', 'status', '--porcelain', '--untracked-files=all').strip() == ''
+        open(os.path.join(tree, 'a.txt'), 'w').write('changed\n')
+        change = rt.diff({'id': 's1'})
+        assert change['files'] == ['a.txt'], change['files']
+    finally:
+        rt._drop('s1')
+
+
+def test_attempt_tree_gets_gdextension_libs_and_lfs_content():
+    # 20261206-112120: game/bin/libhgsim.so (git-ignored GDExtension output) and LFS .glb content
+    if subprocess.run(['git', 'lfs', 'version'], capture_output=True).returncode:
+        print('skip: git-lfs not installed')
+        return
+    root = repo()
+    sh(root, 'git', 'lfs', 'install', '--local')
+    open(os.path.join(root, '.gitattributes'), 'w').write('*.glb filter=lfs diff=lfs merge=lfs -text\n')
+    open(os.path.join(root, '.gitignore'), 'a').write('game/bin/\n')
+    os.makedirs(os.path.join(root, 'game', 'assets'))
+    open(os.path.join(root, 'game', 'project.godot'), 'w').write('config_version=5\n')
+    open(os.path.join(root, 'game', 'x.gdextension'), 'w').write(
+        '[libraries]\nlinux.x86_64 = "res://bin/libx.so"\n')
+    open(os.path.join(root, 'game', 'assets', 'npc.glb'), 'wb').write(b'glTF real mesh\n')
+    sh(root, 'git', 'add', '-A')
+    sh(root, 'git', 'commit', '-qm', 'lfs')
+    assert b'git-lfs' in subprocess.run(['git', 'show', 'HEAD:game/assets/npc.glb'], cwd=root,
+                                        capture_output=True).stdout
+    os.makedirs(os.path.join(root, 'game', 'bin'))
+    open(os.path.join(root, 'game', 'bin', 'libx.so'), 'w').write('elf\n')
+    proc = Proc()
+    _one_slice(proc)
+    seen = []
+
+    def worker(payload, cwd):
+        seen.append((open(os.path.join(cwd, 'game', 'bin', 'libx.so')).read(),
+                     open(os.path.join(cwd, 'game', 'assets', 'npc.glb'), 'rb').read()))
+        return writer({'a.txt': 'two\n'})(payload, cwd)
+    proc.replies['worker'] = worker
+    out = rr.drive(runtime(proc, root=root), 'fix a.txt', test_cmd='test -f game/bin/libx.so')
+    assert out['status'] == 'done', out
+    assert seen == [('elf\n', b'glTF real mesh\n')], seen
+    patch = open(out['patch']).read()
+    assert '+two' in patch and 'npc.glb' not in patch and 'game/bin' not in patch, patch
+    # route.worktree_lfs false: pointers stay
+    rt2 = runtime(Proc(), root=root, worktree_lfs=False)
+    rt2.head = sh(root, 'git', 'rev-parse', 'HEAD').strip()
+    tree = rt2._fresh_tree('s9')
+    try:
+        assert b'git-lfs' in open(os.path.join(tree, 'game', 'assets', 'npc.glb'), 'rb').read()
+        assert os.path.islink(os.path.join(tree, 'game', 'bin', 'libx.so'))
+    finally:
+        rt2._drop('s9')
+
+
+def test_warm_tree_keeps_lfs_content():
+    # 20261210-043812: the warm retry reset the tree with checkout-index, which wrote every LFS file back
+    # as its pointer text, so attempts 2 and 3 failed 'Invalid GLB JSON chunk' before any rebuild ran
+    if subprocess.run(['git', 'lfs', 'version'], capture_output=True).returncode:
+        print('skip: git-lfs not installed')
+        return
+    root = repo()
+    sh(root, 'git', 'lfs', 'install', '--local')
+    open(os.path.join(root, '.gitattributes'), 'w').write('*.glb filter=lfs diff=lfs merge=lfs -text\n')
+    os.makedirs(os.path.join(root, 'game', 'assets'))
+    open(os.path.join(root, 'game', 'assets', 'npc.glb'), 'wb').write(b'glTF real mesh\n')
+    sh(root, 'git', 'add', '-A')
+    sh(root, 'git', 'commit', '-qm', 'lfs')
+    open(os.path.join(root, 'game', 'assets', 'tree.glb'), 'wb').write(b'glTF generated tree\n')   # untracked
+    proc = Proc()
+    _one_slice(proc)
+    proc.replies['judge'] = _reject_then([REJECT])
+    seen = []
+
+    def worker(payload, cwd):
+        seen.append((cwd, open(os.path.join(cwd, 'game', 'assets', 'npc.glb'), 'rb').read(),
+                     open(os.path.join(cwd, 'game', 'assets', 'tree.glb'), 'rb').read()))
+        return writer({'a.txt': 'two\n' * len(seen)})(payload, cwd)
+    proc.replies['worker'] = worker
+    out = rr.drive(runtime(proc, root=root), 'fix a.txt',      # the test rebuilds both GLBs
+                   test_cmd='printf x > game/assets/npc.glb; printf x > game/assets/tree.glb')
+    assert out['status'] == 'done' and out['slices'][0]['attempts'] == 2, out
+    assert seen[0][0] == seen[1][0], seen                     # the warm tree was reused
+    for _, npc, tree in seen:
+        assert npc == b'glTF real mesh\n' and tree == b'glTF generated tree\n', seen
+
+
+def test_gpu_queue_wait_is_not_test_time():
+    # 20261206-115504: the test's ./hx gpu run sat in the queue behind another project's lease; route
+    # killed it at the test timeout and the fault model called it a brief_defect
+    rt = runtime(timeouts=(60, 2))
+    wait = 'echo queued 7 0 >> "$HX_GPU_QUEUE_FILE"; sleep 3; echo granted 7 0 >> "$HX_GPU_QUEUE_FILE"; '
+    code, log = rt.shell(wait + 'echo ran')
+    assert code == 0 and 'ran' in log, (code, log)
+    code, log = rt.shell(wait + 'sleep 4')          # test time itself still counts
+    assert code == 124 and 'timed out after 2 s (not counting' in log, log
+    rt.gpu_queue_max = 1                             # never granted: the queue limit, then the timeout
+    code, log = rt.shell('echo queued 7 0 >> "$HX_GPU_QUEUE_FILE"; sleep 30')
+    assert code == 124 and log.startswith('GPU lease never granted'), log
+    assert not [f for f in os.listdir(rt.state) if f.startswith('gpu-queue.')]
+    kind, why = rt_engine_fault(log)
+    assert kind == 'env', (kind, why)
+    # gpu_lease writes the marks
+    import gpu_lease
+    mark = os.path.join(tempfile.mkdtemp(), 'q')
+    os.environ['HX_GPU_QUEUE_FILE'] = mark
+    try:
+        gpu_lease._queue_mark('queued')
+    finally:
+        del os.environ['HX_GPU_QUEUE_FILE']
+    assert open(mark).read().startswith('queued %d ' % os.getpid())
+
+
+def test_disk_claim_refused_is_env_fault():
+    # a test the disk pre-flight or ledger refused (exit 4, 'disk claim refused') is the environment's fault, like
+    # 'CPU slot never granted': not a brief defect, not a worker failure, no judge
+    refusal = 'disk claim refused: rsync 30.0 GiB to /mnt/e, free 103.0 GiB, other claims 60.0 GiB, warn 50 GiB'
+    assert rr.disk_refused(4, refusal + '\n') is True
+    assert rr.disk_refused(1, refusal) is False and rr.disk_refused(4, 'No such file') is False
+    # the pre-flight hook's own text (a script's rsync inside the test) counts too
+    assert rr.disk_refused(4, 'DISK PRE-FLIGHT: rsync of unknown size to /mnt/e/x refused. Drive /mnt/e: free 1') is True
+    assert rr.disk_refused(0, 'DISK PRE-FLIGHT: rsync refused') is False
+    rt = runtime()
+    code, log = rt.shell("echo '%s' >&2; exit 4" % refusal)
+    assert code == 4 and log.startswith(rr.DISK_NOTE) and refusal in log, (code, log)
+    assert rr.DISK_NOTE.startswith('disk claim refused'), rr.DISK_NOTE
+    code, log4 = rt.shell('echo other; exit 4')              # exit 4 without the refusal text: an ordinary failure
+    assert code == 4 and rr.DISK_NOTE not in log4, log4
+    code, log1 = rt.shell("echo '%s'; exit 1" % refusal)     # the text without exit 4: an ordinary failure
+    assert code == 1 and rr.DISK_NOTE not in log1, log1
+    asked = []
+
+    def model_fault(item, defects, change, frame, log=None):
+        asked.append(log)
+        return 'brief', 'x'
+    fault = rr.disk_fault(model_fault)
+    kind, why = fault({}, ['tests: fail'], {}, None, log=log)
+    assert kind == 'env' and why.startswith('disk claim refused') and not asked, (kind, why, asked)
+    assert fault({}, ['tests: fail'], {}, rr.DISK_NOTE)[0] == 'env' and not asked
+    assert fault({}, ['tests: fail'], {}, None, log=log4) == ('brief', 'x') and asked == [log4]
+    # the whole run: refused on the untouched tree and after the change
+    proc = Proc()
+    _one_slice(proc)
+    out = rr.drive(runtime(proc), 'fix a.txt', test_cmd="echo '%s' >&2; exit 4" % refusal)
+    agents = [c['agent'] for c in proc.calls]
+    assert 'judge' not in agents and 'fault' not in agents, agents
+    s = out['slices'][0]
+    assert out['status'] != 'done' and s.get('status') != 'brief_defect' and out['status'] != 'brief_defect', out
+    assert s['defects'][0].startswith('tests: fail outside the slice twice: disk claim refused'), s
+    assert str(s.get('fault') or rr.DISK_NOTE).startswith('disk claim refused'), s
+
+
+def rt_engine_fault(log):
+    m = route._ENV_FAULT.search(log)
+    return ('env', m.group(0)) if m else ('other', '')
 
 
 def test_res36_warm_tree_resets_writes_outside_files_owned():
@@ -3582,6 +4645,24 @@ def test_res36_sweep_removes_old_trees_of_a_live_pid_and_stays_in_the_tree_dir()
     sh(rt.root, 'git', 'worktree', 'add', '--detach', old_live, 'HEAD')
     rt.sweep()
     assert os.path.exists(old_live)
+    # owner 2026-12-02 (task stoppage): an old tree whose pid is still the run that made it is never swept
+    rt.sweep_hours = 12
+    with mock.patch.object(rr, '_started_before', lambda pid, epoch: True):
+        rt.sweep()
+    assert os.path.exists(old_live)
+    assert rr._started_before(os.getpid(), time.time()) and not rr._started_before(os.getpid(), time.time() - 86400)
+
+
+def test_idle_watch_counts_cpu_of_a_silent_child_as_progress():
+    # owner 2026-12-02 (task stoppage): a long silent test the worker runs is not idle; a sleeping one is
+    busy = ['bash', '-c', "python3 -c 'import time\nt=time.time()\nwhile time.time()-t<3: pass'; true"]
+    with mock.patch.object(rr, 'IDLE_CPU_STEP', 0.2):
+        rr.run_group(busy, '', 30, idle=1.5)
+        try:
+            rr.run_group(['bash', '-c', 'sleep 3; true'], '', 30, idle=1.5)
+            assert False, 'a silent sleeping child must still hit the idle stop'
+        except rr.IdleStop:
+            pass
 
 
 def test_res36_sigterm_and_exit_clean_up_the_trees():
@@ -3740,6 +4821,36 @@ def test_res36_token_pause_no_answer_is_a_decline_and_the_cli_checks_the_state()
     assert 'PAUSED run r-1: slice s1 attempt 1 (neon' in text and '5 tokens, the pause is at 1' in text
 
 
+def test_a_cap_pause_goes_on_when_another_run_raised_the_shared_cap():
+    # bug 20261204-043458 (owner: keep the cap shared): two parallel runs paused on the same 302,951
+    # shared total; the owner's approve of one raises the shared cap, so the other goes on with no second ask
+    rt = runtime(Proc(), attempt_pause=1, pause_poll=0.02, pause_wait=0.3)
+    rt.evidence_dir = os.path.join(rt.state, 'runs', 'r-2')
+    shared = os.path.join(rt.state, 'claude_runs.json')
+    info = {'slice': 's7', 'attempt': 1, 'tokens': 302951, 'threshold': 300000, 'cap_stop': True,
+            'used': 33295, 'others': 269656, 'phase': 'x', 'model': 'opus'}
+    route.claude_cap_raise(shared, 600000, 'r-1')
+    ans = rt.ask_pause(dict(info))
+    assert ans['decision'] == 'approve' and ans['threshold'] == 600000 and 'another run' in ans['why'], ans
+    route.claude_cap_raise(shared, 200000, 'r-1')          # a raise never lowers the shared cap
+    assert route.claude_cap_raised(shared) == 600000
+    os.remove(os.path.join(rt.state, 'claude_cap.json'))   # no raise: an ordinary token pause still waits
+    assert rt.ask_pause(dict(info))['decision'] == 'decline'
+    assert rt.ask_pause(dict(info, cap_stop=False, tokens=5, threshold=1))['decision'] == 'decline'
+    rec = json.load(open(os.path.join(rt.state, 'claude_cap.json'))) if os.path.exists(
+        os.path.join(rt.state, 'claude_cap.json')) else None
+    assert rec is None
+    route.claude_cap_raise(shared, 600000, 'r-1')
+    with open(os.path.join(rt.state, 'claude_cap.json')) as fh:
+        rec = json.load(fh)
+    rec['pids'] = [2 ** 22 + 12345]                         # every run of that raise ended: it no longer holds
+    with open(os.path.join(rt.state, 'claude_cap.json'), 'w') as fh:
+        json.dump(rec, fh)
+    assert route.claude_cap_raised(shared) is None
+    text = rr.pause_prompt(dict(info, run='r-2', wait_s=60))
+    assert 'shared Claude cap' in text and 'this run 33,295, other runs 269,656' in text, text
+
+
 def test_res36_attempt_pause_setting_env_config_and_off():
     assert rr.attempt_pause_setting({}, {}) == route.ATTEMPT_TOKEN_PAUSE
     assert rr.attempt_pause_setting({'attempt_token_pause': 500000}, {}) == 500000
@@ -3805,6 +4916,913 @@ def test_res36_in_call_pause_freezes_the_worker_and_resumes_or_kills_it():
         over2._state['pause_left'] = 10 ** 6
         assert over2(fo) is None
 
+
+def test_in_call_run_cap_pauses_when_the_token_pause_is_on():
+    # bug 20261202-064431: the in-call cap raised BudgetStop before the equal token pause could ask
+    line = json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'usage': {'input_tokens': 90, 'output_tokens': 0}}})
+    payload = {'agent': 'worker', 'claude_cap': 100, 'claude_base': 20, 'claude_pause_left': 100,
+               'claude_pause_info': {'slice': 's2', 'attempt': 2}}
+    over = rr._make_claude_over(payload, 'claude-opus-5-5')
+    with tempfile.TemporaryFile('w+') as fo:
+        fo.write(line + '\n')
+        fo.flush()
+        asked = over(fo)['pause']
+        assert asked['cap_stop'] and asked['slice'] == 's2' and asked['used'] == 110 and asked['cap'] == 100
+        over._state.update({'cap': 1000})                     # approved: the new run cap
+        assert over(fo) is None
+    over = rr._make_claude_over(dict(payload, claude_pause_left=None), 'claude-opus-5-5')
+    with tempfile.TemporaryFile('w+') as fo:
+        fo.write(line + '\n')
+        fo.flush()
+        try:
+            over(fo)
+            raise AssertionError('no BudgetStop')
+        except route.BudgetStop as stop:                       # no pause: the cap stops as before
+            assert stop.info['in_call'] and stop.info['used'] == 110
+    run = rr.Runtime.__new__(rr.Runtime)
+    gate = route.PauseGate(10 ** 6, ask=lambda info: {'decision': 'approve', 'threshold': 5000})
+    seen = []
+    gate.cap_hook = seen.append
+    run.pause_gate = gate
+    assert run._pause_in_call(dict(asked)) == {'cap': 5000} and seen == [5000]
+    gate._ask = lambda info: {'decision': 'decline'}
+    try:
+        run._pause_in_call(dict(asked))
+        raise AssertionError('no BudgetStop')
+    except route.BudgetStop as stop:
+        assert stop.info['in_call'] and stop.info['cap'] == 100
+    assert 'shared Claude cap' in rr.pause_prompt(dict(gate.asked[0], run='r', wait_s=60))
+
+
+def _turn_line(mid, tools=('Read',), tokens=10):
+    content = [{'type': 'text', 'text': 'x'}] + [{'type': 'tool_use', 'id': 't%d' % i, 'name': name, 'input': {}}
+                                                 for i, name in enumerate(tools)]
+    return json.dumps({'type': 'assistant', 'message': {'id': mid, 'content': content,
+                                                        'usage': {'input_tokens': tokens, 'output_tokens': 0}}})
+
+
+def _no_edit_stream(ids, extra=()):
+    fo = tempfile.TemporaryFile('w+')
+    for i in range(ids):
+        fo.write(_turn_line('m%d' % i) + '\n')
+    for line in extra:
+        fo.write(line + '\n')
+    fo.flush()
+    return fo
+
+
+def test_stream_turns_and_edits_counted():
+    lines = [
+        '', 'not json',
+        json.dumps({'type': 'system', 'subtype': 'init'}),
+        json.dumps({'type': 'user', 'message': {'id': 'u1', 'content': [
+            {'type': 'tool_use', 'name': 'Edit'}]}}),
+        _turn_line('a1', ('Read',)),
+        _turn_line('a1', ('Edit',)),
+        _turn_line('a2', ('Write', 'Grep')),
+        _turn_line('a3', ('MultiEdit', 'NotebookEdit', 'Bash', 'Read')),
+        json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Edit'}]}}),
+    ]
+    state = {'turn_ids': set(), 'edits': 0}
+    rr._claude_stream_turns_edits(lines, state)
+    assert state['turn_ids'] == {'a1', 'a2', 'a3'}, state
+    assert state['edits'] == 5, state     # Bash counts (moves and removals only)
+    state2 = {'turn_ids': set(), 'edits': 0}
+    rr._claude_stream_turns_edits([_turn_line('r%d' % i, ('Read', 'Glob')) for i in range(3)], state2)
+    assert len(state2['turn_ids']) == 3 and state2['edits'] == 0, state2
+
+
+def test_no_edit_over_stops_at_limit():
+    over = rr._make_no_edit_over(12, lambda: False)
+    with _no_edit_stream(11) as fo:
+        assert not over(fo)
+        assert not over(fo)
+    over = rr._make_no_edit_over(12, lambda: False)
+    with _no_edit_stream(12) as fo:
+        try:
+            over(fo)
+            raise AssertionError('no NoEditStop')
+        except rr.NoEditStop as stop:
+            assert stop.info['turns'] == 12 and stop.info['limit'] == 12, stop.info
+            assert stop.info['claude_tokens'] == 120, stop.info
+
+
+def test_no_edit_limit_grows_with_files_read():
+    # bug 20261202-070751: a worker read 2,000+ lines the contract did not name and was stopped at 15
+    d = tempfile.mkdtemp()
+    with open(os.path.join(d, 'big.py'), 'w') as f:
+        f.write('x = 1\n' * 1400)          # 4 extra turns at 350 lines per turn
+    with open(os.path.join(d, 'named.py'), 'w') as f:
+        f.write('y = 1\n' * 1400)          # already counted by _no_edit_limit: no extra
+    read = lambda mid, path: json.dumps({'type': 'assistant', 'message': {'id': mid, 'content': [  # noqa: E731
+        {'type': 'tool_use', 'id': 'r', 'name': 'Read', 'input': {'file_path': path}}]}})
+    lines = [read('m0', os.path.join(d, 'big.py')), read('m1', 'named.py'), read('m2', '/etc/hostname')]
+    lines += [_turn_line('m%d' % i) for i in range(3, 15)]
+    over = rr._make_no_edit_over(15, lambda: False, read_turns=rr._read_turns_fn(d, {'named.py'}))
+    with _no_edit_stream(0, lines) as fo:
+        assert not over(fo)                 # 15 turns, limit 15 + 4 = 19
+    more = [_turn_line('n%d' % i) for i in range(4)]
+    over = rr._make_no_edit_over(15, lambda: False, read_turns=rr._read_turns_fn(d, {'named.py'}))
+    with _no_edit_stream(0, lines + more) as fo:
+        try:
+            over(fo)
+            raise AssertionError('no NoEditStop')
+        except rr.NoEditStop as stop:
+            assert stop.info['limit'] == 19 and stop.info['turns'] == 19, stop.info
+
+
+def test_no_edit_stop_ignores_edits_outside_the_worktree():
+    # bug 20261202-074747: Write/Edit of the cache notes.md kept the no-edit stop quiet for 25 turns
+    wt = tempfile.mkdtemp()
+    cache = os.path.join(tempfile.mkdtemp(), 'cache', 's2', 'notes.md')
+    edit = lambda mid, name, path: json.dumps({'type': 'assistant', 'message': {'id': mid, 'content': [  # noqa: E731
+        {'type': 'tool_use', 'id': 'e', 'name': name, 'input': {'file_path': path}}]}})
+    lines = [edit('c1', 'Write', cache), edit('c2', 'Edit', cache)] + [_turn_line('m%d' % i) for i in range(10)]
+    over = rr._make_no_edit_over(12, lambda: False, root=wt)
+    with _no_edit_stream(0, lines) as fo:
+        try:
+            over(fo)
+            raise AssertionError('no NoEditStop')
+        except rr.NoEditStop as stop:
+            assert stop.info['turns'] == 12, stop.info
+    over = rr._make_no_edit_over(12, lambda: False, root=wt)
+    with _no_edit_stream(0, lines + [edit('s1', 'Edit', 'src/a.py')]) as fo:
+        assert not over(fo)                 # a relative path resolves inside the worktree: a source edit
+    over = rr._make_no_edit_over(12, lambda: False)
+    with _no_edit_stream(0, lines) as fo:
+        assert not over(fo)                 # no root: every edit counts (old behaviour)
+
+
+def test_no_edit_over_quiet_after_edit_or_tree_change():
+    over = rr._make_no_edit_over(12, lambda: False)
+    with _no_edit_stream(14, extra=[_turn_line('w1', ('Write',))]) as fo:
+        assert not over(fo)
+        assert not over(fo)
+    asked = []
+
+    def changed():
+        asked.append(1)
+        return True
+    over = rr._make_no_edit_over(12, changed)
+    with _no_edit_stream(13) as fo:
+        assert not over(fo)
+        assert asked, 'tree_changed was not asked'
+    over = rr._make_no_edit_over(12, lambda: False)
+    with _no_edit_stream(12) as fo:
+        assert not over(fo, final=True)
+
+
+def test_no_edit_turns_config_zero_is_off():
+    assert rr.NO_EDIT_TURNS == 12
+    assert runtime().no_edit_turns == rr.NO_EDIT_TURNS == 12
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, 'config.json'), 'w') as f:
+            json.dump({'route': {'no_edit_turns': 0}}, f)
+        with mock.patch.object(rr, 'HERE', tmp):
+            rt_off = rr._real_runtime(root=tmp)
+        assert rt_off.no_edit_turns == 0
+        with open(os.path.join(tmp, 'config.json'), 'w') as f:
+            json.dump({'route': {}}, f)
+        with mock.patch.object(rr, 'HERE', tmp):
+            assert rr._real_runtime(root=tmp).no_edit_turns == rr.NO_EDIT_TURNS
+        built = []
+        sentinel = object()
+        with mock.patch.object(rr, '_make_no_edit_over', lambda *a, **kw: built.append((a, kw)) or 'watch'):
+            assert rr._no_edit_watch(None, rt_off.no_edit_turns, A, True, tmp) is None
+            assert rr._no_edit_watch(sentinel, rt_off.no_edit_turns, A, True, tmp) is sentinel
+            assert built == []
+            assert rr._no_edit_watch(None, 12, O, True, tmp) is None
+            assert rr._no_edit_watch(None, 12, A, False, tmp) is None
+            assert built == []
+            assert rr._no_edit_watch(sentinel, 12, A, True, tmp) == 'watch'
+            assert len(built) == 1 and built[0][0][0] == 12 and built[0][1]['inner'] is sentinel
+
+
+def test_no_edit_limit_scales_with_slice_files():
+    # bug 1.0.273: a slice owning a 1082-line file plus named files gets more read turns, capped below
+    # WORKER_MAX_TURNS (which stays 25); base 0 stays off; a missing, outside or huge file is not counted
+    assert rr.WORKER_MAX_TURNS == 25
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, 'cli'))
+        with open(os.path.join(tmp, 'rooms.py'), 'w') as f:
+            f.write('x\n' * 1082)
+        with open(os.path.join(tmp, 'cli', 'mobcrypto.py'), 'w') as f:
+            f.write('y\n' * 300)
+        with open(os.path.join(tmp, 'small.py'), 'w') as f:
+            f.write('z\n' * 40)
+        contract = {'id': 's1', 'files_owned': ['rooms.py', 'new_file.py', '../etc/passwd'],
+                    'goal': 'call cli/mobcrypto.py from rooms.py', 'acceptance': ['see /etc/hosts']}
+        limit, lines, files = rr._no_edit_limit(12, contract, tmp)
+        assert files == ['cli/mobcrypto.py', 'rooms.py'] and lines == 1382
+        assert limit == 12 + 4
+        assert rr._no_edit_limit(12, {'files_owned': ['small.py']}, tmp)[0] == 13
+        assert rr._no_edit_limit(12, {'files_owned': []}, tmp)[0] == 12
+        assert rr._no_edit_limit(12, None, tmp)[0] == 12
+        assert rr._no_edit_limit(0, contract, tmp)[0] == 0
+        with open(os.path.join(tmp, 'big.py'), 'w') as f:
+            f.write('b\n' * 20000)
+        assert rr._no_edit_limit(12, {'files_owned': ['big.py']}, tmp)[0] == rr.WORKER_MAX_TURNS - 3
+        assert rr._no_edit_limit(24, {'files_owned': ['big.py']}, tmp)[0] == 24
+        with mock.patch.object(rr, 'NO_EDIT_FILE_MAX_BYTES', 10):
+            assert rr._no_edit_limit(12, {'files_owned': ['big.py']}, tmp)[0] == 12
+
+
+def _tool_turn(mid, calls, usage=None):
+    content = [{'type': 'tool_use', 'id': tid, 'name': name, 'input': args} for tid, name, args in calls]
+    return json.dumps({'type': 'assistant', 'message': {'id': mid, 'content': content, 'usage': usage or {
+        'input_tokens': 5, 'cache_creation_input_tokens': 100, 'cache_read_input_tokens': 1000, 'output_tokens': 20}}})
+
+
+def _tool_error(tid, text):
+    return json.dumps({'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': tid, 'is_error': True, 'content': [{'type': 'text', 'text': text}]}]}})
+
+
+def test_failed_claude_worker_log_names_its_tool_calls():
+    # bug 1.0.272: a no_edit stop or a turn cap left no record of what the turns did
+    stream = '\n'.join([
+        json.dumps({'type': 'system', 'subtype': 'init'}),
+        _tool_turn('m1', [('t1', 'Read', {'file_path': 'acme/rooms.py', 'offset': 1})]),
+        _tool_turn('m1', [('t1', 'Read', {'file_path': 'acme/rooms.py', 'offset': 1})]),
+        _tool_turn('m2', [('t2', 'Grep', {'pattern': 'def join_room'}),
+                          ('t3', 'Edit', {'file_path': 'acme/rooms.py', 'old_string': 'x' * 500})]),
+        _tool_error('t3', 'String to replace not found in file.'),
+        _tool_turn('m3', [('t4', 'Bash', {'command': 'python3 -m pytest ' + 'y' * 400})]),
+    ])
+    trace = rr._claude_stream_trace(stream)
+    assert trace.startswith('tool calls (3 turns):\n'), trace
+    assert 'turn 1: Read acme/rooms.py' in trace and trace.count('Read') == 1, trace
+    assert 'turn 2: Grep def join_room' in trace, trace
+    assert "turn 2: Edit acme/rooms.py old='xxx" in trace and '(error: String to replace not found' in trace
+    assert max(len(line) for line in trace.splitlines()) < 400, trace
+    assert rr._claude_stream_trace('not json\n' + _turn_line('a1', ())) == ''
+    capped = rr._claude_stream_trace('\n'.join(_tool_turn('c%d' % i, [('k%d' % i, 'Read', {'path': 'f'})])
+                                               for i in range(5)), cap=3)
+    assert capped.count('Read') == 3 and '... 2 more tool calls' in capped, capped
+    split = rr._claude_stream_split(stream)
+    assert split == {'fresh': 315, 'cached': 3000, 'out': 60}, split
+    # the no_edit stop reaches the engine as a ProviderError carrying the trace and a split that is not 0/0/0
+    rt = runtime()
+
+    def stopped(cmd, stdin, env, cwd, timeout):
+        raise rr.NoEditStop({'turns': 12, 'limit': 12, 'claude_tokens': 3375, 'trace': trace, 'split': split})
+    rt.run = stopped
+    try:
+        rt.client(A, 'claude-opus-5-5', 'high', {'agent': 'worker', 'contract': sl()})
+        raise AssertionError('no ProviderError')
+    except rr.ProviderError as err:
+        assert err.kind == 'no_edit' and err.info['trace'] == trace and err.info['split'] == split, err.info
+        assert err.tokens_in == 3315 and err.tokens_out == 60
+    # a turn cap answer keeps the tool calls beside its stop line
+    capped_out = stream + '\n' + json.dumps({'type': 'result', 'subtype': 'error_max_turns', 'num_turns': 26,
+                                             'usage': {'input_tokens': 5, 'output_tokens': 60}})
+    rt.run = lambda cmd, stdin, env, cwd, timeout: (0, capped_out, '')
+    result = rt.client(A, 'claude-opus-5-5', 'high', {'agent': 'worker', 'contract': sl()})
+    assert result['text'].startswith('stopped: turn cap reached.') and result.get('trace') == trace, result
+    log = route._worker_log(result['text'], result['trace'])
+    assert log.startswith('stopped: turn cap reached.') and 'turn 2: Grep def join_room' in log, log
+    assert route._worker_log('done', None) == 'done' and route._worker_log('', 'tool calls') == 'tool calls'
+
+
+def test_judge_prompt_asks_for_contract_quote():
+    j = rr.INSTRUCTIONS['judge']
+    assert '"quote"' in j and 'copied verbatim' in j, j
+    assert 'quote is not in the contract, the invariants or the non_goals does not count' in j, j
+    assert 'fail a diff that breaks an invariant or does a non_goal' in j, j
+    assert '{"defect":string,"where":string,"to_pass":string,"quote":string}' in j, j
+
+
+def test_plan_slice_run_uses_the_slice_test_command_when_no_test_flag():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, 'plan.json')
+    json.dump({'slices': [{'id': 's1', 'test_command': ' make t1 '}, {'id': 's2'}]}, open(p, 'w'))
+    assert rr.slice_test_cmd(None, rr._preset(p, 's1')) == 'make t1'
+    assert rr.slice_test_cmd('pytest -q', rr._preset(p, 's1')) == 'pytest -q'   # --test wins
+    assert rr.slice_test_cmd(None, rr._preset(p, 's2')) is None
+    assert rr.slice_test_cmd(None, rr._preset(p)) is None                        # whole plan: unchanged
+    assert rr.slice_test_cmd(None, None) is None
+
+
+def test_worker_prompt_ends_with_acceptance_file_line_list():
+    w = rr.INSTRUCTIONS['worker']
+    assert 'one entry per acceptance item and per contract-named test' in w, w
+    assert 'where = file:line' in w, w
+    assert 'contract-named test missing from the diff is refused before any review' in w, w
+    assert w.rstrip().endswith('"checklist":[{"line":string,"where":"file:line"}]}'), w
+
+
+def test_planner_and_brief_prompts_cap_tests_at_five():
+    p = rr.INSTRUCTIONS['planner']
+    b = rr.INSTRUCTIONS['brief_check']
+    assert 'at most 5 tests' in p and 'exact function name' in p, p
+    assert 'tests-only slice' in p and 'new test file' in p and 'depends_on' in p, p
+    assert 'more than 5 tests' in b and 'tests-only slice' in b and 'depends_on' in b, b
+
+
+def test_default_balance_lower_week_use_and_pause():
+    import provider_week
+    import spend_guard
+    with tempfile.TemporaryDirectory() as tmp:
+        plan_path = os.path.join(tmp, 'gemini', 'plan.tsv')
+        codex_home = os.path.join(tmp, 'codex')
+        session_file = os.path.join(codex_home, 'sessions', '2026', '12', '01', 'rollout.jsonl')
+        env = {'HARNESS_GEMINI_PLAN_CACHE': plan_path, 'CODEX_HOME': codex_home, 'HARNESS_QUOTA_DIR': tmp}
+        with mock.patch.dict(os.environ, env), mock.patch.object(spend_guard, '_default', spend_guard.Guard(tmp)):
+            missing = rr.default_balance()
+            assert missing == {'first': 'neon', 'neon_paused': False, 'neon': None, 'sol': None}, missing
+
+            os.makedirs(os.path.dirname(plan_path), exist_ok=True)
+            os.makedirs(os.path.dirname(session_file), exist_ok=True)
+            with open(plan_path, 'w', encoding='utf-8') as fh:
+                fh.write('Gemini Pro\tWeekly limit\t40%\tMon\n')
+            with open(session_file, 'w', encoding='utf-8') as fh:
+                fh.write(json.dumps({
+                    'timestamp': time.time(),
+                    'payload': {'rate_limits': {
+                        'primary': {'used_percent': 80, 'window_minutes': 300},
+                        'secondary': {'used_percent': 25, 'window_minutes': 10080},
+                    }},
+                }) + '\n')
+            sol_lower = rr.default_balance()
+            assert sol_lower == {'first': 'sol', 'neon_paused': False, 'neon': 60.0, 'sol': 25.0}, sol_lower
+
+            with open(plan_path, 'w', encoding='utf-8') as fh:
+                fh.write('Gemini Pro\tWeekly limit\t85%\tMon\n')
+            neon_lower = rr.default_balance()
+            assert neon_lower == {'first': 'neon', 'neon_paused': False, 'neon': 15.0, 'sol': 25.0}, neon_lower
+
+            with open(plan_path, 'w', encoding='utf-8') as fh:
+                fh.write('Gemini Pro\tWeekly limit\t5%\tMon\n')
+            paused = rr.default_balance()
+            assert paused == {'first': 'sol', 'neon_paused': True, 'neon': 95.0, 'sol': 25.0}, paused
+
+            with mock.patch.object(provider_week, 'gemini_week', side_effect=RuntimeError('boom')):
+                err = rr.default_balance()
+                assert err == {'first': 'neon', 'neon_paused': False}, err
+
+
+def test_engine_receives_balance():
+    assert inspect.signature(rr.Runtime.__init__).parameters['balance'].default is rr.default_balance
+    with tempfile.TemporaryDirectory() as tmp:
+        assert rr.Runtime(state=tmp).balance is rr.default_balance
+    bal = lambda: {'first': 'sol', 'neon_paused': False}  # noqa: E731
+    rt = runtime(balance=bal)
+    assert rt.balance is bal
+    seen = {}
+    orig_engine = route.Engine
+
+    def spy_engine(*args, **kwargs):
+        seen.update(kwargs)
+        return orig_engine(*args, **kwargs)
+    route.Engine = spy_engine
+    try:
+        eng = rt.engine()
+    finally:
+        route.Engine = orig_engine
+    assert seen.get('balance') is bal, seen
+    assert eng.balance is bal
+
+
+def _health_rt(saved):
+    rt = runtime()
+    os.makedirs(rt.state, exist_ok=True)
+    json.dump(saved, open(rt.health_path, 'w'))
+    return rt
+
+
+def test_stale_disk_mark_is_probed_and_not_resaved():
+    now = time.time()
+    rt = _health_rt({'exhausted': {O: now + 86400}, 'exhausted_at': {O: now - 7200}, 'saved': now - 7200})
+    assert rt.engine().health.up(O) is True
+    rt.save_health()
+    data = json.load(open(rt.health_path))
+    assert O not in data['exhausted'] and O not in data['exhausted_at'], data
+
+
+def test_fresh_disk_mark_still_blocks():
+    import contextlib
+    import io
+    now = time.time()
+    rt = _health_rt({'exhausted': {O: now + 86400}, 'exhausted_at': {O: now - 600}, 'saved': now - 600})
+    assert rt.engine().health.up(O) is False
+    buf = io.StringIO()
+    with mock.patch.object(rr, '_real_runtime', lambda root=None: rt), contextlib.redirect_stdout(buf):
+        assert rr.main(['status']) == 0
+    line = next(ln for ln in buf.getvalue().splitlines() if ln.startswith(O + ' '))
+    assert ', probed again from ' in line, line
+
+
+def test_legacy_file_without_exhausted_at_uses_saved():
+    now = time.time()
+    rt = _health_rt({'exhausted': {O: now + 86400}, 'saved': now - 7200})
+    assert rt.engine().health.up(O) is True
+
+
+def test_reset_openai_clears_mark_and_queue_limit():
+    import contextlib
+    import io
+    now = time.time()
+    with tempfile.TemporaryDirectory(prefix='route_reset_') as tmp:
+        hpath = os.path.join(tmp, 'state', 'route', 'health.json')
+        qpath = os.path.join(tmp, 'state', 'codex', 'queue.json')
+        os.makedirs(os.path.dirname(hpath))
+        os.makedirs(os.path.dirname(qpath))
+        json.dump({'exhausted': {O: now + 3600, A: now + 3600}, 'exhausted_at': {O: now - 60, A: now - 60},
+                   'saved': now - 60}, open(hpath, 'w'))
+        json.dump({'limit': {'at': now - 60, 'until': now + 3600}, 'tasks': {'t1': {'id': 'cx-7'}}}, open(qpath, 'w'))
+        orig_here = rr.HERE
+        try:
+            rr.HERE = tmp
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = rr.main(['reset', 'openai'])
+            assert rc == 0, (rc, buf.getvalue())
+            assert buf.getvalue().strip() == 'route: openai marked up; the next call probes it', buf.getvalue()
+            data = json.load(open(hpath))
+            assert O not in data['exhausted'] and O not in data['exhausted_at'], data
+            assert A in data['exhausted'] and A in data['exhausted_at'], data
+            queue = json.load(open(qpath))
+            assert queue['limit'] is None and queue['tasks'] == {'t1': {'id': 'cx-7'}}, queue
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert rr.main(['reset']) == 2
+                assert rr.main(['reset', 'bogus']) == 2
+        finally:
+            rr.HERE = orig_here
+
+
+def test_default_codex_limit_stale_is_none():
+    now = time.time()
+    with tempfile.TemporaryDirectory(prefix='route_codex_limit_') as tmp:
+        qpath = os.path.join(tmp, 'state', 'codex', 'queue.json')
+        os.makedirs(os.path.dirname(qpath))
+        orig_here = rr.HERE
+        try:
+            rr.HERE = tmp
+            json.dump({'limit': {'at': now - 7200, 'until': now + 3600}}, open(qpath, 'w'))
+            assert rr.default_codex_limit() is None
+            json.dump({'limit': {'at': now - 600, 'until': now + 3600}}, open(qpath, 'w'))
+            assert rr.default_codex_limit() == now + 3600
+        finally:
+            rr.HERE = orig_here
+
+
+def test_negated_grep_hits_lists_every_hit_and_the_lines_the_goal_changes():
+    # bug 20261203-011227: the free brief check invented a README hit the goal does not remove
+    root = repo()
+    open(os.path.join(root, 'README.md'), 'w').write('# x\n' * 78 + '- login, upgrade, and keygen\n')
+    open(os.path.join(root, 'src', 'm.py'), 'w').write('x = 1\ny = "upgrade"\n')
+    sh(root, 'git', 'add', '-A')
+    sh(root, 'git', 'commit', '-q', '-m', 'r')
+    item = {'goal': 'README.md line 79: drop upgrade. src/m.py: delete y (line 2).',
+            'acceptance': ['pytest -q', '! git grep -Ii -e password -e upgrade -- src README.md']}
+    got = rr.negated_grep_hits(root, item)
+    assert len(got) == 1 and got[0]['patterns'] == ['password', 'upgrade'], got
+    assert got[0]['paths'] == ['src', 'README.md'], got
+    assert [(h['path'], h['line'], h['goal_changes_it']) for h in got[0]['hits']] == [
+        ('README.md', 79, True), ('src/m.py', 2, True)], got
+    item['goal'] = 'README.md line 79: drop upgrade.'
+    hits = rr.negated_grep_hits(root, item)[0]['hits']
+    assert [h['goal_changes_it'] for h in hits] == [True, False], hits
+    assert rr.negated_grep_hits(root, {'acceptance': ['! git grep x | wc -l']}) == []
+
+
+def test_summary_names_the_table_cell_and_each_worker_attempt():
+    rep = {'calls': [{'agent': 'worker', 'model': 'opus'}, {'agent': 'worker', 'model': 'opus'}],
+           'substitutions': [{'agent': 'worker', 'from': 'neon', 'to': 'sol', 'cell': 2, 'first': 'opus',
+                              'reason': 'provider_off', 'wrote': False}],
+           'worker_runs': [{'slice': 's1', 'attempt': 1, 'model': 'opus', 'why': 'table cell 1'},
+                           {'slice': 's1', 'attempt': 2, 'model': 'opus',
+                            'why': 'same-model retry: attempt 1 stopped at the turn cap'}]}
+    lines = rr.substitution_lines(rep)
+    joined = '\n'.join(lines)
+    assert 'substitution: worker table cell 2 neon -> sol (provider_off); cell 1 stays opus; sol did not write' \
+        in joined, joined
+    assert 'worker attempts: s1#1 opus (table cell 1), s1#2 opus (same-model retry: attempt 1 stopped at the turn cap)' \
+        in joined, joined
+
+
+def test_token_pause_wakes_the_conductor_pane_and_only_with_a_pane_and_installed_guard():
+    # 2026-12-03: a paused run kept its process alive, so the background waiter never ended
+    import tempfile as _tf
+    root = _tf.mkdtemp()
+    rec = {'run': 'r1', 'slice': 's1'}
+    old = {k: os.environ.get(k) for k in ('TMUX_PANE', 'HARNESS_NO_WAKE')}
+    try:
+        os.environ.pop('HARNESS_NO_WAKE', None)
+        os.environ['TMUX_PANE'] = '%99'
+        assert rr.wake_conductor(root, rec, '/x/pause.json') is False      # no installed ctx_guard.py
+        hd = os.path.join(root, '.claude', 'harness')
+        os.makedirs(hd)
+        out = os.path.join(root, 'argv.json')
+        with open(os.path.join(hd, 'ctx_guard.py'), 'w') as fh:
+            fh.write('import json, sys\nargv = sys.argv[1:]\nargv.append(open(argv[2]).read())\n'
+                     'json.dump(argv, open(%r, "w"))\n' % out)
+        os.environ['TMUX_PANE'] = ''
+        assert rr.wake_conductor(root, rec, '/x/pause.json') is False      # no pane
+        os.environ['TMUX_PANE'] = '%99'
+        assert rr.wake_conductor(root, rec, '/x/pause.json') is True
+        for _ in range(100):
+            if os.path.exists(out):
+                break
+            time.sleep(0.05)
+        argv = json.load(open(out))
+        assert argv[:2] == ['nudge', '%99'] and argv[3] == 'route pause r1' and argv[4] == '/x/pause.json', argv
+        assert './hx route approve r1' in argv[5] and './hx route decline r1' in argv[5] and '/x/pause.json' in argv[5]
+        os.environ['HARNESS_NO_WAKE'] = '1'
+        assert rr.wake_conductor(root, rec, '/x/pause.json') is False
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_lock_diff_takes_the_diff_again_only_when_the_test_changed_lockfiles():
+    # bug 20261203-053111-VoiceCloner: the test step regenerated Cargo.lock; the judge saw the diff without it
+    import types
+    d = tempfile.mkdtemp()
+    run = lambda *a: subprocess.run(['git'] + list(a), cwd=d, capture_output=True, text=True, check=True).stdout
+    run('init', '-q'); run('config', 'user.email', 't@t'); run('config', 'user.name', 't')
+    for name in ('Cargo.toml', 'Cargo.lock'):
+        open(os.path.join(d, name), 'w').write('a\n')
+    run('add', '-A'); run('commit', '-qm', 'base')
+    open(os.path.join(d, 'Cargo.toml'), 'w').write('a\nrtrb\n')
+    run('add', '-A')
+    rt = types.SimpleNamespace(trees={'s6': d}, git=lambda *a, cwd=None: run(*a), diff=lambda item: 'again')
+    change = {'files': ['Cargo.toml']}
+    assert rr.Runtime.lock_diff(rt, {'id': 's6'}, change) is None           # the test changed nothing
+    open(os.path.join(d, 'Cargo.lock'), 'w').write('a\nrtrb 0.3\n')
+    assert rr.Runtime.lock_diff(rt, {'id': 's6'}, change) == 'again'
+    open(os.path.join(d, 'junk.o'), 'w').write('x')
+    assert rr.Runtime.lock_diff(rt, {'id': 's6'}, change) is None           # not only lockfiles
+    assert rr.Runtime.lock_diff(rt, {'id': 'none'}, change) is None
+
+
+def test_lock_diff_takes_owned_outputs_the_test_step_generated():
+    # bug 20261205-072154: the worker cannot run bake_shells.py; the test step does, and the owned
+    # .hsp outputs it writes join the slice diff. An unowned file the test writes still leaves the diff as it was.
+    import types
+    d = tempfile.mkdtemp()
+    run = lambda *a: subprocess.run(['git'] + list(a), cwd=d, capture_output=True, text=True, check=True).stdout
+    run('init', '-q'); run('config', 'user.email', 't@t'); run('config', 'user.name', 't')
+    open(os.path.join(d, 'README'), 'w').write('a\n')
+    run('add', '-A'); run('commit', '-qm', 'base')
+    os.makedirs(os.path.join(d, 'tools', 'parton')); os.makedirs(os.path.join(d, 'data'))
+    open(os.path.join(d, 'tools', 'parton', 'bake_shells.py'), 'w').write('# gen\n')
+    run('add', '-A')
+    rt = types.SimpleNamespace(trees={'s1': d}, git=lambda *a, cwd=None: run(*a), diff=lambda item: 'again')
+    item = {'id': 's1', 'files_owned': ['tools/parton/bake_shells.py', 'data/shell_a.hsp', 'data/*.hsp']}
+    change = {'files': ['tools/parton/bake_shells.py']}
+    open(os.path.join(d, 'data', 'shell_a.hsp'), 'wb').write(b'\x00\x01')
+    open(os.path.join(d, 'data', 'shell_b.hsp'), 'wb').write(b'\x00\x02')
+    assert rr.Runtime.lock_diff(rt, item, change) == 'again'
+    open(os.path.join(d, 'junk.o'), 'w').write('x')
+    assert rr.Runtime.lock_diff(rt, item, change) is None
+
+def test_a_detached_run_wakes_the_conductor_with_route_done_and_a_watched_run_does_not():
+    # Acme 2026-12-04 201939: a nohup run ended with no waiter armed and the session sat idle
+    import tempfile as _tf
+    from unittest import mock as _mock
+    root = _tf.mkdtemp()
+    hd = os.path.join(root, '.claude', 'harness')
+    os.makedirs(hd)
+    argv_out = os.path.join(root, 'argv.json')
+    with open(os.path.join(hd, 'ctx_guard.py'), 'w') as fh:
+        fh.write('import json, sys\nargv = sys.argv[1:]\nargv.append(open(argv[2]).read())\n'
+                 'json.dump(argv, open(%r, "w"))\n' % argv_out)
+    run_dir = os.path.join(root, 'runs', 'r7')
+    out = {'run': 'r7', 'status': 'done', 'dir': run_dir, 'patch': run_dir + '/final.patch', 'applied': False,
+           'slices': [{'slice_id': 's9f', 'status': 'done', 'review': 'pass'}]}
+    text = rr.done_text(out)
+    assert text.startswith('ROUTE DONE: run r7 done; slices: s9f done, review pass; patch %s/final.patch' % run_dir)
+    assert 'summary.txt' in text and 'Next step' in text, text
+    old = {k: os.environ.get(k) for k in ('TMUX_PANE', 'HARNESS_NO_WAKE', 'CLAUDECODE')}
+    try:
+        os.environ.pop('HARNESS_NO_WAKE', None)
+        os.environ['TMUX_PANE'] = '%98'
+        os.environ['CLAUDECODE'] = '1'
+        with _mock.patch.object(rr, 'watched_by_claude', return_value=True):
+            assert rr.wake_done(root, out, 'route r7: done') is False          # a tool call still holds it
+        os.environ.pop('CLAUDECODE')
+        with _mock.patch.object(rr, 'watched_by_claude', return_value=False):
+            assert rr.wake_done(root, out, 'route r7: done') is False          # not started from a session
+        os.environ['CLAUDECODE'] = '1'
+        with _mock.patch.object(rr, 'watched_by_claude', return_value=False):
+            assert rr.wake_done(root, out, 'route r7: done') is True
+        for _ in range(100):
+            if os.path.exists(argv_out):
+                break
+            time.sleep(0.05)
+        argv = json.load(open(argv_out))
+        assert argv[:2] == ['routedone', '%98'] and argv[3] == 'route done r7', argv
+        assert abs(float(argv[4]) - time.time()) < 30 and argv[6] == text, argv
+        assert argv[5] == os.path.join(run_dir, 'report.json'), argv     # 20261210-102912
+        assert open(os.path.join(run_dir, 'summary.txt')).read() == 'route r7: done\n'
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert rr.watched_by_claude(1) is False
+
+
+def test_a_second_run_with_the_same_test_or_request_as_a_live_run_is_refused():
+    # bug 20261204-204547: two runs of slice s30 built in one test dir at once
+    state = tempfile.mkdtemp()
+    d = os.path.join(state, 'runs', '20261204-203503-2223247')
+    os.makedirs(d)
+    import hashlib
+    with open(os.path.join(d, 'live.json'), 'w') as fh:
+        json.dump({'pid': 2223247, 'test': 'tools/winbuild.sh -n cond_s30',
+                   'request_sha1': hashlib.sha1(b'slice s30').hexdigest()}, fh)
+    live = lambda pid: True
+    assert rr.live_twin(state, 'tools/winbuild.sh -n cond_s30', 'other', alive=live) == ('20261204-203503-2223247', 2223247)
+    assert rr.live_twin(state, None, 'slice s30', alive=live)
+    assert rr.live_twin(state, 'tools/winbuild.sh -n cond_s31', 'other', alive=live) is None
+    assert rr.live_twin(state, 'tools/winbuild.sh -n cond_s30', 'slice s30', alive=lambda pid: False) is None
+    assert rr.live_twin(os.path.join(state, 'nothing'), 't', 'r') is None
+    assert not rr._route_alive(os.getpid()) or 'route_run' in open('/proc/self/cmdline').read()
+
+
+def test_worker_prompt_asks_for_a_cited_brief_defect_and_the_citation_is_checked_in_the_tree():
+    # owner 2026-12-10 (TPR-Bench premise check): the line sits before the prompt's last instruction
+    text = rr.prompt_for({'agent': 'worker', 'contract': {}})
+    assert 'BRIEF DEFECT: "<that contract line, copied exactly>" refuted by <file:line>' in text, text
+    assert text.index('BRIEF DEFECT') < text.index('End with one JSON'), text
+    tree = tempfile.mkdtemp()
+    os.makedirs(os.path.join(tree, 'src'))
+    with open(os.path.join(tree, 'src', 'a.py'), 'w') as fh:
+        fh.write('x = 1\ny = 2\n')
+    rt = type('R', (), {'trees': {'s1': tree}})()
+    item = {'id': 's1'}
+    assert rr.Runtime.cite_line(rt, item, 'src/a.py', 2)
+    assert not rr.Runtime.cite_line(rt, item, 'src/a.py', 3)
+    assert not rr.Runtime.cite_line(rt, item, 'src/b.py', 1)
+    assert not rr.Runtime.cite_line(rt, item, '../a.py', 1)
+    assert not rr.Runtime.cite_line(rt, item, os.path.join(tree, 'src', 'a.py'), 1)
+    assert not rr.Runtime.cite_line(rt, {'id': 's2'}, 'src/a.py', 1)
+
+
+def test_classify_transient_503_reset_and_403_rule():
+    model = route.MODELS['neon'][1]
+    for text in (
+        'HTTP 503',
+        'HTTP/1.1 504',
+        'status 502',
+        'error 504',
+        'code 503',
+        '502 error',
+        'service unavailable',
+        'bad gateway',
+        'gateway timeout',
+        'ECONNRESET',
+        'connection reset by peer',
+        'ETIMEDOUT',
+        'socket hang up',
+        'deadline exceeded',
+        'request timed out',
+        '403 overloaded',
+        'HTTP 403: rate limit',
+    ):
+        assert rr.classify(G, model, text).kind == 'transient', text
+    for permanent in ('403', 'HTTP 403 Forbidden', '503', 'failed at line 503', '502 items', 'error in test 504'):
+        err = rr.classify(G, model, permanent)
+        assert err.kind != 'transient' and err.kind == 'other', (permanent, err.kind)
+
+
+def test_classify_worker_kill_timeout_stays_other():
+    assert rr.classify(A, route.MODELS['opus'][1], 'timeout after 600 s').kind == 'other'
+    assert rr.classify(G, route.MODELS['neon'][1], 'timeout after 1800 s').kind == 'other'
+    assert rr.classify(F, 'gemini-2.5-flash', 'Error 429: too many requests').kind == 'quota'
+    assert rr.classify(F, 'gemini-2.5-flash', '429').kind == 'quota'
+
+
+def test_run_args_check_flag_and_config():
+    with tempfile.TemporaryDirectory(prefix='rr_check_') as tmp:
+        def build_eng(argv, route_cfg):
+            with open(os.path.join(tmp, 'config.json'), 'w') as fh:
+                json.dump({'route': route_cfg}, fh)
+            a = rr.run_args(argv)
+            with mock.patch.object(rr, 'HERE', tmp), \
+                    mock.patch.dict(os.environ, {'HARNESS_STATE_DIR': os.path.join(tmp, 'state')}):
+                rt = rr._real_runtime(root=tmp, check_cmd=a.get('check_cmd'))
+            rt.which = BINS.get
+            rt.codex_limit = lambda: None
+            rt.free_key = lambda: 'K'
+            rt.gemini_login = lambda: True
+            rt.providers_off = lambda: {}
+            rt.week_high = lambda: False
+            rt.balance = lambda: {'first': 'neon', 'neon_paused': False}
+            return a, rt.engine()
+
+        a, eng = build_eng(['fix', '--check', 'ruff check'], {})
+        assert a['check_cmd'] == 'ruff check' and eng.check_cmd == 'ruff check', (a, eng.check_cmd)
+        a, eng = build_eng(['fix'], {'check_cmd': 'mypy .', 'retry_budget': 4})
+        assert a.get('check_cmd') is None and eng.check_cmd == 'mypy .' and eng.retry_budget == 4
+        a, eng = build_eng(['fix', '--check', 'ruff check'], {'check_cmd': 'mypy .'})
+        assert eng.check_cmd == 'ruff check', eng.check_cmd
+        a, eng = build_eng(['fix'], {})
+        assert eng.check_cmd is None and eng.retry_budget == 6
+
+
+def test_drive_writes_events_jsonl_start_to_done():
+    root = repo()
+    state = tempfile.mkdtemp(prefix='rr_events_')
+    proc = Proc()
+    scripted(proc)
+    proc.replies['planner'] = plan_json(sl('s1', ['a.txt']))
+    rt = runtime(proc, root=root, state=state)
+    out = rr.drive(rt, 'fix a.txt')
+    assert out['status'] == 'done', out
+    ev_path = os.path.join(out['dir'], 'events.jsonl')
+    assert os.path.isfile(ev_path), ev_path
+    lines = [ln for ln in open(ev_path, encoding='utf-8').read().splitlines() if ln.strip()]
+    assert len(lines) >= 2, lines
+    recs = [json.loads(ln) for ln in lines]
+    for rec in recs:
+        assert isinstance(rec, dict) and rec.get('v') == 1 and isinstance(rec.get('seq'), int), rec
+    assert [r['seq'] for r in recs] == list(range(1, len(recs) + 1)), recs
+    assert recs[0]['type'] == 'start' and recs[-1]['type'] == 'done', recs
+    rlog = _read_jsonl(rt.log_path)
+    assert rlog[0]['event'] == 'run_start' and rlog[-1]['event'] == 'run_end', rlog
+
+
+def test_steer_cli_and_clear_on_discard_and_finish():
+    import contextlib
+    import io
+    import route_steer
+
+    tmp = tempfile.mkdtemp(prefix='rr_steer_cli_')
+    state = os.path.join(tmp, 'state', 'route')
+    run_dir = os.path.join(state, 'runs', 'run-steer-1')
+    os.makedirs(run_dir)
+    buf = io.StringIO()
+    with mock.patch.object(rr, 'HERE', tmp), contextlib.redirect_stdout(buf):
+        rc = rr.main(['steer', 'run-steer-1', 'keep existing API'])
+        rc_missing = rr.main(['steer', 'no-such-run', 'hi'])
+    assert rc == 0 and rc_missing == 2, (rc, rc_missing, buf.getvalue())
+    steer_file = os.path.join(run_dir, 'steer.jsonl')
+    assert os.path.isfile(steer_file)
+    assert 'keep existing API' in open(steer_file, encoding='utf-8').read()
+
+    assert rr.discard(state, ['run-steer-1', '--defect', 'bad', '--where', 'a.py:1', '--to-pass', 'fix']) is None
+    assert route_steer.take(run_dir) == [] and not os.path.exists(steer_file)
+
+    root = repo()
+    dstate = tempfile.mkdtemp(prefix='rr_steer_drive_')
+    proc = Proc()
+    scripted(proc)
+    proc.replies['planner'] = plan_json(sl('s1', ['a.txt']))
+    rt = runtime(proc, root=root, state=dstate)
+    drun_dir = os.path.join(dstate, 'runs', rt.run_id)
+    os.makedirs(drun_dir, exist_ok=True)
+    ok, _ = route_steer.add(drun_dir, 'use small edit')
+    assert ok
+    orig_worker = proc.replies['worker']
+
+    def worker_and_requeue(payload, cwd):
+        route_steer.add(drun_dir, 'leftover pending steer')
+        return orig_worker(payload, cwd)
+
+    proc.replies['worker'] = worker_and_requeue
+    out = rr.drive(rt, 'fix a.txt')
+    assert out['status'] == 'done', out
+    assert proc.of('worker')[0]['payload'].get('owner_steer') == ['use small edit'], proc.of('worker')[0]['payload']
+    assert route_steer.take(out['dir']) == [] and not os.path.exists(os.path.join(out['dir'], 'steer.jsonl'))
+
+    proc_err = Proc()
+
+    def crash_router(payload, cwd):
+        raise ValueError('boom')
+
+    proc_err.replies['router'] = crash_router
+    rt_err = runtime(proc_err, root=root, state=dstate)
+    rt_err.run_id = rt.run_id + '-err'
+    err_dir = os.path.join(dstate, 'runs', rt_err.run_id)
+    os.makedirs(err_dir, exist_ok=True)
+    ok, _ = route_steer.add(err_dir, 'pending before error')
+    assert ok
+    out_err = rr.drive(rt_err, 'fix a.txt')
+    assert out_err['status'] == 'crashed', out_err
+    assert route_steer.take(out_err['dir']) == [] and not os.path.exists(os.path.join(out_err['dir'], 'steer.jsonl'))
+
+
+def _guard_says(root, tool, inp, cwd=None):
+    import shlex
+    cmd = rr.tree_guard(root)
+    p = subprocess.run(cmd, shell=True, input=json.dumps({'tool_name': tool, 'tool_input': inp, 'cwd': cwd or root}),
+                       capture_output=True, text=True)
+    out = p.stdout.strip()
+    return 'allow' if not out else json.loads(out)['hookSpecificOutput']['permissionDecision']
+
+
+def test_a_claude_writer_may_move_and_delete_files_in_its_worktree_only():
+    # bug 20261210-162648: the writer had Read/Glob/Write only, so a git mv / rm slice could never pass
+    assert 'Bash' in rr.EDIT_TOOLS.split(',') and 'Bash' in rr._EDIT_TOOLS
+    assert 'git mv' in rr.INSTRUCTIONS['worker'] and 'deletions and renames are part of the diff' in rr.INSTRUCTIONS['worker']
+    root = tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, 'a'))
+    for cmd in ('git mv a/x.txt b/x.txt', 'git rm -r -q a', 'rm -rf a', 'mv a/x.txt b/', 'mkdir -p b/c', 'rmdir a',
+                'git mv vendor/* third_party/'):
+        assert _guard_says(root, 'Bash', {'command': cmd}) == 'allow', cmd
+    for cmd in ('rm -rf ..', 'rm -rf .', 'rm -rf /tmp/x', 'git mv a/x ../x', 'rm a; rm b', 'cat a.txt', 'git status',
+                'git -C / rm x', 'rm $HOME/x', 'rm `pwd`', 'mv a > b', 'rm -rf .git', 'rm ~/x', 'python3 -c 1', '',
+                'git commit -m x', 'rm -rf', 'mv a/x\nrm b'):
+        assert _guard_says(root, 'Bash', {'command': cmd}) == 'deny', cmd
+    assert _guard_says(root, 'Write', {'file_path': os.path.join(root, 'b.txt')}) == 'allow'
+    assert _guard_says(root, 'Write', {'file_path': '/tmp/outside.txt'}) == 'deny'
+    shutil.rmtree(root)
+
+
+def test_a_claude_writer_may_copy_files_into_its_worktree_only():
+    # bug 20261211-005206: no cp, so ~30 upstream files could not be vendored byte for byte
+    assert 'cp SRC... DEST' in rr.INSTRUCTIONS['worker']
+    root = tempfile.mkdtemp()
+    src = tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, 'a'))
+    for cmd in ('cp %s/Include/x.h a/' % src, 'cp -r %s/Source a/src' % src, 'cp -a %s/Include/*.h %s/y.cpp a/' % (src, src),
+                'cp a/x.txt a/y.txt', 'cp --preserve=mode %s/z a/z' % src, 'cp -rp %s a/vendor' % src):
+        assert _guard_says(root, 'Bash', {'command': cmd}) == 'allow', cmd
+    for cmd in ('cp a/x.txt /tmp/x', 'cp a/x.txt ..', 'cp %s/x' % src, 'cp %s/.env a/' % src, 'cp /home/u/.ssh/id a/',
+                'cp -s %s/x a/x' % src, 'cp -l %s/x a/x' % src, 'cp -t a %s/x' % src, 'cp --link %s/x a/' % src,
+                'cp %s/.git/config a/' % src, 'cp a/x .git/hooks/pre-commit', 'cp a/x .', 'cp %s/x a/; rm b' % src,
+                'cp $HOME/x a/', 'cp ~/x a/'):
+        assert _guard_says(root, 'Bash', {'command': cmd}) == 'deny', cmd
+    shutil.rmtree(root)
+    shutil.rmtree(src)
+
+
+def test_a_rename_in_the_worktree_lists_both_paths_and_the_patch_carries_it():
+    rt = runtime(Proc())
+    root = rt.root
+    rt.head = sh(root, 'git', 'rev-parse', 'HEAD').strip()
+    tree = rt._fresh_tree('s1')
+    try:
+        os.makedirs(os.path.join(tree, 'lib'))
+        sh(tree, 'git', 'mv', 'src/m.py', 'lib/m.py')
+        sh(tree, 'git', 'rm', '-q', 'a.txt')
+        change = rt.diff({'id': 's1'})
+        assert sorted(change['files']) == ['a.txt', 'lib/m.py', 'src/m.py'], change['files']
+        assert 'rename from src/m.py' in change['text'] and 'deleted file' in change['text'], change['text']
+    finally:
+        rt._drop('s1')
+    shutil.rmtree(root)
+
+
+def test_contract_starting_with_dash_is_not_an_option():
+    """bug 20261218-112507-DeviceHostLab: '- **s1** ...' printed only the usage; an option-like first word says why."""
+    from unittest import mock
+    import freeze
+    a = rr.run_args(['- **s1** (edit) fix it', '--test', 'true'])
+    assert a['task'] == '- **s1** (edit) fix it' and a['test_cmd'] == 'true', a
+    with mock.patch.object(freeze, 'guard'):
+        try:
+            rr.main(['run', '--test', 'true'])
+        except SystemExit as e:
+            assert 'taken as an option' in str(e) and '--test' in str(e), e
+        else:
+            raise AssertionError('no error for an option-like first argument')
+        with mock.patch.object(rr, 'run_args', side_effect=RuntimeError('parsed')):
+            try:
+                rr.main(['run', '- foo', '--test', 'true'])
+            except RuntimeError as e:
+                assert str(e) == 'parsed', e
+            else:
+                raise AssertionError("'- foo' was not parsed as the contract")
+
+
+def test_old_cap_stop_row_without_flag_is_read_as_cap_stop():
+    # bug 20261219-121734-AnonGit: rows written before 1.0.445 carry only the reason text
+    import route as _r
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'tried.jsonl')
+        item = {'goal': 'g', 'files': ['a.txt']}
+        with open(path, 'w') as fh:
+            for reason in ('Claude cap stop: Claude token cap: 1 used', 'declined at the token pause: x', 'tests failed'):
+                fh.write(json.dumps({'run': 'r1', 'attempt': 1, 'writer': 'opus', 'reason': reason, 'goal_sha': _r.sonnet_keys(item)[0]}) + '\n')
+        rows = _r.tried_load(path, item, exclude_run='r2')
+        flags = {r['reason'][:6]: bool(r.get('cap_stop')) for r in rows}
+        assert flags == {'Claude': True, 'declin': True, 'tests ': False}, flags
+
+
+def test_fault_prompt_blames_worker_fixture():
+    # bug 20261222-130504: a failure caused by the worker's own test fixture is a model fault
+    import route_run as rr
+    text = rr.INSTRUCTIONS['fault']
+    assert 'fixture the worker itself wrote' in text and 'answer model' in text, text[:200]
+
+
+def test_repo_path_leaves_out_frames_outside_the_repo():
+    # T-0233: a stdlib traceback frame is no repo file
+    rt = types.SimpleNamespace(root='/r', worktree_dir='/cache/wt')
+    got = [rr.Runtime.repo_path(rt, p) for p in
+           ('tests/t.py', '/r/a.py', '/cache/wt/run-s1-1/a.py', '/usr/lib/python3.14/unittest/loader.py')]
+    assert got == [True, True, True, False], got
+
+
+
 if __name__ == '__main__':
     tests =[(n, f) for n, f in sorted(globals().items()) if n.startswith('test_') and callable(f)]
     failed = 0
@@ -3817,4 +5835,35 @@ if __name__ == '__main__':
     print('route_run tests: %d passed, %d failed' % (len(tests) - failed, failed))
     sys.exit(1 if failed else 0)
 
+
+def test_missing_test_check_finds_a_js_registration():
+    # bug CP722: "check('test_x', ...)" in an .mjs file was never searched, so the existence check missed it
+    import subprocess, tempfile, pathlib
+    src = pathlib.Path(rr.__file__).read_text()
+    assert "'*.js' '*.mjs'" in src
+    with tempfile.TemporaryDirectory() as d:
+        run = lambda *a: subprocess.run(a, cwd=d, capture_output=True, text=True)
+        run('git', 'init', '-q')
+        pathlib.Path(d, 't.mjs').write_text("await check('test_a',async()=>{});\n  test(\"test_b\", () => {});\n// test_c\n")
+        run('git', 'add', 't.mjs')
+        for name, want in (('test_a', 0), ('test_b', 0), ('test_c', 1)):
+            pat = '^[[:space:]]*(await[[:space:]]+)?(check|test|it)[[:space:]]*[(][[:space:]]*.%s.[[:space:]]*,' % name
+            got = run('git', 'grep', '-q', '-E', pat, '--', '*.mjs').returncode
+            assert got == want, (name, got)
+
+
+def test_missing_test_check_finds_a_bash_test_function():
+    # bug 20261219-112125-AnonGit: 'name() {' in tests/*.sh was never searched, so every bash slice was refused
+    import subprocess, tempfile, pathlib
+    src = pathlib.Path(rr.__file__).read_text()
+    assert "'*.sh' '*.bash'" in src and "[[:space:]]*[(][[:space:]]*[)]" in src
+    with tempfile.TemporaryDirectory() as d:
+        run = lambda *a: subprocess.run(a, cwd=d, capture_output=True, text=True)
+        run('git', 'init', '-q')
+        pathlib.Path(d, 't.sh').write_text('#!/bin/bash\ntest_default_is_dry_run() {\n  true\n}\ntest_two ()\n{\n  :\n}\n')
+        run('git', 'add', 't.sh')
+        for name, want in (('test_default_is_dry_run', 0), ('test_two', 0), ('test_absent', 1)):
+            pat = '^[[:space:]]*%s[[:space:]]*[(][[:space:]]*[)]' % name
+            got = run('git', 'grep', '-q', '-E', pat, '--', '*.sh', '*.bash', '*.zsh', '*.ksh').returncode
+            assert got == want, (name, got)
 

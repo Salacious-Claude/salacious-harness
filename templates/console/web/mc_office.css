@@ -1,0 +1,28 @@
+/* mc_office: canvas and tooltip of the Office view, on console.css tokens only. */
+
+/* The tooltip is positioned against this box, and the canvas takes its size
+   from it, so it must be able to shrink and must have no padding. */
+.officeview {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Same values as office_view.js sets inline; it also sets the height. */
+.office-canvas {
+  display: block;
+  width: 100%;
+}
+
+/* office_view.js sets position, visibility and white-space inline. */
+.office-tooltip {
+  z-index: 1;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--bg-3) 92%, transparent);
+  box-shadow: 0 8px 24px var(--bg-0);
+  color: var(--ink-primary);
+  font-family: var(--mono);
+  font-size: 12px;
+}

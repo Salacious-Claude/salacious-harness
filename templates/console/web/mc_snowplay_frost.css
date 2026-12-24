@@ -1,0 +1,83 @@
+/* Frosted glass on Mission Control panes: ice at the rim, flakes that land and melt. */
+
+.mc-frost-layer {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+html.mc-snow .mc-frost-layer { display: block; }
+
+/* console.css leaves the pane static; the layer needs it as its containing block. */
+html.mc-snow .pane { position: relative; }
+
+.mc-frost-edge {
+  position: absolute;
+  inset: 0;
+  opacity: .05;
+  animation: mc-frost-edge 120s steps(12, end) var(--mc-frost-edge-delay, 0s) infinite;
+}
+
+.mc-frost-layer svg { display: block; }
+
+.mc-frost-flake {
+  position: absolute;
+  top: var(--mc-frost-y, 20%);
+  left: var(--mc-frost-x, 20%);
+  width: var(--mc-frost-size, 20px);
+  height: var(--mc-frost-size, 20px);
+}
+
+/* On the art, not on .mc-frost-flake: the drop inside it must outlast the fade. */
+.mc-frost-flake > svg {
+  opacity: 0;
+  animation: mc-frost-hit 48s steps(6, end) var(--mc-frost-delay, 0s) infinite;
+}
+
+.mc-frost-drop {
+  position: absolute;
+  top: 45%;
+  left: 32%;
+  width: 36%;
+  height: 50%;
+  opacity: 0;
+  animation: mc-frost-melt 48s steps(8, end) var(--mc-frost-delay, 0s) infinite;
+}
+
+/* Faint for most of the cycle, then the ice thickens a little and clears. */
+@keyframes mc-frost-edge {
+  0% { opacity: .05; }
+  55% { opacity: .05; }
+  70% { opacity: .2; }
+  80% { opacity: .2; }
+  95% { opacity: .05; }
+  100% { opacity: .05; }
+}
+
+/* Lands within half a second, sits for five, fades over three; then the glass is clear. */
+@keyframes mc-frost-hit {
+  0% { opacity: 0; transform: scale(1.4); }
+  1% { opacity: .34; transform: scale(1); }
+  12% { opacity: .34; transform: scale(1); }
+  18% { opacity: 0; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1); }
+}
+
+/* Starts at the 12% where the flake begins to fade. */
+@keyframes mc-frost-melt {
+  0% { opacity: 0; transform: translateY(0); }
+  12% { opacity: 0; transform: translateY(0); }
+  16% { opacity: .32; transform: translateY(2px); }
+  20% { opacity: .28; transform: translateY(8px); }
+  26% { opacity: 0; transform: translateY(18px); }
+  100% { opacity: 0; transform: translateY(18px); }
+}
+
+/* html.mc-snow makes the first selector outrank the animation rules above. */
+@media (prefers-reduced-motion: reduce) {
+  html.mc-snow .mc-frost-layer * { animation: none; }
+  .mc-frost-flake { display: none; }
+}

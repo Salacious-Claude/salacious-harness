@@ -33,6 +33,8 @@ import sys
 import time
 from datetime import datetime
 
+import session_api
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -484,7 +486,12 @@ COMPACT_REQ = os.path.join(STATE, 'compact_request')
 COMPACT_CONTINUE = os.path.join(STATE, 'compact_continue')
 DEFERRED = os.path.join(STATE, 'continue_deferred')   # pid, epoch: a continue prompt waits for a Codex reset
 PENDING = os.path.join(STATE, 'compact_pending')     # "<pid> <pane> <epoch> <what>" while a helper waits
+TYPED = os.path.join(STATE, 'compact_typed')       # "<epoch>" once that helper has typed (it then confirms)
 COMPACT_DONE = os.path.join(STATE, 'compact_done')    # epoch of the last SessionStart after a compaction
+# Bug 1.0.388 (owner 2026-12-14: "a compaction is not going on"): typed as '/compact' and Enter, Claude Code's slash
+# menu ran its highlighted entry, /anthropic-skills:computer-use, in place of /compact. The trailing space ends the
+# command name, so the menu closes and Enter runs /compact itself.
+COMPACT_KEYS = '/compact '
 CONTINUE_SENT = os.path.join(STATE, 'continue_sent')  # epoch of the last continue prompt typed
 COMPACT_QUEUED = os.path.join(STATE, 'compact_queued')  # epoch the Stop hook last started a /compact helper
 OVER_SEEN = os.path.join(STATE, 'over_ceiling_seen')  # last CP header the over-ceiling stop block was given for
@@ -497,6 +504,13 @@ def pending_file(what):
     you just skipped a compact..."): one shared file was removed by whichever helper ended first, so a newer
     /compact helper could not find and stop an older one, /compact ran twice and a false continue prompt followed."""
     return PENDING + '.' + (re.sub(r'[^a-z]+', '_', what.lower()).strip('_') or 'helper')
+
+
+def typed_file(what):
+    """'<epoch>' once a helper has typed its text and only checks that Claude Code took it. Bug 1.0.352 (DEMO
+    20261206-231546): the prompt hook still said the continue helper 'is still waiting to type ... when a turn
+    ends' 5 s after it had typed, so the session reported that /compact was never typed (it was, 23:14:56)."""
+    return pending_file(what).replace(PENDING, TYPED, 1)
 
 
 def open_text(path):
@@ -519,6 +533,10 @@ def write_epoch(path):
         open(path, 'w').write('%.3f\n' % __import__('time').time())
     except OSError:
         pass
+# bug 20261211-055436-VoiceCloner: the prompt hook writes this when the owner's own prompt is /park; only then is
+# ./hx park --owner an owner park (one use). A model that runs --owner on its own gets a model park.
+OWNER_PARK = os.path.join(STATE, 'owner_park_prompt')
+OWNER_PARK_MAX_S = 6 * 3600
 PARKED = os.path.join(STATE, 'parked')               # "<wake epoch or 0>": ./hx park, no work until then
 NOTES_SAID = os.path.join(STATE, 'notes_said.json')  # {key: [signature, epoch]}: notes already shown, cleared at SessionStart
 
@@ -568,11 +586,72 @@ def pending_note():
             continue
     else:
         return ''
+    try:
+        typed = int(open(typed_file(what.strip())).read().split()[0])
+        return ('self-compaction helper (pid %s) typed %s into pane %s at %s and is checking that Claude Code '
+                'took it' % (pid, what.strip(), pane, datetime.fromtimestamp(typed).strftime('%H:%M:%S')))
+    except (OSError, ValueError, IndexError):
+        pass
     return ('self-compaction helper (pid %s) is still waiting to type %s into pane %s (since %s); it types '
             'when a turn ends with an empty input line' % (pid, what.strip(), pane,
                                                            datetime.fromtimestamp(int(ts)).strftime('%H:%M:%S')))
 CONTINUE_PROMPT = ('Self-compaction finished. Continue from the injected checkpoint: '
                    'carry out its Next step now; do not wait for the owner.')
+
+
+def _ticket_event(project, session_id, etype, data):
+    try:
+        import tickets
+        ticket = tickets.get_current_ticket(project) or ''
+        tickets.event(type=etype, ticket=ticket, data=data, project=project, session=session_id)
+    except Exception:
+        pass
+
+
+def _prompt_source(prompt):
+    if not isinstance(prompt, str):
+        prompt = ''
+    if (prompt in (CONTINUE_PROMPT, '/compact', COMPACT_KEYS)
+            or prompt.startswith(('ROUTE DONE:', 'ROUTE PAUSED:', 'STALL:', '<task-notification>'))):
+        return 'harness'
+    return 'owner'
+
+
+def log_owner_message(project, session_id, prompt, is_subagent=False):
+    try:
+        if not is_subagent:
+            _ticket_event(project, session_id, 'owner_message', {'text': prompt, 'source': _prompt_source(prompt)})
+    except Exception:
+        pass
+
+
+def log_ask_event(project, session_id, tool_input, tool_response):
+    try:
+        inp = tool_input if isinstance(tool_input, dict) else {}
+        response = tool_response if isinstance(tool_response, dict) else {}
+        questions = inp.get('questions')
+        if isinstance(questions, list) and questions and all(isinstance(q, dict) for q in questions):
+            header = questions[0].get('header')
+            question = questions[0].get('question')
+        else:
+            header = inp.get('header', response.get('header'))
+            question = inp.get('question', response.get('question'))
+        header = header if isinstance(header, str) else ''
+        question = question if isinstance(question, str) else ''
+
+        answer = tool_response if isinstance(tool_response, str) else response.get('answer')
+        if not isinstance(answer, str):
+            answers = response.get('answers')
+            if isinstance(answers, dict):
+                answer = answers[question] if question in answers else next(iter(answers.values()), '')
+            elif isinstance(answers, list) and answers:
+                answer = answers[0]
+        answer = answer if isinstance(answer, str) else ''
+
+        etype = 'fallback_ask' if header == 'Fallback' else 'decision'
+        _ticket_event(project, session_id, etype, {'header': header, 'question': question, 'answer': answer})
+    except Exception:
+        pass
 
 
 def set_turn(state):
@@ -807,9 +886,7 @@ def input_empty(screen):
 
 
 def pane_screen(pane):
-    import subprocess
-    return subprocess.run(['tmux', 'capture-pane', '-p', '-e', '-t', pane], capture_output=True, text=True,
-                          timeout=5).stdout
+    return session_api.capture(pane, lines=None, escapes=True)
 
 
 def clog(text):
@@ -822,22 +899,163 @@ def clog(text):
         pass
 
 
+NUDGE_LOG = os.path.join(STATE, 'nudges.log')       # one JSON line per prompt a helper typed or dropped
+ROUTE_DONE_TYPED = os.path.join(STATE, 'route_done_typed')
+ROUTE_DONE_QUEUE = os.path.join(STATE, 'route_done_queue')   # one JSON file per ROUTE DONE prompt not yet typed
+
+
+def nudge_log(what, result, pane='', why=''):
+    """Record a nudge (Acme 201939 (d): stalls and the prompts that ended them show in ./hx status)."""
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(NUDGE_LOG, 'a') as f:
+            f.write(json.dumps({'at': datetime.now().isoformat(timespec='seconds'), 'what': what,
+                                'result': result, 'pane': pane, 'why': why}) + '\n')
+    except OSError:
+        pass
+
+
+def nudge_lines(n=3):
+    """The last n nudges as status lines, newest last; [] when none."""
+    try:
+        rows = open(NUDGE_LOG).read().splitlines()[-n:]
+    except OSError:
+        return []
+    out = []
+    for row in rows:
+        try:
+            r = json.loads(row)
+        except ValueError:
+            continue
+        out.append('%s %s: %s%s' % (r.get('at'), r.get('what'), r.get('result'),
+                                    (' (%s)' % r['why']) if r.get('why') else ''))
+    return out
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _run_applied(report):
+    """True when the run's report.json says ./hx route applied (or --apply) already marked it applied."""
+    try:
+        with open(report) as fh:
+            return bool(json.load(fh).get('applied'))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def _queued_route_done():
+    """The ROUTE DONE prompts still waiting, oldest first: [(path, entry)]. Unreadable entries are skipped."""
+    out = []
+    try:
+        names = sorted(os.listdir(ROUTE_DONE_QUEUE))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(ROUTE_DONE_QUEUE, name)
+        try:
+            with open(path) as fh:
+                entry = json.load(fh)
+            out.append((os.path.getmtime(path), path, entry))
+        except (OSError, ValueError):
+            continue
+    return [(p, e) for _, p, e in sorted(out, key=lambda x: x[0])]
+
+
+def _route_done_batch():
+    """Every queued ROUTE DONE prompt whose run is not applied yet, in one prompt; the entries are removed, so
+    the helpers that queued them drop theirs (20261210-102912: three runs, three late turns)."""
+    texts = []
+    for path, entry in _queued_route_done():
+        if not _run_applied(entry.get('report') or ''):
+            texts.append(entry.get('text') or '')
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    texts = [t for t in texts if t]
+    if len(texts) > 1:
+        return '%d detached route runs ended. %s' % (len(texts), ' || '.join(texts))
+    return texts[0] if texts else ''
+
+
+def route_done(pane, text, what, finished, report=''):
+    """Type a detached route run's ROUTE DONE prompt (Acme 2026-12-04 201939: a nohup run ended with no
+    waiter armed and the session sat idle until the owner asked why). It waits for the turn running when the run
+    ended (if any) to end, then HARNESS_ROUTE_DONE_GRACE s (90) for a waiter's re-invocation. Any turn after
+    that point means a waiter or the owner already woke the session: dropped, unless that turn was another
+    ROUTE DONE prompt (then this run's still needs saying). 20261210-102912: a run already marked
+    applied in its report.json is dropped, and all queued prompts go out together as one prompt, typed by the
+    first helper whose turn comes; the others find their queue entry gone and drop theirs."""
+    import time
+    grace = int(os.environ.get('HARNESS_ROUTE_DONE_GRACE', 90))
+    cap = time.time() + int(os.environ.get('HARNESS_HELPER_MAX', 21600))
+    mine = os.path.join(ROUTE_DONE_QUEUE, '%.6f-%d.json' % (time.time(), os.getpid()))
+    try:
+        os.makedirs(ROUTE_DONE_QUEUE, exist_ok=True)
+        with open(mine, 'w') as fh:
+            json.dump({'text': text, 'what': what, 'report': report}, fh)
+    except OSError:
+        mine = ''
+
+    def unqueue():
+        try:
+            if mine:
+                os.remove(mine)
+        except OSError:
+            pass
+    while not turn_idle():
+        if time.time() > cap:
+            unqueue()
+            nudge_log(what, 'gave up', pane, 'the turn never ended')
+            return 0
+        time.sleep(2)
+    ref = _mtime(TURN_STATE)
+    time.sleep(max(0.0, max(finished, ref) + grace - time.time()))
+
+    def stale():
+        if mine and not os.path.exists(mine):
+            return 'sent with another ROUTE DONE prompt'
+        if report and _run_applied(report):
+            return 'the run is already marked applied'
+        if os.path.exists(PARKED):
+            return 'the session is parked (the run summary is in the run folder)'
+        if _mtime(TURN_STATE) > ref + 0.5 and _mtime(ROUTE_DONE_TYPED) <= ref:
+            return 'a turn ran after the run ended (a waiter or the owner woke the session)'
+        return None
+
+    def batch():
+        return (_route_done_batch() or text) if mine else text
+    batch._at_type = True
+    r = note_when_idle(pane, batch, what, wait=1800, stale=stale)
+    why = (stale() or '') if r is None else ''
+    unqueue()
+    if r:
+        try:
+            open(ROUTE_DONE_TYPED, 'w').write('%d\n' % time.time())
+        except OSError:
+            pass
+    nudge_log(what, {True: 'typed', None: 'dropped'}.get(r, 'not typed'), pane, why)
+    return 0
+
+
 def pane_real(pane):
     """True only for a live tmux pane id (%<digits> that tmux knows): a test or made-up pane never
     reaches tmux (./hx verify once put a give-up banner on the owner's screen). HARNESS_NO_TMUX=1: never."""
-    import subprocess
     if os.environ.get('HARNESS_NO_TMUX') or not re.match(r'^%\d+$', pane or ''):
         return False
     try:
-        return subprocess.run(['tmux', 'display', '-p', '-t', pane, '#{pane_id}'], capture_output=True,
-                              text=True, timeout=5).stdout.strip() == pane
+        return session_api.display(pane, '#{pane_id}').strip() == pane
     except Exception:
         return False
 
 
 def give_up(pane, what, why):
     """Say it loudly: in compact.log, on the owner's tmux status line, and to the session on its next prompt."""
-    import subprocess
     msg = 'harness: %s not typed into pane %s (%s)' % (what, pane, why)
     stamp = datetime.now().isoformat(timespec='seconds')
     clog('gave up: ' + msg)
@@ -848,8 +1066,7 @@ def give_up(pane, what, why):
     if not pane_real(pane):
         return
     try:
-        subprocess.run(['tmux', 'display-message', '-t', pane, '-d', '15000', msg + '; type it yourself'],
-                       timeout=5)
+        session_api.notify(pane, msg + '; type it yourself', ms=15000)
     except Exception:
         pass
 
@@ -889,9 +1106,11 @@ def helper_writing(timeout=10.0):
 
 def _typo_keys(pane, *keys, literal=False):
     """tmux send-keys into the pane; -l (literal text) only when literal is True."""
-    cmd = ['tmux', 'send-keys', '-t', pane] + (['-l'] if literal else []) + list(keys)
     with helper_writing():
-        subprocess.run(cmd, timeout=5)
+        if literal:
+            session_api.send(pane, ''.join(keys), submit=False, how='type')
+        else:
+            session_api.keys(pane, *keys)
 
 
 def _typo_sleep(s):
@@ -986,13 +1205,90 @@ def type_when_idle(pane, text, what, wait=None, confirm=False, stale=None):
     except OSError:
         pass
     try:
+        os.remove(typed_file(what))
+    except OSError:
+        pass
+    try:
         return _type_loop(pane, text, what, end, wait, why, confirm, stale)
     finally:
+        try:
+            os.remove(typed_file(what))
+        except OSError:
+            pass
         try:
             if open(mine).read().split()[0] == str(os.getpid()):   # a newer helper owns it otherwise
                 os.remove(mine)
         except (OSError, IndexError):
             pass
+
+
+def _queue_pending_note(what, body):
+    """Append '[what] body' to state/pending.md and return (note, wake_line). Raises on failure."""
+    note = '[%s] %s' % (what, body)
+    ann = _announce_mod()
+    if ann.append_pending(ROOT, note) is False:
+        raise OSError('append_pending failed')
+    n = max(1, len(ann.take_pending(ROOT).splitlines()))
+    return note, ('hx: 1 note pending' if n == 1 else 'hx: %d notes pending' % n)
+
+
+def note_when_idle(pane, text, what, wait=None, stale=None):
+    """Queue '[what] text' in state/pending.md and type only a short wake line once the pane is idle: the Stop or
+    prompt hook delivers the note, so the owner's input box never shows it. text may be a string or a callable
+    batch. Returns what type_when_idle returns; None when stale() named a reason or the session is quiet (nothing
+    new queued, nothing typed). A failed append types the full text instead."""
+    if getattr(text, '_at_type', False):
+        why = stale() if stale else None
+        if not why and _quiet_session(pane):
+            why = 'the session is quiet'
+        if why:
+            clog('%s dropped, not queued: %s' % (what, why))
+            return None
+        queued = []
+
+        def stale_late():
+            dropped = stale() if stale else None
+            if dropped:
+                return dropped
+            if _quiet_session(pane):
+                return 'the session is quiet'
+            if queued and '] ' + queued[0] + '\n' not in _announce_mod().take_pending(ROOT):
+                return 'the note was already delivered'
+            return None
+
+        def deliver():
+            body = text()
+            try:
+                note, wake = _queue_pending_note(what, body)
+                queued.append(note)
+                return wake
+            except Exception as ex:
+                clog('%s not queued in pending.md, typing it in full: %s' % (what, ex))
+                return body
+        return type_when_idle(pane, deliver, what, wait=wait, stale=stale_late)
+    body = text() if callable(text) else text
+    why = stale() if stale else None
+    if not why and _quiet_session(pane):
+        why = 'the session is quiet'
+    if why:
+        clog('%s dropped, not queued: %s' % (what, why))
+        return None
+    try:
+        note, wake = _queue_pending_note(what, body)
+    except Exception as ex:
+        clog('%s not queued in pending.md, typing it in full: %s' % (what, ex))
+        return type_when_idle(pane, body, what, wait=wait, stale=stale)
+
+    def stale2():
+        dropped = stale() if stale else None
+        if dropped:
+            return dropped
+        if _quiet_session(pane):
+            return 'the session is quiet'
+        if '] ' + note + '\n' not in _announce_mod().take_pending(ROOT):
+            return 'the note was already delivered'
+        return None
+    return type_when_idle(pane, wake, what, wait=wait, stale=stale2)
 
 
 def stop_older_helper(what):
@@ -1013,7 +1309,6 @@ def _type_loop(pane, text, what, end, wait, why, confirm=False, stale=None):
     """A running turn or a draft on the input line means someone is at work and the line frees up when they
     finish: the deadline then moves on, up to HARNESS_HELPER_MAX (6 h). Bug 1.0.25: the helper gave up after
     180 s on the owner's draft and typed nothing (owner: "why didnt you idle compact?")."""
-    import subprocess
     import time
     if not pane_real(pane):
         give_up(pane, what, 'not a live tmux pane')
@@ -1045,8 +1340,9 @@ def _type_loop(pane, text, what, end, wait, why, confirm=False, stale=None):
             if not e:
                 # The same "draft" for HARNESS_DRAFT_STALE s (30 min) gives up: after a Claude Code update an
                 # empty line drawn differently reads as a draft and would hold the helper 6 h (1.0.26).
-                seen, stale = draft_stale(seen, draft, time.time(), stale_after)
-                if stale:
+                # bug 1.0.274: this was `seen, stale = ...`, which overwrote the stale() callback after any draft
+                seen, draft_old = draft_stale(seen, draft, time.time(), stale_after)
+                if draft_old:
                     why = ('the same draft stayed on the input line for %d s (read: %r); if the line is empty, '
                            'a Claude Code update draws it differently' % (stale_after, draft[:60]))
                     break
@@ -1068,15 +1364,25 @@ def _type_loop(pane, text, what, end, wait, why, confirm=False, stale=None):
             if dropped:
                 clog('%s dropped, not typed: %s' % (what, dropped))
                 return None
+            if callable(text):            # route_done: the batch is read only now, at the moment of typing
+                text = text()
             since = time.time()
             with helper_writing():
-                subprocess.run(['tmux', 'send-keys', '-t', pane, '-l', text], timeout=5)
+                session_api.send(pane, text, submit=False, how='type')
                 time.sleep(0.5)  # paste settling is part of this single typing transaction
-                subprocess.run(['tmux', 'send-keys', '-t', pane, 'Enter'], timeout=5)
+                session_api.keys(pane, 'Enter')
             clog('sent %s to %s' % (what, pane))
+            try:
+                open(typed_file(what), 'w').write('%d\n' % int(since))
+            except OSError:
+                pass
             if not confirm or prompt_taken(pane, text, what, since):
                 return True
             tries += 1
+            try:
+                os.remove(typed_file(what))      # dropped: it waits to type again
+            except OSError:
+                pass
             if tries >= 3:
                 why = 'Claude Code dropped the %s %d times' % (what, tries)
                 break
@@ -1116,7 +1422,7 @@ def prompt_taken(pane, text, what, since, wait=None):
         else:
             return True
         e, draft = input_draft(pane_screen(pane))
-        if e is False and text[:24] in draft and attempt == 1:
+        if e is False and text.strip()[:24] in draft and attempt == 1:
             clog('%s still on the input line of %s after %d s: pressing Enter again' % (what, pane, wait))
             _typo_keys(pane, 'Enter')
             continue
@@ -1221,7 +1527,7 @@ def send_compact(pane, wait='', restart=''):
         return None
     for attempt in (1, 2, 3):
         typed_at = time.time()
-        r = type_when_idle(pane, '/compact', '/compact', confirm=True, stale=stale)
+        r = type_when_idle(pane, COMPACT_KEYS, '/compact', confirm=True, stale=stale)
         if r is None:
             return 0
         if not r:
@@ -1230,11 +1536,36 @@ def send_compact(pane, wait='', restart=''):
         if not restart:
             open(COMPACT_CONTINUE, 'w').write(('%s %d %s' % (pane, int(time.time()), wait)).strip() + '\n')
         end = time.time() + int(os.environ.get('HARNESS_COMPACT_DONE_WAIT', 600))
+        # Bug 1.0.388: an idle turn alone was taken as the finished compaction, so a command Claude Code ran in
+        # its place was logged "confirmed finished". Finished = SessionStart wrote COMPACT_DONE after the typing.
+        # It writes TURN_STATE idle just before COMPACT_DONE, so idle without it is waited for NOTRUN_WAIT s.
+        notrun_wait = int(os.environ.get('HARNESS_COMPACT_NOTRUN_WAIT', 30))
+        idle_since = None
         while True:                       # checked at least once, even with a 0 s wait
-            if turn_idle():
+            idle = turn_idle()
+            if idle and read_epoch(COMPACT_DONE) < int(typed_at):
+                idle_since = idle_since or time.time()
+                if time.time() - idle_since >= notrun_wait:
+                    clog('compaction of %s did not run: the turn ended idle with no compaction after the typing '
+                         '(Claude Code ran another command?)' % pane)
+                    break
+                time.sleep(2)
+                continue
+            idle_since = None
+            if idle:
                 clog('compaction of %s confirmed finished' % pane)
                 if restart:
                     r = json.loads(restart)
+                    # Bug 1.0.255: /exit 3 s after the compaction, before Claude Code had written
+                    # the compaction to the transcript; `--resume` then loaded the full pre-compaction history.
+                    # Restart only once the transcript holds this compaction's boundary; otherwise send the
+                    # continue prompt and leave the restart to the idle watcher (idle_restart_safe checks again).
+                    transcript = restart_transcript(r['command'])
+                    if not wait_compaction_saved(transcript, typed_at):
+                        clog('compaction of %s not saved in the transcript within %s s: no restart now; continue '
+                             'prompt instead, the Claude Code %s restart waits for an idle session' % (
+                                 pane, os.environ.get('HARNESS_BOUNDARY_WAIT', 60), r['version']))
+                        return send_continue(pane)
                     clog('Claude Code %s installed, %s running: restarting %s on it' % (
                         r['version'], r.get('running', '?'), pane))
                     return send_restart(pane, r['pid'], r['command'], r['version'], auto=True)
@@ -1246,8 +1577,11 @@ def send_compact(pane, wait='', restart=''):
                     give_up(pane, '/compact', 'the compaction started but did not finish')
                     return 1
             time.sleep(2)
-        clog('compaction of %s did not finish within %d s (try %d): typing /compact again'
-             % (pane, int(os.environ.get('HARNESS_COMPACT_DONE_WAIT', 600)), attempt))
+        try:
+            os.remove(COMPACT_CONTINUE)   # no compaction ran: a later one must not send this continue prompt
+        except OSError:
+            pass
+        clog('compaction of %s not confirmed (try %d): typing /compact again' % (pane, attempt))
     give_up(pane, '/compact', 'the compaction never finished in 3 tries')
     return 1
 
@@ -1311,11 +1645,54 @@ def pane_runs_claude(pane):
     if not pane_real(pane):
         return False
     try:
-        cmd = subprocess.run(['tmux', 'display', '-p', '-t', pane, '#{pane_current_command}'],
-                             capture_output=True, text=True, timeout=5).stdout.strip()
+        cmd = session_api.display(pane, '#{pane_current_command}').strip()
     except Exception:
         return True
     return cmd not in SHELL_NAMES
+
+
+def last_compaction_saved(transcript):
+    """Epoch of the newest compact_boundary record in a transcript; 0 when there is none or it cannot be read."""
+    newest = 0.0
+    try:
+        with open(transcript, encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                if '"compact_boundary"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                    if r.get('subtype') == 'compact_boundary':
+                        ts = datetime.fromisoformat(r['timestamp'].replace('Z', '+00:00')).timestamp()
+                        newest = max(newest, ts)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    pass
+    except (OSError, TypeError):
+        return 0.0
+    return newest
+
+
+def wait_compaction_saved(transcript, since):
+    """True once the transcript holds a compact_boundary written at or after `since` (HARNESS_BOUNDARY_WAIT s)."""
+    end = time.time() + int(os.environ.get('HARNESS_BOUNDARY_WAIT', 60))
+    while True:
+        if transcript and last_compaction_saved(transcript) >= since - 1:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(2)
+
+
+def compaction_unsaved(transcript):
+    """True when the last compaction (COMPACT_DONE) has no boundary in the transcript yet: a /exit now would
+    resume the pre-compaction history (bug 1.0.255). The boundary is written just before SessionStart."""
+    done = read_epoch(COMPACT_DONE)
+    try:
+        compacted = open(COMPACT_DONE + '.transcript').read().strip()
+    except OSError:
+        compacted = ''
+    if not done or not transcript or os.path.realpath(compacted) != os.path.realpath(transcript):
+        return False                      # another session of this project compacted
+    return last_compaction_saved(transcript) < done - 120
 
 
 def idle_restart_safe(pane, transcript, own_restart=False):
@@ -1323,9 +1700,11 @@ def idle_restart_safe(pane, transcript, own_restart=False):
     try:
         import spend_guard
         import tool_updates
-        if (not turn_idle() or os.path.exists(PARKED) or _helper_waiting(STATE, own_restart=own_restart)
+        if (not turn_idle() or os.path.exists(PARKED) or _quiet_session(pane)
+                or _helper_waiting(STATE, own_restart=own_restart)
+                or compaction_unsaved(transcript)
                 or tool_updates.codex_job_running()
-                or wait_note(STATE) or spend_guard.tripped() or agents_live()
+                or wait_note(STATE) or spend_guard.tripped() or agents_live(transcript=transcript)
                 or input_empty(pane_screen(pane)) is not True):
             return False
         pending, tasks = set(), set()
@@ -1354,6 +1733,8 @@ def idle_restart_safe(pane, transcript, own_restart=False):
 def idle_update_restart(pane, transcript):
     """Reuse the compaction update check; claim each installed version once in this conversation."""
     if not CONFIG.get('idle_restart', True) or not CONFIG.get('updates', {}).get('claude_restart', True):
+        return False
+    if _quiet_session(pane):
         return False
     sid = os.environ.get('HARNESS_IDLE_SESSION', '')
     pid = os.environ.get('HARNESS_IDLE_CLAUDE_PID', '')
@@ -1385,6 +1766,252 @@ def idle_update_restart(pane, transcript):
         return False
 
 
+STALL_NUDGED = os.path.join(STATE, 'stall_nudged')     # "<CP header> | <Next step>" of the last stall nudge
+# A Next step that is not work for the session alone: the owner has the move, or nothing is queued.
+IDLE_NEXT = re.compile(r"nothing (is )?(queued|pending|left|to do)|wait(s|ing)? (for|on) (the )?owner|owner'?s? "
+                       r"(decision|say|answer|reply|choice|go)|ask(ed)? the owner|\bnone\b|no (more )?(work|tasks?) "
+                       r"(queued|left)|^\s*(idle|parked|done)\b", re.I)
+
+
+def cp_next(block):
+    """The last 'Next:' (or 'Next step:') written in a CP block, its amendment lines included; '' when none."""
+    found = ''
+    for line in (block or '').splitlines():
+        m = re.search(r'\bNext(?: step)?\**\s*:\s*\**\s*(.+)', line)
+        if m:
+            found = m.group(1).strip()
+    return found
+
+
+def stall_key(head, nxt):
+    return '%s | %s' % (head, nxt)
+
+
+def stall_reason(transcript):
+    """None when the idle session has stalled (Acme 20261204-201939 (c), owner said yes 2026-12-04): the
+    last checkpoint names a Next step that is work, and nothing will wake the session. Otherwise the reason not
+    to nudge: parked, a harness-fix wait, another typing helper due, background subagents/shells/monitors still
+    running (they wake it when they end), a last reply that asks the owner a question, no Next step, a Next step
+    that waits for the owner or names no work, or a nudge already typed for this same CP and Next step (one per
+    checkpoint, so a session that answers a nudge without moving on is never nudged again in a loop). The
+    spend-guard trip is checked by the typing loop itself; an open AskUserQuestion keeps the turn busy."""
+    if os.path.exists(PARKED):
+        return 'the session is parked'
+    if wait_note(STATE):
+        return 'it waits for a harness fix'
+    if _helper_waiting(STATE):
+        return 'another helper is due to type'
+    if live_work(transcript):
+        return 'background work is running'
+    if asks_owner({'transcript_path': transcript}):
+        return 'the last reply asks the owner a question'
+    head, block = last_cp()
+    nxt = cp_next(block)
+    if not nxt:
+        return 'the last checkpoint names no Next step'
+    if IDLE_NEXT.search(nxt):
+        return 'the Next step waits for the owner or names no work'
+    if open_text(STALL_NUDGED) == stall_key(head, nxt):
+        return 'a stall nudge was already typed for this checkpoint'
+    return None
+
+
+def stall_nudge(pane, transcript, mins):
+    """Type one STALL prompt into the idle pane when stall_reason() finds a stall. True when it typed."""
+    if _quiet_session(pane):
+        clog('stall check for %s: no nudge, the session is quiet' % pane)
+        return False
+    why = stall_reason(transcript)
+    if why:
+        clog('stall check for %s: no nudge, %s' % (pane, why))
+        return False
+    head, block = last_cp()
+    nxt = cp_next(block)
+    text = ('STALL: this session has been idle %d min with work queued and nothing set to wake it (no background '
+            'task, monitor or subagent, no question to the owner). Last checkpoint: %s; Next: %s. Carry on from it. '
+            'If that step is done or waits on the owner or on a job, write so in a RESUME amendment line (e.g. '
+            '"Next: wait for the owner") or arm a waiter, then end the turn.' % (mins, head, nxt[:400]))
+    pn = proposer_note()
+    if pn:
+        text += ' ' + pn
+    reasons = []
+
+    def stale():
+        why = None
+        if os.path.exists(PARKED):
+            why = 'the session is parked'
+        elif _quiet_session(pane):
+            why = 'the session is quiet'
+        elif idle_minutes(transcript) < mins:
+            why = 'the session is active again'
+        elif live_work(transcript):
+            why = 'background work started'
+        elif _helper_waiting(STATE):
+            why = 'another helper is due to type'
+        if why:
+            reasons.append(why)
+        return why
+    r = note_when_idle(pane, text, 'stall nudge', stale=stale)
+    if r:
+        try:
+            open(STALL_NUDGED, 'w').write(stall_key(head, nxt) + '\n')
+        except OSError:
+            pass
+    nudge_log('stall nudge', 'typed' if r else 'dropped' if r is None else 'not typed', pane,
+              (reasons[-1] if reasons else '') if not r else head)
+    clog('stall nudge for %s: %s' % (pane, 'typed (%s)' % head if r else reasons[-1] if reasons else 'not typed'))
+    return bool(r)
+
+
+def _proposer_cfg(key, default):
+    sub = CONFIG.get('proposer')
+    if isinstance(sub, dict) and key in sub:
+        return sub[key]
+    dotted = 'proposer.' + key
+    if dotted in CONFIG:
+        return CONFIG[dotted]
+    return default
+
+
+def proposer_ensure():
+    """Ensure the machine-wide Proposer daemon is running for ROOT, when enabled."""
+    try:
+        import providers
+        if not providers.proposer_enabled():
+            return
+        import proposer_daemon
+        try:
+            drive = proposer_daemon.get_drive()  # read fresh on every call; a missing file reads 'auto'
+        except Exception as ex:
+            clog('proposer drive read failed: %s: %s' % (type(ex).__name__, ex))
+            return
+        if drive != 'auto':
+            return
+        version = str(CONFIG.get('harness_version') or '')
+        proposer_daemon.ensure(ROOT, version)
+    except Exception as ex:
+        clog('proposer ensure failed: %s: %s' % (type(ex).__name__, ex))
+
+
+def proposer_note():
+    """'' or the PROPOSER note for open proposer_inbox findings."""
+    try:
+        import proposer_inbox
+        return proposer_inbox.note(ROOT) or ''
+    except Exception as ex:
+        clog('proposer note failed: %s: %s' % (type(ex).__name__, ex))
+        return ''
+
+
+def proposer_idle_prompt(pane, transcript, mins=None, now=time.time):
+    """Type one PROPOSER prompt into the idle pane when all guard conditions hold. True when it typed."""
+    if _proposer_cfg('idle_prompt', True) is False:
+        return False
+    if mins is None:
+        try:
+            mins = max(0, float(_proposer_cfg('idle_prompt_min', 15)))
+        except (TypeError, ValueError):
+            mins = 15.0
+    if idle_minutes(transcript) < mins:
+        return False
+    try:
+        import providers
+        if not providers.proposer_enabled():
+            return False
+        import proposer_daemon
+        if proposer_daemon.halted():  # drive manual, or the daemon was stopped
+            return False
+    except Exception as ex:
+        clog('proposer idle check failed (providers): %s: %s' % (type(ex).__name__, ex))
+        return False
+    if not turn_idle():
+        return False
+    if os.path.exists(PARKED):
+        return False
+    if wait_note(STATE):
+        return False
+    if _helper_waiting(STATE):
+        return False
+    if live_work(transcript):
+        return False
+    if asks_owner({'transcript_path': transcript}):
+        return False
+    try:
+        gap_min = float(_proposer_cfg('idle_prompt_gap_min', 60))
+    except (TypeError, ValueError):
+        gap_min = 60.0
+    prompted_path = os.path.join(STATE, 'proposer_prompted')
+    last_prompted = read_epoch(prompted_path)
+    if last_prompted and (now() - last_prompted) < gap_min * 60:
+        return False
+    try:
+        import proposer_inbox
+        findings = proposer_inbox.open(ROOT)
+    except Exception as ex:
+        clog('proposer idle check failed (inbox): %s: %s' % (type(ex).__name__, ex))
+        return False
+    if not findings:
+        return False
+    try:
+        import spend_guard
+        if spend_guard.tripped():
+            return False
+    except Exception:
+        pass
+    try:
+        import disk_guard
+        if disk_guard.tripped(STATE, CONFIG, root=ROOT, run=subprocess.run):
+            return False
+    except Exception:
+        pass
+    try:
+        week_cap = float(_proposer_cfg('idle_prompt_week_pct', 80))
+    except (TypeError, ValueError):
+        week_cap = 80.0
+    try:
+        usage = live_usage()
+    except Exception:
+        usage = None
+    if usage is not None and usage[1] >= week_cap:
+        return False
+    first = findings[0]
+    fid = str(first.get('id') or '')
+    title = str(first.get('title') or '')
+    fpath = str(first.get('file') or '')
+    fline = first.get('line')
+    loc = '%s:%s' % (fpath, fline) if fline is not None and str(fline) != '' else fpath
+    text = ('PROPOSER: no owner task is waiting. Take one Proposer finding: %s %s %s. '
+            'Work it with one ./hx route run (judge as usual, never --apply unread), '
+            'then ./hx proposer done %s --why "..." or ./hx proposer drop %s --why "...". '
+            'Owner tasks always come first.' % (fid, title, loc, fid, fid))
+    reasons = []
+
+    def stale():
+        why = None
+        if os.path.exists(PARKED):
+            why = 'the session is parked'
+        elif idle_minutes(transcript) < mins:
+            why = 'the session is active again'
+        elif live_work(transcript):
+            why = 'background work started'
+        elif _helper_waiting(STATE):
+            why = 'another helper is due to type'
+        if why:
+            reasons.append(why)
+        return why
+    r = note_when_idle(pane, text, 'proposer idle prompt', stale=stale)
+    if r:
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            open(prompted_path, 'w').write('%.3f\n' % now())
+        except OSError:
+            pass
+        clog('proposer idle prompt for %s: typed (%s): %s' % (pane, fid, text))
+    else:
+        clog('proposer idle prompt for %s: %s' % (pane, reasons[-1] if reasons else 'not typed'))
+    return bool(r)
+
+
 def idle_watch(pane, transcript, wait=time.sleep, now=time.time):
     """Detached helper, started by the Stop hook: when the session has been idle for idle_watch_min minutes
     (50) whatever the context size, type /compact (Claude Code's own idle compaction only runs above a token
@@ -1401,13 +2028,32 @@ def idle_watch(pane, transcript, wait=time.sleep, now=time.time):
         restart_thr = max(0, float(CONFIG.get('idle_restart_min', 5)))
     except (TypeError, ValueError):
         restart_thr = 5.0
+    stall_on = CONFIG.get('stall_nudge', True)
+    try:
+        stall_thr = max(1, float(CONFIG.get('stall_nudge_min', 5)))
+    except (TypeError, ValueError):
+        stall_thr = 5.0
+    stall_done = not stall_on
+    proposer_on = _proposer_cfg('idle_prompt', True) is not False
+    try:
+        proposer_thr = max(0, float(_proposer_cfg('idle_prompt_min', 15)))
+    except (TypeError, ValueError):
+        proposer_thr = 15.0
+    proposer_done = not proposer_on
     me = os.getpid()
+    # bug 20261203-161126: started with '' (a Stop payload without transcript_path) it crashed on open('')
+    if not (transcript and os.path.isfile(transcript)):
+        transcript = session_transcript(os.environ.get('HARNESS_IDLE_SESSION', ''))
+    if not transcript:
+        clog('idle watchdog for %s not started: no transcript for the session' % pane)
+        return 0
     _claim_idle_watch(start)
     clog('idle watchdog started for %s (pid %d, compacts at %dm idle)' % (pane, me, thr))
 
     def quit(why):
         clog('idle watchdog exit, typed nothing: ' + why)
         return 0
+    reasons_live = []
     while True:
         if now() - start > IDLE_WATCH_LIFE:
             return quit('3 hours passed')
@@ -1418,16 +2064,39 @@ def idle_watch(pane, transcript, wait=time.sleep, now=time.time):
             return quit('the session is parked')
         if not pane_runs_claude(pane):
             return quit('pane %s no longer runs Claude' % pane)
+        if not os.path.isfile(transcript):
+            return quit('the transcript %s is gone' % transcript)
         idle = idle_minutes(transcript)
         if idle >= restart_thr and idle_update_restart(pane, transcript):
             return 0
+        if not stall_done and idle >= stall_thr and turn_idle():
+            stall_done = True                    # one stall check per watcher: the next turn end starts a new one
+            if stall_nudge(pane, transcript, int(stall_thr)):
+                return 0
+            continue
+        if not proposer_done and idle >= proposer_thr and turn_idle():
+            proposer_done = True                 # one proposer check per watcher: the next turn end starts a new one
+            if proposer_idle_prompt(pane, transcript, proposer_thr, now=now):
+                return 0
+            continue
         if idle < thr:
-            wait(max(1, min(60, (min(thr, restart_thr) - idle) * 60 if idle < restart_thr else 60)))
+            due = [t for t in (thr, restart_thr) + (() if stall_done else (stall_thr,))
+                   + (() if proposer_done else (proposer_thr,)) if t > idle]
+            wait(max(1, min(60, (min(due) - idle) * 60 if due else 60)))
             continue
         if not turn_idle():
             return quit('the turn is not idle')
         if read_epoch(COMPACT_DONE) > now() - idle * 60:
             return quit('a compaction is newer than the last activity: nothing new to compact')
+        # Owner 2026-12-02 (task stoppage): idle_minutes skips subagent entries, so a quiet background subagent,
+        # shell or monitor looks idle; housekeeping waits for it.
+        busy = live_work(transcript)
+        if busy:
+            if not reasons_live:
+                clog('idle watchdog: %d background subagent(s) or shell(s) running; /compact waits' % busy)
+                reasons_live.append(busy)
+            wait(60)
+            continue
         break
     try:
         ctx = inspect(transcript)[0]
@@ -1450,10 +2119,12 @@ def idle_watch(pane, transcript, wait=time.sleep, now=time.time):
             why = 'a newer idle watchdog took over'
         elif idle_minutes(transcript) < thr:
             why = 'the session is active again'
+        elif live_work(transcript):
+            why = 'background work started'
         if why:
             reasons.append(why)
         return why
-    r = type_when_idle(pane, '/compact', 'idlecompact', confirm=True, stale=stale)
+    r = type_when_idle(pane, COMPACT_KEYS, 'idlecompact', confirm=True, stale=stale)
     if r is False or (r is None and reasons):
         try:
             os.remove(IDLE_COMPACT)
@@ -1484,12 +2155,60 @@ def park_until():
         return False, 0
 
 
+def park_by_owner():
+    """True when the owner set the current park by hand (/park writes '<epoch> owner'). 20261205-072605,
+    owner: 'you cannot ever resume from a /park that I set'; only a park the model set itself may wake at the reset."""
+    try:
+        return (open(PARKED).read().split() + ['', ''])[1] == 'owner'
+    except OSError:
+        return False
+
+
 USAGE_METER = os.path.expanduser('~/.claude/skills/usage2/meter.py')
 ROOM_PCT = 90           # below this on both the 5-hour and the week meter, an allowance park has room again
 
 
-def live_usage(meter=None):
-    """-> (session %, week %) from the usage meter's quick line, or None when there is no meter or no reading."""
+USAGE_CACHE = os.path.expanduser('~/.claude/skills/usage2/quota_cache.json')
+
+
+def reset_epoch(text, as_of=None):
+    """Epoch of a /usage 'Resets' text ('2:30pm (America/Los_Angeles) · 4h 57m of 5h', 'Dec 18, 4am (UTC)');
+    same rule as the console's backend.claude_reset_epoch: a bare time is the next one after as_of, a date with
+    no year the nearest one after it. None when it does not parse."""
+    import datetime
+    try:
+        from zoneinfo import ZoneInfo
+    except ImportError:
+        return None
+    m = re.match(r'\s*(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d{2}))? ?([ap]m)\s*\(([^)]+)\)\s*(?:·.*)?$',
+                 str(text or ''), re.I)
+    if not m:
+        return None
+    mon, day, hour, minute, ampm, zone = m.groups()
+    try:
+        tz = ZoneInfo(zone.strip())
+        base = datetime.datetime.fromtimestamp(float(as_of) if as_of is not None else time.time(), tz)
+        h = int(hour) % 12 + (12 if ampm.lower() == 'pm' else 0)
+        if mon:
+            month = datetime.datetime.strptime(mon.title(), '%b').month
+            at = base.replace(month=month, day=int(day), hour=h, minute=int(minute or 0), second=0, microsecond=0)
+            if at < base - datetime.timedelta(days=1):
+                at = at.replace(year=at.year + 1)
+        else:
+            at = base.replace(hour=h, minute=int(minute or 0), second=0, microsecond=0)
+            if at <= base:
+                at += datetime.timedelta(days=1)
+    except (ValueError, KeyError, OSError, TypeError):
+        return None
+    return int(at.timestamp())
+
+
+def live_usage(meter=None, cache=None, now=None):
+    """-> (session %, week %) from the usage meter's quick line, or None when there is no meter or no reading.
+
+    2026-12-16: the meter serves its /usage capture for 10 minutes, so a reading taken just before a reset
+    ('sess 100%, resets 2:30pm') was still quoted after it. A figure whose reset time in the meter's cache
+    has passed is reported as 0: that window has started again."""
     import subprocess
     meter = meter or os.environ.get('HARNESS_USAGE_METER') or USAGE_METER
     if not os.path.isfile(meter):
@@ -1499,7 +2218,20 @@ def live_usage(meter=None):
     except (OSError, subprocess.SubprocessError):
         return None
     sess, week = re.search(r'\bsess (\d+)%', out), re.search(r'\bweek (\d+)%', out)
-    return (int(sess.group(1)), int(week.group(1))) if sess and week else None
+    if not (sess and week):
+        return None
+    figures = [int(sess.group(1)), int(week.group(1))]
+    try:
+        with open(cache or os.environ.get('HARNESS_CLAUDE_QUOTA_CACHE') or USAGE_CACHE, encoding='utf-8') as f:
+            data = json.load(f)
+        current = time.time() if now is None else now
+        for i, (pct, reset) in enumerate((('session_pct', 'session_reset'), ('week_all_pct', 'week_reset'))):
+            at = reset_epoch(data.get(reset), data.get('ts'))
+            if data.get(pct) == figures[i] and at is not None and at <= current:
+                figures[i] = 0
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return tuple(figures)
 
 
 def park_note(usage=live_usage):
@@ -1510,6 +2242,10 @@ def park_note(usage=live_usage):
     if not parked:
         return ''
     when = 'until ' + (datetime.fromtimestamp(until).strftime('%Y-%m-%d %H:%M') if until else 'released')
+    if park_by_owner():
+        # 20261205-072605: an owner park has no wake-up; its time is only the owner's note
+        when = ('by the owner (/park%s; no wake-up prompt, it ends only with the owner\'s /unpark or go)'
+                % (' ' + datetime.fromtimestamp(until).strftime('%Y-%m-%d %H:%M') if until else ''))
     try:
         since = ', since ' + datetime.fromtimestamp(os.path.getmtime(PARKED)).strftime('%m-%d %H:%M')
     except OSError:
@@ -1522,7 +2258,8 @@ def park_note(usage=live_usage):
     else:
         meter = ' A RESUME usage % dates from the park.'
     return ('PARKED %s%s. No work, tools or agents: answer the owner in one line. Only on the owner\'s word: '
-            './hx unpark, then resume from the checkpoint.%s' % (when, since, meter))
+            './hx unpark, then resume from the checkpoint. Notes arriving while parked wait in pending.md and '
+            'show at the next owner prompt.%s' % (when, since, meter))
 
 
 def read_ticket(path):
@@ -1581,25 +2318,85 @@ def wait_note(state=STATE):
     """'' or the line a project session carries while its harness bug is open (or fixed, awaiting ./hx update)."""
     try:
         with open(os.path.join(state, 'harness_wait'), encoding='utf-8') as f:
-            lines = f.read().split('\n')
-        path = lines[0].strip()
-        if not path:
+            paths = [ln.strip() for ln in f.read().split('\n') if ln.strip()]
+        # bug 20261202-070409: one line per filed ticket; the wait holds while any of them is open
+        opened, fixed = [], []
+        for path in paths:
+            try:
+                t = read_ticket(path)
+            except Exception:  # noqa: BLE001 - an unreadable ticket is shown as open
+                t = {}
+            base = os.path.basename(path)
+            title = t.get('title') or (base[:-3] if base.endswith('.md') else base)
+            if t.get('status') == 'fixed':
+                fixed.append('%s in %s' % (title, t.get('fixed_in', '')))
+            elif t.get('status') != 'closed':
+                opened.append('%s (%s)' % (title, path))
+        if opened:
+            also = (' Already fixed (run ./hx update and ./hx verify; the wait stays): %s.' % '; '.join(fixed)) \
+                if fixed else ''
+            return ('WAITING FOR HARNESS FIX: %s. The bug was forwarded to the harness repo. Do no task work: '
+                    'answer the owner in one line; the fix arrives as a prompt.%s' % ('; '.join(opened), also))
+        if fixed:
+            return ('HARNESS FIX RELEASED: %s. Run ./hx update, then ./hx verify, then ./hx harness-bug '
+                    'status --clear, then carry on from the checkpoint.' % '; '.join(fixed))
+        return ''
+    except Exception:
+        return ''
+
+
+def _vtuple(v):
+    try:
+        return tuple(int(x) for x in str(v).split('.'))
+    except ValueError:
+        return ()
+
+
+def behind_note(root=ROOT, cfg=None):
+    """'' or the line telling a project session that the harness source has a newer version than the one installed.
+    Bug 20261204-201845-VoiceCloner: the update runs only at session start, so a session that stayed open for 13 hours
+    still carried its 'HARNESS UPDATED 1.0.322 -> 1.0.327' hook line while 1.0.330 was out, and the model reported
+    1.0.327 as current. This line is shown at every prompt while the project is behind, so a stale line is corrected."""
+    try:
+        if is_home(root):
             return ''
-        t = read_ticket(path)
-        base = os.path.basename(path)
-        title = t.get('title') or (base[:-3] if base.endswith('.md') else base)
-        if t.get('status') == 'fixed':
-            return ('HARNESS FIX RELEASED: %s in %s. Run ./hx update, then ./hx verify, then ./hx harness-bug '
-                    'status --clear, then carry on from the checkpoint.' % (title, t.get('fixed_in', '')))
-        return ('WAITING FOR HARNESS FIX: %s (%s). The bug was forwarded to the harness repo. Do no task work: '
-                'answer the owner in one line; the fix arrives as a prompt.' % (title, path))
+        cfg = CONFIG if cfg is None else cfg
+        old = str(cfg.get('harness_version') or '')
+        cands = [os.environ.get('HARNESS_SOURCE'), cfg.get('source'),
+                 os.path.expanduser('~/.claude/skills/setup-harness')]
+        if os.environ.get('CLAUDE_CONFIG_DIR'):
+            cands.append(os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'skills', 'setup-harness'))
+        src = next((c for c in cands if c and os.path.isfile(os.path.join(c, 'install.py'))), None)
+        if not old or not src:
+            return ''
+        # Bug 20261216-100204: ./hx update installs from the last commit (1.0.405), so the available
+        # version is the committed one; a VERSION raised in the working tree only nagged with nothing to install.
+        text = ''
+        try:
+            r = subprocess.run(['git', '-C', src, 'show', 'HEAD:install.py'], capture_output=True, text=True,
+                               timeout=5)
+            text = r.stdout if r.returncode == 0 else ''
+        except (OSError, subprocess.SubprocessError):
+            text = ''
+        if not text:
+            with open(os.path.join(src, 'install.py'), encoding='utf-8') as f:
+                text = f.read()
+        m = re.search(r"^VERSION = '([^']+)'", text, re.M)
+        new = m.group(1) if m else ''
+        if not new or not _vtuple(old) or _vtuple(new) <= _vtuple(old):
+            return ''
+        return ('HARNESS BEHIND: this project runs harness %s; %s is available. An earlier "HARNESS UPDATED" line '
+                'is out of date. Run ./hx update, then ./hx verify, and tell the user the version it installs.'
+                % (old, new))
     except Exception:
         return ''
 
 
 # A trailing 2>&1 and one `| tail/head [-n] N` are allowed: the token rules ask for them, and refusing
 # `./hx unpark 2>&1 | tail -3` left /unpark unable to unpark (owner 2026-11-22).
-_PARKED_OK = re.compile(r'^\s*(?:cd\s+\S+\s*&&\s*)?(?:[\w./-]*/)?hx\s+(?:unpark|park|status|update|verify)(?:\s[^;&|`$()<>\n]*?)?'
+# 1.0.312 (ticket 20261203-065050): the fix-released prompt chains update, verify and
+# `./hx harness-bug status --clear`; the last one was refused in a chain, so it is allowed here too.
+_PARKED_OK = re.compile(r'^\s*(?:cd\s+\S+\s*&&\s*)?(?:[\w./-]*/)?hx\s+(?:unpark|park|archive|status|update|verify|harness-bug\s+status)(?:\s[^;&|`$()<>\n]*?)?'
                         r'(?:\s*2>&1)?(?:\s*\|\s*(?:tail|head)(?:\s+-n)?(?:\s+-?\d+)?)?\s*$')
 # 1.0.244 (a project ticket): a leading `cd <dir>;` is accepted like `cd <dir> &&`.
 _PARKED_CD = re.compile(r'^\s*cd\s+[^\s;&|`$()<>]+\s*(?:&&|;)\s*')
@@ -1617,7 +2414,37 @@ def _parked_ok(cmd):
     # the park is lifted, so a chain of plain read commands after it is allowed (no write: `; rm x` is refused).
     if parts and _PARKED_UNPARK.match(parts[0]) and _frozen_bash_ok(rest.strip()):
         return True
+    if _parked_bug_ok(rest):
+        return True
     return all(part and _PARKED_OK.match(part) for part in parts)
+
+
+_PARKED_BUG = re.compile(r'^\s*(?:[\w./-]*/)?hx\s+harness-bug(?:\s|$)')
+
+
+def _parked_bug_ok(cmd):
+    """1.0.311 (ticket 20261203-062955): a parked session found a harness bug and the park guard
+    refused ./hx harness-bug, so the bug waited for the owner. Bugs come first: one ./hx harness-bug call is
+    allowed while parked. Its quoted title and --detail may hold any text; outside quotes no shell operator,
+    and no $ or backtick anywhere (double quotes expand them)."""
+    import shlex
+    if not _PARKED_BUG.match(cmd) or '`' in cmd or '$' in cmd:
+        return False
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        toks = list(lex)
+    except ValueError:
+        return False
+    ops = [t for t in toks if t and set(t) <= set('();<>|&')]
+    # One trailing 2>&1 and `| tail/head [-n] N` are allowed, as for the other ./hx calls.
+    if ops in ([], ['|'], ['>&'], ['>&', '|']):
+        if '>&' in ops and toks[toks.index('>&') - 1:toks.index('>&') + 2] != ['2', '>&', '1']:
+            return False
+        if '|' in ops:
+            after = toks[toks.index('|') + 1:]
+            return bool(after) and after[0] in ('tail', 'head') and all(re.fullmatch(r'-n|-?\d+', a) for a in after[1:])
+        return True
+    return False
 
 
 def _parked_resume_append(cmd, cwd=None):
@@ -1683,11 +2510,123 @@ def _parked_resume_append(cmd, cwd=None):
     return os.path.realpath(os.path.join(base, rhs[0])) == os.path.realpath(resume)
 
 
-def write_parked(wake_epoch=0):
-    """Write the PARKED state file: '0' for an untimed park, otherwise the wake epoch."""
+def note_owner_park(prompt):
+    """Prompt hook: remember that the owner typed /park (bug 20261211-055436-VoiceCloner); any other prompt
+    clears it, so a later model-run --owner is not taken as the owner's."""
+    try:
+        if re.match(r'/(park|archive)(\s|$)', prompt or ''):   # /archive is an owner park too
+            os.makedirs(STATE, exist_ok=True)
+            open(OWNER_PARK, 'w').write('%d\n' % time.time())
+        elif os.path.exists(OWNER_PARK):
+            os.remove(OWNER_PARK)
+    except OSError:
+        pass
+
+
+def unpark_all_note(prompt):
+    """Prompt hook: the owner's typed '/unpark all' lifts every parked, non-archived session but this one.
+    Returns the one-line result for the prompt's context, or '' for any other prompt. Never raises."""
+    try:
+        if not re.fullmatch(r'/unpark\s+all', prompt.strip()) or os.environ.get('HARNESS_STATE_DIR'):
+            return ''
+        import park_override
+        res = park_override.unpark_all(skip_pane=os.environ.get('TMUX_PANE') or None)
+        line = 'UNPARK ALL: unparked %s; archived left parked: %s' % (
+            ', '.join(res['unparked']) or 'none', ', '.join(res['archived']) or 'none')
+        # A busy session is in both lists: its park was lifted, only the message was not typed.
+        failed = [n for n in res['skipped'] if n not in res['unparked']]
+        if failed:
+            line += '; failed: ' + ', '.join(failed)
+        return line
+    except Exception as ex:
+        err = str(ex).replace('\n', ' ')
+        clog('UNPARK ALL failed: %s' % err)
+        return 'UNPARK ALL failed: %s' % err
+
+
+def park_all_note(prompt, agent=False):
+    """Prompt hook: the owner's typed '/park all' parks every live session but this one (a busy one at its turn end).
+    Returns the one-line result for the prompt's context, or '' for any other prompt. Never raises."""
+    try:
+        if agent or os.environ.get('HARNESS_STATE_DIR'):
+            return ''
+        import park_override
+        if not park_override.is_park_all(prompt):
+            return ''
+        res = park_override.park_all(skip_pane=os.environ.get('TMUX_PANE') or None)
+        return 'PARK ALL: ' + '; '.join('%s: %s' % (label, ', '.join(res[key]) or 'none') for label, key in (
+            ('parked now', 'parked'), ('queued for turn end', 'queued'), ('already parked', 'already_parked'),
+            ('archived left alone', 'archived'), ('failed', 'failed')))
+    except Exception as ex:
+        err = str(ex).replace('\n', ' ')
+        clog('PARK ALL failed: %s' % err)
+        return 'PARK ALL failed: %s' % err
+
+
+def park_request_note(project, agent=False):
+    """PostToolUse hook: the note for a busy main session that the owner's '/park all' marked, else ''. Only a
+    note, never a decision. Never raises."""
+    try:
+        if agent:
+            return ''
+        import park_override
+        if park_override.park_requested(project):
+            return ('PARK REQUESTED: the owner asked for park all. Checkpoint, end the turn now, start no new work; '
+                    'the harness types /park when the turn ends.')
+    except Exception as ex:
+        clog('park request note failed: %s' % ex)
+    return ''
+
+
+def park_request_at_stop(project):
+    """Stop hook, turn really ending: with a live park request, start the detached `nudge` helper once to type
+    /park into this session's own pane, then clear the request. A request whose helper could not start stays for
+    the next turn end. Never types here, never raises."""
+    try:
+        import park_override
+        if not park_override.park_requested(project):
+            return
+        pane = os.environ.get('TMUX_PANE', '')
+        if not (pane_real(pane) and pane_runs_me(pane)):
+            clog('park request: no own tmux pane to type /park into (%s)' % (pane or 'none'))
+            return
+        os.makedirs(STATE, exist_ok=True)
+        path = os.path.join(STATE, 'nudge_park.txt')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('/park')
+        # The last argument (a watch file) makes the helper type the text itself: without one it queues a note in
+        # pending.md and types only a wake line. The marker is no pause.json, so it never cancels the typing.
+        watch = os.path.join(project, '.claude', 'harness', 'state', 'park_requested')
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), 'nudge', pane, path, 'park request', watch],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        park_override.clear_park_request(project)
+        clog('stop hook started the /park helper for %s' % pane)
+    except Exception as ex:
+        clog('stop hook could not start the /park helper: %s' % ex)
+
+
+def owner_park_typed():
+    """True (once) when the owner's last prompt was /park, within OWNER_PARK_MAX_S."""
+    try:
+        at = float(open(OWNER_PARK).read().split()[0])
+        os.remove(OWNER_PARK)
+    except (OSError, ValueError, IndexError):
+        return False
+    return 0 <= time.time() - at <= OWNER_PARK_MAX_S
+
+
+def write_parked(wake_epoch=0, owner=False):
+    """Write the PARKED state file: '0' for an untimed park, otherwise the wake epoch; ' owner' after it when the
+    owner parked by hand (/park), which never wakes by itself (20261205-072605)."""
     os.makedirs(os.path.dirname(PARKED) or STATE, exist_ok=True)
     with open(PARKED, 'w') as f:
-        f.write('%d\n' % int(wake_epoch or 0))
+        f.write('%d%s\n' % (int(wake_epoch or 0), ' owner' if owner else ''))
+    try:
+        import park_override
+        park_override.clear_park_request(ROOT)   # parked now: a pending /park all request is done
+    except Exception:
+        pass
 
 
 def parked_block(p):
@@ -1702,7 +2641,7 @@ def parked_block(p):
     cmd = str(inp.get('command', ''))
     if tool == 'Bash' and (_parked_ok(cmd) or (not p.get('agent_id') and _parked_resume_append(cmd, p.get('cwd')))):
         return ''
-    if tool == 'Skill' and str(inp.get('skill', '')).split(':')[-1] in ('unpark', 'park'):
+    if tool == 'Skill' and str(inp.get('skill', '')).split(':')[-1] in ('unpark', 'park', 'archive'):
         return ''
     return ('PARKED: no tools while parked. Answer the owner in one line; only on the owner\'s word '
             '("go on", /unpark) run ./hx unpark first (as its own call, or first in the chain after an optional cd), then resume '
@@ -1714,7 +2653,7 @@ def parked_block(p):
 # outside the harness repo may read, checkpoint and park, nothing else.
 _FROZEN_TOOLS = {'Read', 'Grep', 'Glob', 'AskUserQuestion', 'TaskStop', 'ToolSearch', 'TodoWrite', 'TaskList',
                  'TaskGet', 'TaskOutput', 'mcp__plugin_context-mode_context-mode__ctx_search'}
-_FROZEN_HX = re.compile(r'^hx\s+(?:park|unpark|status|update|verify|compact|harness-bug|digest|explore|updates'
+_FROZEN_HX = re.compile(r'^hx\s+(?:park|archive|unpark|status|update|verify|compact|harness-bug|digest|explore|updates'
                         r'|freeze\s+status|codex\s+(?:status|list|show)|route\s+(?:status|scout))(?:\s|$)')
 _FROZEN_READ = {'ls', 'cat', 'head', 'tail', 'grep', 'egrep', 'wc', 'pwd', 'echo', 'stat', 'du', 'df', 'file',
                 'md5sum', 'sha256sum', 'diff', 'date', 'which', 'type', 'jq', 'cut', 'tr', 'basename',
@@ -1778,7 +2717,7 @@ def frozen_block(p):
     tool, inp = p.get('tool_name', ''), p.get('tool_input') or {}
     if tool in _FROZEN_TOOLS:
         return ''
-    if tool == 'Skill' and str(inp.get('skill', '')).split(':')[-1] in ('checkpoint', 'park', 'unpark'):
+    if tool == 'Skill' and str(inp.get('skill', '')).split(':')[-1] in ('checkpoint', 'park', 'unpark', 'archive'):
         return ''
     if tool in ('Edit', 'Write', 'MultiEdit'):
         resume = os.path.join(ROOT, str(CONFIG['resume'])) if CONFIG.get('resume') else RESUME
@@ -1828,6 +2767,53 @@ def _stop_queued_compact_helpers():
             pass
 
 
+def reply_phrases(text, n=6, words=5):
+    """The last n runs of `words` plain words of a reply, for finding it on a tmux screen (markdown and code
+    lines skipped: they render differently)."""
+    out = []
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith(('```', '|', '#')):
+            continue
+        w = [x for x in re.sub(r'[*_`>\[\]()]', ' ', line).split() if x not in ('-', '•')]
+        for i in range(0, len(w) - words + 1, words):
+            out.append(' '.join(w[i:i + words]))
+    return out[-n:]                             # the end of a long reply is what stays on screen
+
+
+def _session_run(timeout):
+    """Supply the timeout used by this guard operation to session_api."""
+    def run(*args, **kwargs):
+        kwargs['timeout'] = timeout
+        return subprocess.run(*args, **kwargs)
+    return run
+
+
+def pane_showing(phrases, panes=None):
+    """The tmux pane in this project, running Claude Code, whose screen holds at least two of phrases (or the
+    one, when only one exists); '' when none. panes limits the search."""
+    if not phrases:
+        return ''
+    run = _session_run(10)
+    try:
+        rows = session_api.list_panes('#{pane_id}\t#{pane_current_path}', run=run).splitlines()
+    except (session_api.SessionError, OSError, subprocess.SubprocessError):
+        return ''
+    need = min(2, len(phrases))
+    for row in rows:
+        pid, _, path = row.partition('\t')
+        if (panes and pid not in panes) or os.path.realpath(path or '/') != os.path.realpath(ROOT):
+            continue
+        try:
+            screen = session_api.capture(pid, lines=None, join=True, run=run)
+        except (session_api.SessionError, OSError, subprocess.SubprocessError):
+            continue
+        flat = ' '.join(re.sub(r'[*_`>\[\]()]', ' ', screen).split())
+        if sum(1 for ph in phrases if ph in flat) >= need:
+            return pid
+    return ''
+
+
 def send_park(pane, wait):
     """Detached helper for ./hx park (owner 2026-11-19: after "compact and wait for the reset" the continue
     prompt had the session pick its work up again and refill the context before the reset). Types /clear,
@@ -1836,15 +2822,35 @@ def send_park(pane, wait):
     owner unparked meanwhile."""
     import time
     until = int(wait.partition(':')[2] or 0)
-    write_parked(until)
+    owner = park_by_owner()
+    write_parked(until, owner)
     _stop_queued_compact_helpers()
-    if not type_when_idle(pane, '/clear', '/clear', confirm=True):
+    stale = None
+    if pane == 'bg':
+        # Owner 2026-12-17: a background session has no pane of its own; type into the pane that shows it.
+        tr = os.environ.get('HARNESS_IDLE_TRANSCRIPT', '')
+        phrases = reply_phrases(last_reply(tr)) if tr else []
+        pane = ''
+        for _ in range(12):                     # the reply may take a moment to render
+            pane = pane_showing(phrases)
+            if pane:
+                break
+            time.sleep(5)
+        if not pane:
+            clog('park: background session not shown in any tmux pane; no /clear (parked with its context)')
+            return 0
+        clog('park: background session shown in %s' % pane)
+        stale = lambda: None if pane_showing(phrases, [pane]) else 'the pane no longer shows the background session'
+    # Owner 2026-12-02 (task stoppage): /clear is not typed while a background subagent, shell or monitor runs.
+    if not type_after_live_work(pane, '/clear', '/clear', os.environ.get('HARNESS_IDLE_TRANSCRIPT', ''),
+                                confirm=True, stale=stale):
         # No /clear was typed: without this the session stays PARKED ("do no work") with no helper left.
         if park_until() == (True, until):
             os.remove(PARKED)
         return 1
     clog('parked %s (%s)' % (pane, datetime.fromtimestamp(until).strftime('%Y-%m-%d %H:%M') if until else 'no wake time'))
-    if not until:
+    if not until or owner:
+        # 20261205-072605: an owner /park is never lifted by the harness, even at its time
         return 0
     grace = int(os.environ.get('HARNESS_RESET_GRACE', 60))
     try:
@@ -1859,8 +2865,8 @@ def send_park(pane, wait):
                 os.remove(DEFERRED)
         except (OSError, IndexError):
             pass
-    if park_until() != (True, until):
-        clog('park wake-up skipped: unparked or parked again meanwhile')
+    if park_until() != (True, until) or park_by_owner():
+        clog('park wake-up skipped: unparked, parked again or parked by the owner meanwhile')
         return 0
     os.remove(PARKED)
     text = ('Allowance reset (%s); the park is over. Continue from the injected checkpoint: carry out its Next '
@@ -1900,12 +2906,23 @@ def release_restart(path):
 
 def pane_command(pane):
     """The pane's foreground command (tmux pane_current_command), '' when tmux cannot say."""
-    import subprocess
     try:
-        return subprocess.run(['tmux', 'display', '-p', '-t', pane, '#{pane_current_command}'],
-                              capture_output=True, text=True, timeout=5).stdout.strip()
+        return session_api.display(pane, '#{pane_current_command}').strip()
     except Exception:
         return ''
+
+
+def session_transcript(session_id):
+    """The transcript file of session_id in this project ('' when there is none). Bug 20261203-161126:
+    a Stop payload without transcript_path started an idle watchdog on '', which crashed at once."""
+    if not session_id or not re.fullmatch(r'[0-9A-Za-z-]+', session_id):
+        return ''
+    slug = re.sub(r'[^A-Za-z0-9]', '-', ROOT)
+    for base in glob.glob(os.path.expanduser('~/.claude*/projects/%s' % slug)):
+        f = os.path.join(base, session_id + '.jsonl')
+        if os.path.exists(f):
+            return f
+    return ''
 
 
 def restart_transcript(command):
@@ -1924,6 +2941,60 @@ def restart_transcript(command):
     return ''
 
 
+def bg_session_pid(start=None):
+    """The pid of this session's Claude Code process when it runs in Claude Code's own background pty (a session
+    from the agent view or `claude --bg`: process 'claude bg-spare --bg-spare ...', no tmux pane), else ''.
+    Bug 20261216-152853: such a session has no TMUX_PANE, so park and compact could not type into it."""
+    pid = start or os.getppid()
+    for _ in range(12):
+        try:
+            if pid <= 1:
+                return ''
+            if b'--bg-spare' in open('/proc/%d/cmdline' % pid, 'rb').read():
+                return str(pid)
+            pid = int(open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return ''
+    return ''
+
+
+def tmux_session_name():
+    """The project's tmux session name, as `./hx start` makes it."""
+    return CONFIG.get('tmux_session') or re.sub(r'\W', '-', os.path.basename(ROOT))
+
+
+def move_command(sid):
+    """The command that resumes session sid in a tmux pane (config claude_cmd, CLAUDE_CONFIG_DIR kept)."""
+    import shlex
+    base = CONFIG.get('claude_cmd') or 'claude'
+    cfg = os.environ.get('CLAUDE_CONFIG_DIR', '')
+    if cfg and 'CLAUDE_CONFIG_DIR' not in base and os.path.basename(base.split()[0]) == 'claude':
+        base = 'CLAUDE_CONFIG_DIR=%s %s' % (shlex.quote(cfg), base)
+    return '%s --resume %s' % (base, shlex.quote(sid))
+
+
+def transcript_turn_over(transcript):
+    """True when the newest user or assistant entry of the transcript is an assistant message that ended the
+    turn (stop_reason end_turn): a background session has no pane screen to read."""
+    try:
+        with open(transcript, 'rb') as f:
+            f.seek(max(0, os.path.getsize(transcript) - 262144))
+            lines = f.read().decode('utf-8', 'replace').splitlines()
+    except (OSError, TypeError):
+        return False
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get('type') == 'user' and not d.get('isMeta'):
+            return False
+        if d.get('type') == 'assistant':
+            m = d.get('message') or {}
+            return isinstance(m, dict) and m.get('stop_reason') == 'end_turn'
+    return False
+
+
 def send_restart(pane, pid, command, version='', auto=False):
     """Detached helper, started by `hx restart`: type /exit once the turn is over, wait for that Claude
     process to end, then type its own command line again with --resume <session id> into the same pane,
@@ -1936,7 +3007,6 @@ def send_restart(pane, pid, command, version='', auto=False):
 
 
 def _send_restart(pane, pid, command, version='', auto=False):
-    import subprocess
     import time
     # Owner 2026-11-20 : /exit typed while a background subagent ran left Claude Code on its "Background
     # work is running" menu for 30 min. So: wait until no background subagent runs (agents_live) before
@@ -1960,11 +3030,25 @@ def _send_restart(pane, pid, command, version='', auto=False):
                 said = True
             time.sleep(5)
             continue
-        exit_kw = {}
-        if auto == 'idle':
-            exit_kw['stale'] = lambda: (None if idle_restart_safe(
-                pane, os.environ.get('HARNESS_IDLE_TRANSCRIPT', ''), own_restart=True) else 'session no longer idle')
-        if not type_when_idle(pane, '/exit', '/exit', **exit_kw):
+        # bug 1.0.274: the count above ran once, then type_when_idle waited minutes for
+        # the turn to end; a run_in_background shell started in that turn was killed by the /exit. The count is
+        # taken again right before /exit is typed; work found there sends the helper back to the wait above.
+        bg_hit = []
+
+        def _exit_check():
+            m = agents_live() + (bg_tasks_live(transcript) if transcript else 0)
+            if m:
+                bg_hit.append(m)
+                return '%d background subagent(s) or shell(s) started while waiting' % m
+            if auto == 'idle' and not idle_restart_safe(
+                    pane, os.environ.get('HARNESS_IDLE_TRANSCRIPT', ''), own_restart=True):
+                return 'session no longer idle'
+            return None
+        typed = type_when_idle(pane, '/exit', '/exit', stale=_exit_check)
+        if typed is None and bg_hit:
+            said = False
+            continue
+        if not typed:
             return 1
         end, gone, menu = time.time() + int(os.environ.get('HARNESS_RESTART_EXIT_WAIT', 60)), False, False
         while time.time() < end:
@@ -2002,8 +3086,7 @@ def _send_restart(pane, pid, command, version='', auto=False):
         return 1
     started = int(time.time())
     with helper_writing():
-        subprocess.run(['tmux', 'send-keys', '-t', pane, '-l', command], timeout=5)
-        subprocess.run(['tmux', 'send-keys', '-t', pane, 'Enter'], timeout=5)
+        session_api.send(pane, command, how='type')
     clog('restart: typed %s into %s' % (command, pane))
     # The resumed session gets no prompt by itself and idled until the owner wrote (owner: "did you
     # stall after the restart?"). Wait for its SessionStart hook (turn_state written after the resume), then
@@ -2169,6 +3252,10 @@ def start_continue(source, transcript=''):
     import time
     if source == 'compact':
         write_epoch(COMPACT_DONE)      # a /compact helper started before this drops its typing (bug 1.0.69)
+        try:                           # which transcript it compacted: compaction_unsaved (bug 1.0.255)
+            open(COMPACT_DONE + '.transcript', 'w').write((transcript or '') + '\n')
+        except OSError:
+            pass
     try:
         pane, ts, *wait = open(COMPACT_CONTINUE).read().split()
         os.remove(COMPACT_CONTINUE)
@@ -2183,6 +3270,65 @@ def start_continue(source, transcript=''):
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def model_notes(root=None):
+    """Release-watch notes for session start (adopted, reverted, new family); [] under a fixture or on any error.
+    A NEW MODEL pitch shows only in the harness repo session: the harness session pitches a new family to the owner
+    once, never every project (owner bug 2026-12-18: DEMO pitched gemini-4-helium). A project files each waiting
+    new model once as a shared harness-bug ticket (--incident model:<id>) and waits until it is adopted or skipped
+    (owner 2026-12-18)."""
+    try:
+        if os.environ.get('HARNESS_STATE_DIR'):
+            return []
+        import release_watch
+        lines = list(release_watch.notes())
+        root = root or ROOT
+        harness_repo = (os.path.isfile(os.path.join(root, 'install.py'))
+                        and os.path.isfile(os.path.join(root, 'templates', 'harness', 'harness.py')))
+        if harness_repo:
+            return lines
+        lines = [l for l in lines if not str(l).startswith('NEW MODEL:')]
+        try:
+            pins = release_watch.route.read_pins()
+            seen = release_watch._part(pins, 'new')
+        except Exception:
+            seen = {}
+        filed, closed = set(), set()
+        try:
+            with open(os.path.join(root, '.claude', 'harness', 'state', 'harness_wait'), encoding='utf-8') as f:
+                for path in [ln.strip() for ln in f.read().split('\n') if ln.strip()]:
+                    t = read_ticket(path)
+                    filed.add(t.get('incident'))
+                    if t.get('status') not in (None, '', 'open'):
+                        closed.add(t.get('incident'))
+        except Exception:
+            pass
+        for mid in release_watch.waiting_ids():
+            try:
+                # 2026-12-22: the harness session had closed the shared ticket, but the model was
+                # not in pins['decided'] (it was only marked pitched), so the wait showed for ever. A closed
+                # ticket is the harness session's decision: the project goes on.
+                if 'model:' + mid in closed:
+                    continue
+                if 'model:' + mid not in filed:
+                    subprocess.run(
+                        [sys.executable, os.path.join(root, '.claude', 'harness', 'harness.py'), 'harness-bug',
+                         'New model %s: waiting for the harness session to adopt or skip it' % mid,
+                         '--detail', 'Release watch saw new model %s (seen %s). Project sessions do not pitch new '
+                         'models; the harness session checks it and adopts or skips it (owner 2026-12-18).'
+                         % (mid, str(seen.get(mid, ''))[:10]),
+                         '--tested', 'not run: release watch notice at session start',
+                         '--incident', 'model:' + mid],
+                        cwd=root, timeout=60, capture_output=True, text=True)
+                lines.append('NEW MODEL WAIT: %s was reported to the harness session (shared ticket). Do no task '
+                             'work until it is adopted or skipped; a prompt arrives then. Do not pitch it to the '
+                             'owner.' % mid)
+            except Exception:
+                pass
+        return lines
+    except Exception:
+        return []
+
+
 def last_cp():
     """-> (header, block text) of the last '## CP' block in the RESUME."""
     try:
@@ -2194,6 +3340,219 @@ def last_cp():
         return '', ''
     block = text[i + 1:].strip()
     return block.split('\n', 1)[0], block
+
+
+SCRATCH_RE = re.compile(r'/tmp/claude-\d+/s/[\w.-]+/scratchpad')
+RESCUE_CAP = 2 << 30                     # bytes copied per rescue at most
+
+
+def tmp_paths(block):
+    """-> existing paths under /tmp or /var/tmp (the session scratchpad included) that a CP block names."""
+    found = []
+    for m in re.finditer(r"""(?<![\w.~/-])/(?:var/)?tmp/[^\s`'"<>|;,()\[\]{}]+""", block or ''):
+        path = m.group(0).rstrip('.:')
+        if path not in found and os.path.exists(path):
+            found.append(path)
+    return found
+
+
+def scratch_dirs(transcript, tail=4 << 20):
+    """-> existing session scratchpad dirs the newest part of the transcript names."""
+    try:
+        with open(transcript, 'rb') as f:
+            f.seek(max(0, os.path.getsize(transcript) - tail))
+            text = f.read().decode('utf-8', 'ignore')
+    except (OSError, TypeError):
+        return []
+    out = []
+    for d in SCRATCH_RE.findall(text):
+        if d not in out and os.path.isdir(d):
+            out.append(d)
+    return out
+
+
+def rescue_dir():
+    return os.path.join(STATE, 'rescue')
+
+
+def rescue_path(path):
+    """-> where rescue_tmp keeps its copy of a /tmp path."""
+    return os.path.join(rescue_dir(), path.lstrip('/'))
+
+
+def _rescue_manifest():
+    try:
+        return json.load(open(os.path.join(rescue_dir(), 'manifest.json')))
+    except (OSError, ValueError):
+        return {}
+
+
+def rescue_tmp(block=None, transcript=None):
+    """Keep /tmp work on disk: copy the session scratchpad dirs the transcript names and every existing /tmp path
+    the last CP block names into state/rescue/ (kept by ./hx update), changed files only, at most RESCUE_CAP bytes.
+    Runs at every turn end and at park/compact; restore_tmp puts the copies back after a reboot wiped /tmp
+    (bug 20261216-072145: a reboot during a park took a scratchpad script and its job output).
+    -> [src] kept this time."""
+    import shutil
+    if block is None:
+        block = last_cp()[1]
+    srcs = tmp_paths(block) + [d for d in scratch_dirs(transcript) if d]
+    done, budget, seen = [], RESCUE_CAP, set()
+    for src in srcs:
+        if src in seen or any(src.startswith(k + '/') for k in seen):
+            continue
+        seen.add(src)
+        if os.path.isdir(src) and len(src.strip('/').split('/')) < 4:
+            clog('rescue: %s not copied, too broad a dir' % src)
+            continue
+        files = [src]
+        if os.path.isdir(src):
+            files = [os.path.join(d, n) for d, _, names in os.walk(src) for n in names]
+        for f in files:
+            try:
+                if not os.path.isfile(f) or os.path.islink(f):
+                    continue
+                st = os.stat(f)
+                dst = rescue_path(f)
+                if os.path.exists(dst):
+                    dt = os.stat(dst)
+                    if dt.st_mtime >= st.st_mtime and dt.st_size == st.st_size:
+                        continue
+                if st.st_size > budget:
+                    clog('rescue: %s skipped, over the %d MiB cap' % (f, RESCUE_CAP >> 20))
+                    continue
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(f, dst + '.part')
+                os.replace(dst + '.part', dst)
+                budget -= st.st_size
+            except OSError as e:
+                clog('rescue: %s not copied: %s' % (f, e))
+        done.append(src)
+    man = _rescue_manifest()
+    if done or man:
+        n = len(man)
+        man = prune_rescue(man)
+        now = int(time.time())
+        for src in done:
+            man[src] = now
+        if not done and len(man) == n:
+            return done
+        try:
+            os.makedirs(rescue_dir(), exist_ok=True)
+            tmp = os.path.join(rescue_dir(), 'manifest.json.part')
+            json.dump(man, open(tmp, 'w'), indent=0, sort_keys=True)
+            os.replace(tmp, os.path.join(rescue_dir(), 'manifest.json'))
+        except OSError as e:
+            clog('rescue: manifest not written: %s' % e)
+    return done
+
+
+def boot_time():
+    """-> epoch of the last boot (a WSL restart counts), 0 when unknown."""
+    try:
+        for line in open('/proc/stat'):
+            if line.startswith('btime '):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def prune_rescue(man, boot=None):
+    """Drop the copy of a path deleted on purpose (gone, no boot since it was last kept) or kept over 30 days ago,
+    so a cleaned-up scratch dir is never brought back. -> the manifest left."""
+    import shutil
+    boot = boot_time() if boot is None else boot
+    now = time.time()
+    for src, kept in list(man.items()):
+        if (not os.path.exists(src) and boot and boot < kept) or now - kept > 30 * 86400:
+            copy = rescue_path(src)
+            shutil.rmtree(copy, ignore_errors=True) if os.path.isdir(copy) else None
+            try:
+                os.remove(copy)
+            except OSError:
+                pass
+            del man[src]
+    return man
+
+
+def restore_tmp():
+    """Session start: put back every rescued /tmp path that is gone (a reboot wiped /tmp). -> [src] restored."""
+    import shutil
+    back = []
+    boot = boot_time()
+    for src, kept in sorted(_rescue_manifest().items()):
+        copy = rescue_path(src)
+        if os.path.exists(src) or not os.path.exists(copy) or (boot and kept > boot):
+            continue
+        try:
+            if os.path.isdir(copy):
+                shutil.copytree(copy, src, dirs_exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(src), exist_ok=True)
+                shutil.copy2(copy, src)
+            back.append(src)
+        except OSError as e:
+            clog('restore: %s not restored: %s' % (src, e))
+    return back
+
+
+def restored_note():
+    """Session start: restore what a reboot wiped. -> the TMP RESTORED note, or '' when nothing was put back."""
+    try:
+        restored = restore_tmp()
+    except Exception as e:
+        clog('restore at start failed: %s' % e)
+        return ''
+    if not restored:
+        return ''
+    return ('TMP RESTORED: /tmp was wiped (reboot); the harness put back %d path(s) from %s/: %s. '
+            'Jobs that ran there were killed: rerun what is still needed.' % (
+                len(restored), os.path.relpath(rescue_dir(), ROOT), ', '.join(restored[:8])))
+
+
+def remember_session(p):
+    """Keep the session running in the project's tmux session, so `hx start` can resume it. -> True when it is."""
+    import session_pick
+    if not (os.environ.get('TMUX') and p.get('session_id') and session_pick.tmux_owns_project(
+            CONFIG.get('tmux_session', ''), tmux_display('#S'), tmux_display('#{pane_current_path}'), ROOT)):
+        return False
+    os.makedirs(STATE, exist_ok=True)  # under ./hx verify its own HARNESS_STATE_DIR, never the live file
+    open(os.path.join(STATE, 'session'), 'w').write(p['session_id'] + '\n')
+    # The account the session lives in: `hx start` from a fresh shell (console restore) has no
+    # CLAUDE_CONFIG_DIR, so `claude --resume` looked in ~/.claude: "No conversation found" (owner 2026-11-22).
+    open(os.path.join(STATE, 'session_config_dir'), 'w').write(os.environ.get('CLAUDE_CONFIG_DIR', '') + '\n')
+    return True
+
+
+def paused_start(p, transcript, pause):
+    """SessionStart under a tripped spend guard. -> the hook output. The session records, the /tmp restore and
+    the checkpoint cost no tokens and nothing retries them after the release (bug 20261224-113423); nothing
+    that types into the pane, spawns or spends runs here."""
+    parts = [pause]
+    note = restored_note()              # first: nothing below may keep /tmp empty
+    if note:
+        parts.append(note)
+    crash = None
+    try:
+        crash = recover_crash(transcript)
+        set_turn('idle')
+        remember_session(p)
+        write_session_record(p, 'idle', inspect(transcript)[0])
+    except Exception as e:
+        clog('session not recorded at paused start: %s' % e)
+    head, block = last_cp()
+    if block:
+        parts.append('RESUME (last checkpoint of ' + RESUME_REL + '; continue from it after the resume, '
+                     'do not re-read the whole file):\n' + brief(block))
+    if crash:
+        try:
+            import crash_recovery
+            parts.append(crash_recovery.note(crash, head))
+        except Exception:
+            pass
+    return {'systemMessage': pause, 'hookSpecificOutput': {'hookEventName': 'SessionStart',
+                                                           'additionalContext': '\n'.join(parts)}}
 
 
 def brief(block, cap=2600):
@@ -2332,9 +3691,13 @@ def mode_note(only_ended=False):
         return ''
 
 
-def agents_live(mode='', p=None, state=STATE, now=None):
+def agents_live(mode='', p=None, state=STATE, now=None, transcript=None):
     """Background subagents still running, kept by SubagentStart/SubagentStop in state/agents_live
-    ({agent_id: start epoch}; an entry older than 3 hours counts as lost). Returns the live count."""
+    ({agent_id: start epoch}; an entry older than 3 hours counts as lost). Returns the live count.
+    Bug 20261218-130050-DeviceHostLab: SubagentStop never fired for background agents the conductor stopped
+    with TaskStop (or that ended across a compaction), so their entries refused ./hx park for 3 hours. With a
+    transcript, an entry the transcript shows as ended (a <task-notification> with its <task-id> and a
+    <status>, or a TaskStop naming it) is dropped and the file rewritten."""
     import time
     now = now or time.time()
     path = os.path.join(state, 'agents_live')
@@ -2344,6 +3707,16 @@ def agents_live(mode='', p=None, state=STATE, now=None):
         live = {}
     live = {k: v for k, v in live.items() if now - float(v) < 3 * 3600}
     aid = str((p or {}).get('agent_id') or '')
+    ended = _ended_task_ids(transcript, set(live)) if transcript and live and mode not in (
+        'agentstart', 'agentstop') else set()
+    if ended:
+        for k in ended:
+            live.pop(k, None)
+        try:
+            with open(path, 'w') as f:
+                json.dump(live, f)
+        except OSError:
+            pass
     if aid and mode in ('agentstart', 'agentstop'):
         if mode == 'agentstart':
             live[aid] = now
@@ -2358,28 +3731,20 @@ def agents_live(mode='', p=None, state=STATE, now=None):
     return len(live)
 
 
-def bg_tasks_live(transcript, now=None, tail=8 << 20):
-    """Background shells and monitors of this session still running, from its transcript tail: a start is a
-    tool result with backgroundTaskId (Bash) or taskId (Monitor, with timeoutMs); an end is a
-    <task-notification> carrying that <task-id> and a <status>, or a TaskStop call naming it. A Bash task
-    older than 6 hours, or a monitor past its timeout, counts as lost. Owner 2026-11-21: "there is an alert
-    for a project but its not waiting for input" (a project ended its turn with 1 shell and 1 monitor still running;
-    their notification wakes the session, not the owner)."""
-    import time
-    now = now or time.time()
-    if not transcript:
-        return 0
+def _ended_task_ids(transcript, ids, tail=32 << 20):
+    """Which of ids the transcript tail shows as ended: a task-notification (user message, queued command or
+    queue operation) carrying <task-id>ID</task-id> and a <status>, or an assistant TaskStop call naming ID."""
     try:
         with open(transcript, 'rb') as f:
             f.seek(0, 2)
             size = f.tell()
             f.seek(max(0, size - tail))
             data = f.read()
-    except OSError:
-        return 0
-    started, ended = {}, set()
+    except (OSError, TypeError):
+        return set()
+    ended = set()
     for line in data.split(b'\n'):
-        if not (b'askId' in line or b'<task-id>' in line or b'TaskStop' in line):
+        if not (b'<task-id>' in line or b'TaskStop' in line):
             continue
         try:
             r = json.loads(line)
@@ -2387,8 +3752,78 @@ def bg_tasks_live(transcript, now=None, tail=8 << 20):
             continue
         if not isinstance(r, dict):
             continue
+        kind = r.get('type')
+        if kind in ('user', 'queue-operation', 'attachment'):
+            text = json.dumps(r)
+            if '<status>' in text:
+                for tid in re.findall(r'<task-id>([A-Za-z0-9_-]+)</task-id>', text):
+                    if tid in ids:
+                        ended.add(tid)
+        elif kind == 'assistant':
+            content = (r.get('message') or {}).get('content') if isinstance(r.get('message'), dict) else None
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get('type') == 'tool_use' and b.get('name') == 'TaskStop':
+                    inp = b.get('input') or {}
+                    tid = str(inp.get('task_id') or inp.get('shell_id') or '')
+                    if tid in ids:
+                        ended.add(tid)
+    return ended
+
+
+def bg_tasks_live(transcript, now=None, tail=8 << 20):
+    """Background shells and monitors of this session still running, from its transcript tail: a start is a
+    tool result with backgroundTaskId (Bash) or taskId (Monitor, with timeoutMs); an end is a
+    <task-notification> carrying that <task-id> and a <status>, or a TaskStop call naming it. A Bash task
+    older than 6 hours, or a monitor past its timeout, counts as lost. Owner 2026-11-21: "there is an alert
+    for a project but its not waiting for input" (a project ended its turn with 1 shell and 1 monitor still running;
+    their notification wakes the session, not the owner)."""
+    return len(_live_bg_task_ids(transcript, now, tail))
+
+
+def _live_bg_task_ids(transcript, now=None, tail=8 << 20, *, shells_only=False):
+    import time
+    now = now or time.time()
+    if not transcript:
+        return []
+    try:
+        with open(transcript, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            data = f.read()
+    except OSError:
+        return []
+    started, ended = {}, set()
+    for line in data.split(b'\n'):
+        if not (b'askId' in line or b'<task-id>' in line or b'TaskStop' in line or b'task_status' in line):
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        # Bug Acme 20261204-171918: two wait-loop shells started 9 h before an update-restart were past
+        # the 6-hour cap and counted lost, so /exit was typed and Claude Code's stop-background-tasks menu
+        # held the session. Claude Code writes a task_status attachment for each task still running at every
+        # compaction: a 'running' one renews the task's life from its own time (and adds a task whose start
+        # fell outside the tail); any other status ends it. Subagents (local_agent) are agents_live's.
+        att = r.get('attachment')
+        if isinstance(att, dict) and att.get('type') == 'task_status' and att.get('taskId'):
+            ttype = str(att.get('taskType') or '')
+            if ttype != 'local_agent' and not (shells_only and ttype != 'local_bash'):
+                tid = str(att['taskId'])
+                if att.get('status') == 'running':
+                    try:
+                        t0 = datetime.fromisoformat(str(r.get('timestamp', '')).replace('Z', '+00:00')).timestamp()
+                    except ValueError:
+                        t0 = now
+                    started[tid] = max(started.get(tid, 0), t0 + 6 * 3600)
+                else:
+                    ended.add(tid)
+            continue
         tur = r.get('toolUseResult')
-        if isinstance(tur, dict) and (tur.get('backgroundTaskId') or tur.get('taskId')):
+        if isinstance(tur, dict) and (tur.get('backgroundTaskId') or (not shells_only and tur.get('taskId'))):
             tid = str(tur.get('backgroundTaskId') or tur.get('taskId'))
             try:
                 t0 = datetime.fromisoformat(str(r.get('timestamp', '')).replace('Z', '+00:00')).timestamp()
@@ -2407,7 +3842,46 @@ def bg_tasks_live(transcript, now=None, tail=8 << 20):
                 if isinstance(b, dict) and b.get('type') == 'tool_use' and b.get('name') == 'TaskStop':
                     inp = b.get('input') or {}
                     ended.add(str(inp.get('task_id') or inp.get('shell_id') or ''))
-    return sum(1 for tid, until in started.items() if tid not in ended and now < until)
+    return [tid for tid, until in started.items() if tid not in ended and now < until]
+
+
+def live_work(transcript):
+    """Background subagents plus background shells and monitors of the session (owner 2026-12-02, task
+    stoppage: housekeeping never stops a valid running task)."""
+    return agents_live(transcript=transcript) + (bg_tasks_live(transcript) if transcript else 0)
+
+
+def type_after_live_work(pane, text, what, transcript, confirm=False, stale=None, cap=None):
+    """type_when_idle, but only while no background work runs: waits for it to end (up to cap s, default
+    HARNESS_HELPER_MAX) and counts it again inside the stale check, right before the text is typed.
+    -> type_when_idle's result; None when work still ran at the cap (logged)."""
+    import time
+    end = time.time() + (cap if cap is not None else int(os.environ.get('HARNESS_HELPER_MAX', 21600)))
+    said = False
+    while True:
+        n = live_work(transcript)
+        if n:
+            if time.time() >= end:
+                clog('%s not typed: %d background subagent(s) or shell(s) still running at the wait cap' % (what, n))
+                return None
+            if not said:
+                clog('%s: waiting for %d background subagent(s) or shell(s) to end' % (what, n))
+                said = True
+            time.sleep(5)
+            continue
+        hit = []
+
+        def check():
+            m = live_work(transcript)
+            if m:
+                hit.append(m)
+                return '%d background subagent(s) or shell(s) started while waiting' % m
+            return stale() if stale else None
+        r = type_when_idle(pane, text, what, confirm=confirm, stale=check)
+        if r is None and hit:
+            said = False
+            continue
+        return r
 
 
 def _helper_waiting(state, own_restart=False):
@@ -2447,7 +3921,7 @@ def attention_value(mode, p, state=STATE):
         return 'waiting'                       # the question dialog opens now; PostToolUse clears it
     elif mode != 'stop':
         return None if mode in ('prompt', 'tool', 'pre', 'agentstart', 'agentstop', 'start', 'precompact') else ''
-    if _helper_waiting(state) or os.path.exists(os.path.join(state, 'parked')) or agents_live(state=state):
+    if _helper_waiting(state) or os.path.exists(os.path.join(state, 'parked')) or agents_live(state=state, transcript=p.get('transcript_path')):
         return None
     if mode == 'stop' and bg_tasks_live(p.get('transcript_path')):
         return None
@@ -2500,11 +3974,9 @@ def asks_owner(p):
 def pane_runs_me(pane, pid=None, parent=None):
     """True when the tmux pane's own process is an ancestor of this process (the hook runs under the
     Claude in that pane). No /proc to walk: True, as before this check."""
-    import subprocess
     try:
-        root = int(subprocess.run(['tmux', 'display', '-p', '-t', pane, '#{pane_pid}'], capture_output=True,
-                                  text=True, timeout=2).stdout.strip())
-    except (OSError, ValueError, subprocess.SubprocessError):
+        root = int(session_api.display(pane, '#{pane_pid}', run=_session_run(2)).strip())
+    except (session_api.SessionError, OSError, ValueError, subprocess.SubprocessError):
         return False
     if parent is None:
         if not os.path.isdir('/proc/self'):
@@ -2542,12 +4014,350 @@ def mark_attention(mode, p):
     # A flag is only set on the pane this hook's Claude really runs in; a test run never sets one.
     if value and (os.environ.get('HARNESS_NO_TMUX') or not pane_runs_me(pane)):
         return
-    args = ['tmux', 'set-option', '-p', '-t', pane] + (['@needs_input', '%s %d' % (value, time.time())] if value
-                                                       else ['-u', '@needs_input'])
+    option_value = '%s %d' % (value, time.time()) if value else None
     try:
-        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-    except (OSError, subprocess.SubprocessError):
+        session_api.set_option(pane, '@needs_input', option_value, run=_session_run(2))
+    except (session_api.SessionError, OSError, subprocess.SubprocessError):
         pass
+
+
+def tmux_display(fmt):
+    try:
+        output = session_api.display(None, fmt, run=_session_run(3))
+        return output[:-1] if output.endswith('\n') else output
+    except (session_api.SessionError, OSError, subprocess.SubprocessError, UnicodeError):
+        return ''
+
+
+def disk_note(*, tripped_only=False):
+    try:
+        import disk_guard
+        result = disk_guard.check(STATE, CONFIG, root=ROOT, run=subprocess.run)
+        if result['status'] == 'trip' or (not tripped_only and result['status'] == 'warn'):
+            return disk_guard.line(result)
+    except Exception:
+        pass
+    return ''
+
+
+def gemini_week_note():
+    """One Gemini week early-notice line (week_notice.py), or '' when there is none or on any error."""
+    try:
+        import spend_guard
+        import week_notice
+        guard = spend_guard._guard()
+        n = week_notice.notice(guard, cfg=guard.config)
+        return week_notice.text(n) if n else ''
+    except Exception:
+        return ''
+
+
+def quota_note_text():
+    """One QUOTA line (quota_note.py), or '' when there is none or on any error."""
+    try:
+        import quota_note
+        return quota_note.note() or ''
+    except Exception:
+        return ''
+
+
+def _announce_mod():
+    d = os.path.dirname(os.path.abspath(__file__))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import announce
+    return announce
+
+
+def _pane_tmux_session(pane):
+    if not pane or os.environ.get('HARNESS_NO_TMUX'):
+        return ''
+    try:
+        return session_api.display(pane, '#{session_name}', run=_session_run(3)).strip()
+    except Exception:
+        return ''
+
+
+def _announce_session_id(p):
+    pane = os.environ.get('TMUX_PANE', '')
+    name = _pane_tmux_session(pane) if pane else ''
+    if not name and os.environ.get('TMUX') and not os.environ.get('HARNESS_NO_TMUX'):
+        name = tmux_display('#S').strip()
+    return name or (p.get('session_id') if isinstance(p, dict) else '') or ''
+
+
+def _quiet_session(pane):
+    try:
+        ann = _announce_mod()
+        return bool(ann.quiet_session(_pane_tmux_session(pane) or tmux_session_name(), ROOT))
+    except Exception:
+        return False
+
+
+def _write_atomic(path, text):
+    import tempfile
+    d = os.path.dirname(path) or '.'
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.' + os.path.basename(path) + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _pending_block():
+    try:
+        ann = _announce_mod()
+        text = ann.take_pending(ROOT)
+        if not text or not text.strip():
+            return ''
+        marker = ann.pending_path(ROOT) + '.injected'
+        try:
+            os.makedirs(os.path.dirname(marker), exist_ok=True)
+            open(marker, 'w').write('1\n')
+        except OSError:
+            pass
+        return 'PENDING (notes that arrived while this session was quiet):\n' + text.rstrip('\n')
+    except Exception:
+        return ''
+
+
+def _stop_pending_block():
+    """Return a PENDING block once per pending content at Stop."""
+    try:
+        ann = _announce_mod()
+        current = ann.take_pending(ROOT)
+        if not current.strip() or _quiet_session(os.environ.get('TMUX_PANE', '')):
+            return ''
+        path = ann.pending_path(ROOT)
+        marker = path + '.injected'
+        shown = path + '.stop-shown'
+        try:
+            marked_at = os.stat(marker).st_mtime_ns
+        except FileNotFoundError:
+            marked_at = None
+        if marked_at is not None:
+            try:
+                with open(shown, encoding='utf-8') as f:
+                    stop_mark, _, stop_text = f.read().partition('\n')
+            except FileNotFoundError:
+                stop_mark, stop_text = '', ''
+            if stop_mark == str(marked_at):
+                # A note may have arrived while Stop wrote the injection marker.
+                if current.rstrip('\n') == stop_text:
+                    return ''
+            elif marked_at >= os.stat(path).st_mtime_ns:
+                # A prompt hook already injected these notes.
+                return ''
+        block = _pending_block()
+        if block:
+            _write_atomic(shown, '%s\n%s' % (os.stat(marker).st_mtime_ns, block.partition('\n')[2]))
+        return block
+    except Exception:
+        return ''
+
+
+def _clear_pending_if_injected():
+    try:
+        ann = _announce_mod()
+        marker = ann.pending_path(ROOT) + '.injected'
+        if os.path.exists(marker):
+            ann.clear_pending(ROOT)
+            try:
+                os.remove(marker)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def recover_crash(transcript):
+    try:
+        import crash_recovery
+        boot = crash_recovery.boot_id()
+        if not boot:
+            return None
+        try:
+            previous = json.loads(open_text(os.path.join(STATE, 'boot.json')))
+        except ValueError:
+            previous = {}
+        previous_boot = previous.get('boot_id') if isinstance(previous, dict) else None
+        if previous_boot == boot:
+            return None
+        turn_state = open_text(TURN_STATE)
+        tasks = None
+        if previous_boot:
+            codex_state = os.environ.get('HARNESS_CODEX_STATE') or os.path.join(STATE, 'codex')
+            try:
+                queue = json.loads(open_text(os.path.join(codex_state, 'queue.json')))
+            except ValueError:
+                queue = {}
+            tasks = queue.get('tasks') if isinstance(queue, dict) else None
+        shells = []
+        turn = turn_state.split()
+        bt = crash_recovery.boot_time()
+        if previous_boot:
+            try:
+                sid = open_text(os.path.join(STATE, 'session'))
+                if re.fullmatch(r'[A-Za-z0-9_-]{1,80}', sid):
+                    record = read_session_record(os.path.join(STATE, 'sessions', sid + '.json'))
+                    transcript = record.get('transcript') or transcript
+                at = int(turn[1]) if turn[:1] == ['busy'] and len(turn) > 1 and turn[1].isdigit() else bt
+                shells = _live_bg_task_ids(transcript, now=at, shells_only=True)
+            except Exception:
+                pass
+        return crash_recovery.detect(
+            STATE, boot, turn_state, tasks, background_tasks=shells,
+            boot_time=bt, recent_h=CONFIG.get('crash_recent_h', crash_recovery.DEFAULT_RECENT_H))
+    except Exception:
+        return None
+
+
+DISK_OWNER_ONLY = 'Only the owner allows a copy or sets the cap: the owner types ! ./hx disk allow-copy'
+
+
+def _disk_ledger():
+    import disk_ledger
+    return disk_ledger.Ledger(disk_ledger.disk_dir(), CONFIG)
+
+
+def _disk_host_mount(ledger, command):
+    """The vhdx host mount: config or the disk guard's cache; asked from Windows only for a bulk command."""
+    import disk_guard
+    import disk_preflight
+    cache = {}
+    try:
+        with open(os.path.join(STATE, 'disk_guard.json'), encoding='utf-8') as source:
+            cache = json.load(source)
+    except (OSError, ValueError):
+        pass
+    cache = cache if isinstance(cache, dict) else {}
+    mount = ledger.config.get('disk_host_mount') or cache.get('host_mount')
+    if mount or not disk_preflight._PREFILTER.search(command):
+        return mount
+    return disk_guard.resolve_host_mount(ledger.config, cache, os.environ, subprocess.run)
+
+
+def disk_block(mode, p):
+    """Disk safety events of the hook. Mode 'pre': the deny reason for an owner-only disk command, a
+    forged disk state write or a bulk copy the pre-flight refuses ('' = pass; a granted bulk command
+    has its claim written with session_id and tool_use_id). Mode 'tool': release that tool call's
+    claim. Mode 'start': the session start disk event. Any error fails open."""
+    try:
+        if CONFIG.get('disk_guard') is False:
+            return ''
+        if mode == 'start':
+            import disk_cap
+            disk_cap.on_event('start', CONFIG, ROOT)
+            return ''
+        if mode not in ('pre', 'tool'):
+            return ''
+        import disk_ledger
+        import disk_preflight
+        import spend_guard
+        if mode == 'pre' and (disk_preflight.owner_command(p) or disk_preflight.state_write_forged(p)):
+            return DISK_OWNER_ONLY
+        if spend_guard.tool_name(p.get('tool_name', '')) not in ('bash', 'ctx_execute'):
+            return ''
+        data = p.get('tool_input') or {}
+        data = data if isinstance(data, dict) else {}
+        command = str(data.get('command') or data.get('code') or '')
+        if not command:
+            return ''
+        ledger = _disk_ledger()
+        if mode == 'tool':
+            ledger.release_tool(p.get('session_id'), p.get('tool_use_id'), disk_ledger.cmd_sha(command),
+                                bool(data.get('run_in_background')))
+            return ''
+        reason, _claim = disk_preflight.check(
+            command, p.get('cwd') or ROOT, os.environ, ledger.config, ledger.statvfs, subprocess.run,
+            _disk_host_mount(ledger, command), ledger, STATE, project=ROOT,
+            session_id=p.get('session_id'), tool_use_id=p.get('tool_use_id'))
+        return reason or ''
+    except Exception as ex:
+        clog('disk hook error (%s): %r' % (mode, ex))
+        return ''
+
+
+def _cpu_config():
+    """The project config with the machine-wide harness-cpu config.json on top (it wins, as in cpu_lease)."""
+    import cpu_lease
+    merged = dict(CONFIG)
+    try:
+        with open(os.path.join(str(cpu_lease.cpu_dir()), 'config.json'), encoding='utf-8') as source:
+            machine = json.load(source)
+        if isinstance(machine, dict):
+            merged.update(machine)
+    except (OSError, ValueError):
+        pass
+    return merged
+
+
+def cpu_block(p):
+    """PreToolUse CPU pre-flight of a Bash or ctx_execute command: the deny reason for a heavy job
+    outside the queue or a job count over cpu_max_jobs ('' = pass). Off when config cpu_enforce is
+    false (default true). Any error fails open."""
+    try:
+        import cpu_preflight
+        import spend_guard
+        if spend_guard.tool_name(p.get('tool_name', '')) not in ('bash', 'ctx_execute'):
+            return ''
+        data = p.get('tool_input') or {}
+        data = data if isinstance(data, dict) else {}
+        command = str(data.get('command') or data.get('code') or '')
+        if spend_guard.tool_name(p.get('tool_name', '')) == 'ctx_execute':
+            command = cpu_preflight.commands(command, data.get('language'))
+        if not command:
+            return ''
+        config = _cpu_config()
+        if config.get('cpu_enforce', True) is False:
+            return ''
+        return cpu_preflight.heavy(command, config) or cpu_preflight.jobs_over(command, config) or ''
+    except Exception as ex:
+        clog('cpu hook error: %r' % ex)
+        return ''
+
+
+def cpu_overload_note():
+    """The CPU overload event of a PreToolUse or PostToolUse hook call (throttled inside
+    cpu_preflight.overload): '' or one 'CPU OVERLOAD: reniced <pid> <cmd> ...' line, which is also
+    appended to overload.log in the machine-wide cpu dir. Any error fails open."""
+    try:
+        import cpu_lease
+        import cpu_preflight
+        changed = cpu_preflight.overload(
+            cpu_preflight.real_load, os.cpu_count, cpu_preflight.real_list_procs, cpu_preflight.real_renice,
+            time.time, os.path.join(STATE, 'cpu_overload.json'), _cpu_config(),
+            ionice=cpu_preflight.real_ionice, self_pid=os.getpid())
+        if not changed:
+            return ''
+        line = 'CPU OVERLOAD: reniced ' + '; '.join(
+            '%s %s (%s%% CPU)' % (pid, ' '.join(str(cmd).split()), cpu) for pid, cmd, cpu in changed)
+        try:
+            directory = str(cpu_lease.cpu_dir())
+            os.makedirs(directory, exist_ok=True)
+            with open(os.path.join(directory, 'overload.log'), 'a', encoding='utf-8') as log:
+                log.write('%s %s\n' % (time.strftime('%Y-%m-%dT%H:%M:%S'), line))
+        except OSError as ex:
+            clog('cpu overload log error: %r' % ex)
+        return line
+    except Exception as ex:
+        clog('cpu overload error: %r' % ex)
+        return ''
+
+
+def _pre_deny(why, note='', decision='deny'):
+    """Print a PreToolUse decision; a CPU overload note rides along as additional context."""
+    out = {'hookEventName': 'PreToolUse', 'permissionDecision': decision, 'permissionDecisionReason': why}
+    if note:
+        out['additionalContext'] = note
+    print(json.dumps({'hookSpecificOutput': out}))
 
 
 def main():
@@ -2568,25 +4378,48 @@ def main():
         print('idle compaction: ' + idle_flag(ctx, idle_minutes(t), unsaved) + (
             ' ; harness idle watchdog compacts at ~%sm whatever the size' % CONFIG.get('idle_watch_min', 50)
             if CONFIG.get('idle_watch', True) else ''))
+        if CONFIG.get('idle_watch', True) and CONFIG.get('stall_nudge', True):
+            print('stall nudge: on at %sm idle (once per checkpoint Next step); now: %s' % (
+                CONFIG.get('stall_nudge_min', 5), stall_reason(t) or 'would nudge'))
         if os.path.exists(COMPACT_REQ):
             print('self-compaction queued for pane ' + open(COMPACT_REQ).read().strip())
         if pending_note():
             print(pending_note())
+        for line in nudge_lines():
+            print('nudge: ' + line)
         return 0
     if mode == 'compact':
         pane = os.environ.get('TMUX_PANE', '')
+        try:
+            rescue_tmp(transcript=newest_transcript())  # /tmp work is on disk before the context goes
+        except Exception as e:
+            clog('rescue at compact failed: %s' % e)
         if '--park' in sys.argv[2:]:
-            live = agents_live()
+            live = agents_live(transcript=newest_transcript())
             if live >= 1:
                 print('park: %d agent(s) still running; wait for them (or stop them), put their results in the checkpoint, then park again' % live)
                 return 1
             until = 0
+            owner = '--owner' in sys.argv[2:]           # /park: the owner's park, no wake-up (20261205-072605)
+            if owner and not owner_park_typed():
+                owner = False
+                print('park: --owner refused: the owner did not type /park this turn; this is a model park, which '
+                      'a harness-bug nudge or its --until time lifts (bug 20261211-055436-VoiceCloner)')
             if '--until' in sys.argv[2:]:
                 until = parse_when(sys.argv[sys.argv.index('--until') + 1] if sys.argv.index('--until') + 1 < len(sys.argv) else '')
                 if until is None:
                     print('park: --until takes "YYYY-MM-DD HH:MM" (local time, in the future) or an epoch')
                     return 1
             t = newest_transcript()
+            # 1.0.311 (ticket 20261203-062955): a background waiter shell still ran, so the /clear
+            # helper waited for it (up to HARNESS_HELPER_MAX) while park said "queued" and the session stayed
+            # loaded. Refuse up front and name the tasks, as for subagents.
+            shells = _live_bg_task_ids(t) if t else []
+            if shells:
+                print('park: %d background shell(s) or monitor(s) still running (%s); /clear would wait for them '
+                      'and the session would stay loaded. Wait for their notification (or TaskStop them), put their '
+                      'results in the checkpoint, then park again' % (len(shells), ', '.join(shells[:5])))
+                return 1
             ctx, unsaved = inspect(t) if t else (0, 0)
             if unsaved:
                 print('compact: refused, %d work call(s) are newer than %s; append a CP block or amendment line '
@@ -2594,21 +4427,34 @@ def main():
                 return 1
             if not pane:
                 _stop_queued_compact_helpers()
-                write_parked(until)
+                write_parked(until, owner)
+                if bg_session_pid():
+                    # Owner 2026-12-16: an agent-view (background) session is never stopped or moved for a park;
+                    # moving it into tmux showed as a crash (exit 143) in the agent view. It stays where it is.
+                    # Owner 2026-12-17 ("Clear if shown"): when a tmux pane shows it at turn end, /clear is typed
+                    # there (send_park with pane 'bg'); else it stays parked with its context.
+                    os.makedirs(STATE, exist_ok=True)
+                    open(COMPACT_REQ, 'w').write('bg park:%d\n' % until)
+                    print('park: saved; this is a Claude Code background session (agent view): it stays there. When '
+                          'this turn ends, /clear is typed into the tmux pane that shows it; if no pane shows it, it '
+                          'stays parked with its context (nothing runs while it waits). End the turn now (no more '
+                          'tool calls).')
+                    return 0
                 print('park: saved; not inside tmux, so type /clear yourself (checkpoint current, safe to /clear)')
                 return 0
             _stop_queued_compact_helpers()
-            write_parked(until)
+            write_parked(until, owner)
             os.makedirs(STATE, exist_ok=True)
             wait = 'park:%d' % until
             open(COMPACT_REQ, 'w').write('%s %s\n' % (pane, wait))
             print('park: queued; when this turn ends the Stop hook types /clear into pane %s (no summary, no '
                   'continue prompt)%s. End the turn now (no more tool calls).' % (
                       pane, '; a continue prompt follows at %s' % datetime.fromtimestamp(until).strftime('%Y-%m-%d %H:%M')
-                      if until else '; the session stays idle until the owner types'))
+                      if until and not owner else '; the session stays idle until the owner types'))
             return 0
         t = newest_transcript()
         if not pane:
+            # Owner 2026-12-16: an agent-view (background) session is never stopped or moved to compact it.
             print('compact: not inside tmux, so the session cannot type /compact itself; ask the user to type it')
             return 1
         ctx, unsaved = inspect(t) if t else (0, 0)
@@ -2659,8 +4505,53 @@ def main():
             os.remove(path)
         except OSError:
             pass
-        type_when_idle(pane, text, 'harness bug nudge')
+        # optional: argv[4] names the helper (a route pause must not supersede a harness bug nudge), argv[5] a
+        # pause.json whose status other than 'paused' means the pause was answered: then nothing is typed
+        what = sys.argv[4] if len(sys.argv) > 4 else 'harness bug nudge'
+        watch = sys.argv[5] if len(sys.argv) > 5 else ''
+        try:
+            ann = _announce_mod()
+            if ann.quiet_session(_pane_tmux_session(pane) or tmux_session_name(), ROOT):
+                ann.append_pending(ROOT, text)
+                nudge_log(what, 'pending', pane, 'quiet session')
+                return 0
+        except Exception:
+            pass
+
+        def answered():
+            try:
+                with open(watch) as f:
+                    state = json.load(f).get('status')
+            except (OSError, ValueError, AttributeError):
+                return None
+            return None if state == 'paused' else 'the pause was answered (%s)' % state
+        if watch:
+            r = type_when_idle(pane, text, what, wait=6 * 3600, stale=answered)
+        else:
+            r = note_when_idle(pane, text, what)
+        nudge_log(what, {True: 'typed', None: 'dropped'}.get(r, 'not typed'), pane)
         return 0
+    if mode == 'routedone':                   # routedone <pane> <textfile> <what> <finished epoch> [report.json]
+        pane = sys.argv[2] if len(sys.argv) > 2 else ''
+        path = sys.argv[3] if len(sys.argv) > 3 else ''
+        what = sys.argv[4] if len(sys.argv) > 4 else 'route done'
+        try:
+            with open(path) as f:
+                text = f.read()
+            os.remove(path)
+            finished = float(sys.argv[5])
+        except (OSError, ValueError, IndexError):
+            print('routedone: usage: routedone <pane> <textfile> <what> <finished epoch>', file=sys.stderr)
+            return 1
+        try:
+            ann = _announce_mod()
+            if ann.quiet_session(_pane_tmux_session(pane) or tmux_session_name(), ROOT):
+                ann.append_pending(ROOT, text)
+                nudge_log(what, 'pending', pane, 'quiet session')
+                return 0
+        except Exception:
+            pass
+        return route_done(pane, text, what, finished, sys.argv[6] if len(sys.argv) > 6 else '')
     if mode == 'screenverdict':          # self-test: screen text on stdin -> ok / the warning
         print(screen_verdict(sys.stdin.read()) or 'ok')
         return 0
@@ -2742,15 +4633,21 @@ def main():
         mark_attention(mode, p)
         if mode in ('pre', 'tool', 'stop'):
             p['hook_event_name'] = {'pre': 'PreToolUse', 'tool': 'PostToolUse', 'stop': 'Stop'}[mode]
+        if mode == 'tool' and p.get('tool_name') == 'AskUserQuestion':
+            if os.environ.get('HX_TICKETS_DIR') or not os.environ.get('HARNESS_STATE_DIR'):
+                log_ask_event(p.get('cwd') or ROOT, p.get('session_id', ''), p.get('tool_input'), p.get('tool_response'))
         if mode == 'pre':
             write_session_record(p)
         if mode == 'notify':
             return 0
+        # CPU overload event at every PreToolUse and PostToolUse (throttled, renice only, fails open).
+        cpu_note = cpu_overload_note() if mode in ('pre', 'tool') else ''
         if mode == 'pre':
             why = parked_block(p) or frozen_block(p)
+            if not why and p.get('tool_name') in ('Agent', 'Task'):
+                why = disk_note(tripped_only=True)
             if why:
-                print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
-                    'permissionDecision': 'deny', 'permissionDecisionReason': why}}))
+                _pre_deny(why, cpu_note)
                 return 0
             # Standing owner rules as hard refusals (1.0.61; bug: every project spawned Opus `worker` agents
             # instead of ./hx route run, and nothing stopped it). A broken rule module must not block tools.
@@ -2762,10 +4659,48 @@ def main():
                 rule = ''
             if rule:
                 clog('tool rule %s refused %s' % (rule, p.get('tool_name', '')))
-                print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
-                    'permissionDecision': 'deny', 'permissionDecisionReason': why}}))
+                _pre_deny(why, cpu_note)
                 return 0
         transcript = p.get('transcript_path', '')
+        if mode in ('start', 'stop'):
+            try:
+                import colab_job
+                colab_job.sweep(root=ROOT)
+            except Exception:
+                pass
+        colab_note = ''
+        if mode in ('pre', 'tool', 'start', 'stop', 'prompt'):
+            try:
+                import colab
+                if mode == 'pre':
+                    why = ''
+                    if colab.owner_only_command(p):
+                        why = 'Use ./hx colab for compute. Never run colab pay.'
+                    elif colab.question_forged(p):
+                        why = 'Send the Colab question to the owner without answers.'
+                    elif colab.state_write_forged(p):
+                        why = 'The harness manages Colab approval and latch files.'
+                    if why:
+                        _pre_deny(why + ' The owner can run ! ./hx colab allow JOB_ID or ! ./hx colab resume.',
+                                  cpu_note)
+                        return 0
+                elif mode == 'tool':
+                    job_id = colab.approved_job(p)
+                    if job_id:
+                        colab.allow(job_id, root=ROOT)
+                elif colab.tripped(ROOT):
+                    colab_note = 'COLAB TRIPPED: Colab jobs are blocked. The owner can run ! ./hx colab resume.'
+            except Exception:
+                pass
+        if mode in ('pre', 'tool', 'start'):
+            # Disk safety (pre-flight, claim release, session start event): own block, fails open.
+            why = disk_block(mode, p)
+            if not why and mode == 'pre':
+                # CPU pre-flight (owner 2026-12-17: the CPU queue is enforced): own check, fails open.
+                why = cpu_block(p)
+            if why and mode == 'pre':
+                _pre_deny(why, cpu_note)
+                return 0
         spend_note = ''
         guard = result = None
         if mode in ('pre', 'tool', 'stop', 'start', 'agentstart', 'agentstop'):
@@ -2780,6 +4715,16 @@ def main():
                         'permissionDecision': 'deny', 'permissionDecisionReason':
                         'Only the owner releases spend: stop and wait; the owner types ! ./hx spend resume'}}))
                     return 0
+                if mode == 'pre':
+                    try:
+                        import park_override
+                    except ImportError:
+                        park_override = None           # a missing module must not break the hook
+                    if park_override is not None and park_override.owner_command(p):
+                        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                            'permissionDecision': 'deny', 'permissionDecisionReason':
+                            'Only the owner grants a park override: stop and wait; the owner types ! ./hx park-override 30'}}))
+                        return 0
                 if mode == 'pre' and spend_guard.owner_only_command(p):
                     print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                         'permissionDecision': 'deny', 'permissionDecisionReason':
@@ -2790,6 +4735,11 @@ def main():
                     print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                         'permissionDecision': 'deny', 'permissionDecisionReason':
                         'Only the owner sets a route pick: it is set in the console Route view'}}))
+                    return 0
+                if mode == 'pre' and (spend_guard.owner_steer_command(p) or spend_guard.steer_forged(p)):
+                    print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                        'permissionDecision': 'deny', 'permissionDecisionReason':
+                        'Only the owner steers a route run: the owner types ! ./hx route steer RUN "text"'}}))
                     return 0
                 if mode == 'pre' and spend_guard.fallback_prompt_forged(p):
                     print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
@@ -2826,6 +4776,8 @@ def main():
                         except OSError:
                             pass
                     print(json.dumps({'systemMessage': pause}))
+                elif mode == 'start':
+                    print(json.dumps(paused_start(p, transcript, pause)))
                 else:
                     if mode == 'tool':
                         write_session_record(p, 'busy')     # PostToolUse clears the running tool even while paused
@@ -2843,9 +4795,11 @@ def main():
                     # Owner 2026-11-19: "Dont ask for the bash again". A shell output-cap miss is the
                     # model's to fix, so it is denied with the reason instead of prompting the owner.
                     shell = spend_guard.tool_name(p.get('tool_name', '')) in ('bash', 'ctx_execute')
-                    print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
-                        'permissionDecision': 'deny' if shell else 'ask',
-                        'permissionDecisionReason': reason + (': add | head, | tail or a count and run again' if shell else '')}}))
+                    _pre_deny(reason + (': add | head, | tail or a count and run again' if shell else ''),
+                              cpu_note, 'deny' if shell else 'ask')
+                elif cpu_note:
+                    print(json.dumps({'hookSpecificOutput': {
+                        'hookEventName': 'PreToolUse', 'additionalContext': cpu_note}}))
                 return 0
             if mode in ('agentstart', 'agentstop'):
                 return 0
@@ -2854,21 +4808,13 @@ def main():
                 os.remove(NOTES_SAID)              # a new session: every note may show again
             except OSError:
                 pass
+            crash = recover_crash(transcript)
             set_turn('idle')
             write_session_record(p, 'idle', inspect(transcript)[0])
             # Remember the session running in the project's tmux session, so `hx start` can resume it.
             try:
                 import subprocess
-                want = CONFIG.get('tmux_session', '')
-                if want and os.environ.get('TMUX') and p.get('session_id') and subprocess.run(
-                        ['tmux', 'display', '-p', '#S'], capture_output=True, text=True, timeout=3).stdout.strip() == want:
-                    state = STATE  # under ./hx verify its own HARNESS_STATE_DIR, never the live file
-                    os.makedirs(state, exist_ok=True)
-                    open(os.path.join(state, 'session'), 'w').write(p['session_id'] + '\n')
-                    # The account the session lives in: `hx start` from a fresh shell (console restore) has no
-                    # CLAUDE_CONFIG_DIR, so `claude --resume` looked in ~/.claude: "No conversation found" (owner 2026-11-22).
-                    open(os.path.join(state, 'session_config_dir'), 'w').write(
-                        os.environ.get('CLAUDE_CONFIG_DIR', '') + '\n')
+                if remember_session(p):
                     # Reopen closed feed tabs (CP205): `hx tabs` adds only the missing windows. Detached, no
                     # tokens; never under ./hx verify fixtures; config tabs_at_start false switches it off.
                     hx = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'harness.py')
@@ -2896,11 +4842,33 @@ def main():
                                      stderr=subprocess.DEVNULL, start_new_session=True)
             except Exception:
                 pass
+            proposer_ensure()
+            restored = restored_note()
             head, block = last_cp()
             parts = []
+            parts.extend(model_notes())
+            if restored:
+                parts.append(restored)
             if block:
                 parts.append('RESUME (last checkpoint of ' + RESUME_REL + '; continue from it, '
                              'do not re-read the whole file):\n' + brief(block))
+            if crash:
+                try:
+                    import crash_recovery
+                    parts.append(crash_recovery.note(crash, head))
+                except Exception:
+                    pass
+            disk = disk_note()
+            if disk and not said('disk', disk):
+                parts.append(disk)
+            wk = gemini_week_note()
+            if wk and not said('gemini_week', wk[:40], ttl=3600):
+                parts.append(wk)
+            q = quota_note_text()
+            if q and not said('quota', q[:60], ttl=900):
+                parts.append(q)
+            if colab_note:
+                parts.append(colab_note)
             # Tell the session whether Codex can take work (one line; nothing when it is switched off).
             try:
                 import subprocess
@@ -2928,6 +4896,9 @@ def main():
             wn = wait_note()
             if wn:
                 parts.append(wn)
+            pr = proposer_note()
+            if pr:
+                parts.append(pr)
             lw, lw_at = codex_long_wait()          # the notice line above already said it: not again at the first prompt
             if lw:
                 said('longwait', str(lw_at))
@@ -2944,12 +4915,32 @@ def main():
             r = rename_note(p, transcript)
             if r:
                 parts.append(r)
+            try:
+                ann = _announce_mod()
+                if ann.take_pending(ROOT).strip() and not _quiet_session(os.environ.get('TMUX_PANE', '')):
+                    pb = _pending_block()
+                    if pb:
+                        parts.append(pb)
+            except Exception:
+                pass
             if parts:
                 print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart',
                                                          'additionalContext': '\n'.join(parts)}}))
             return 0
         # A turn started by a task notification has no prompt hook, so tool calls also mark it busy;
         # a subagent's tool calls (payload has agent_id) say nothing about the main turn.
+        if mode == 'prompt' and (os.environ.get('HX_TICKETS_DIR') or not os.environ.get('HARNESS_STATE_DIR')):
+            log_owner_message(p.get('cwd') or ROOT, p.get('session_id', ''), p.get('prompt', ''), bool(p.get('agent_id')))
+        unpark_all_line = park_all_line = ''
+        if mode == 'prompt' and not p.get('agent_id'):
+            note_owner_park((p.get('prompt') or '').strip())
+            unpark_all_line = unpark_all_note(p.get('prompt') or '')
+            try:
+                import park_override
+                park_override.clear_park_request(ROOT)   # the owner is at work here again
+            except Exception:
+                pass
+            park_all_line = park_all_note(p.get('prompt') or '')
         if mode == 'prompt' and (p.get('prompt') or '').strip() == '/typo':
             # /typo: the prompt is erased and no turn starts (no set_turn('busy')); Claude Code's own /rewind
             # does the rewinding, typed into the pane by a detached helper once the turn is idle.
@@ -2985,6 +4976,26 @@ def main():
         z = zone(ctx)
         if mode == 'prompt':
             notes = [zone_note(ctx)] if z else []
+            if unpark_all_line:
+                notes.append(unpark_all_line)
+            if park_all_line:
+                notes.append(park_all_line)
+            # DEMO 20261205-072718: ./hx verify sets HARNESS_LIVE_NOTES=0 so notes read from live machine state (the
+            # harness source's VERSION ahead of the project, disk space, a tripped Colab) do not fail its
+            # 'small context: no reminder' check; the source had 1.0.343 in install.py while DEMO ran 1.0.342.
+            live = os.environ.get('HARNESS_LIVE_NOTES') != '0'
+            if colab_note and live:
+                notes.append(colab_note)
+            disk = disk_note() if live else ''
+            if disk and not said('disk', disk):
+                notes.append(disk)
+            if live:
+                wk = gemini_week_note()
+                if wk and not said('gemini_week', wk[:40], ttl=3600):
+                    notes.append(wk)
+                q = quota_note_text()
+                if q and not said('quota', q[:60], ttl=900):
+                    notes.append(q)
             try:
                 gave = open(GAVE_UP).read().strip()
                 os.remove(GAVE_UP)
@@ -3008,18 +5019,33 @@ def main():
                 notes.append(park_note())
             elif lw and ctx >= LONG_WAIT_MIN_TOKENS and not os.path.exists(COMPACT_REQ) and not said('longwait', str(lw_at)):
                 notes.append(lw)
-            ib = inbox_note()
+            ib = inbox_note() if live else ''  # live: an open ticket in the harness repo failed verify's small-context check
             if ib:
                 notes.append(ib)
             wn = wait_note()
             if wn:
                 notes.append(wn)
+            pr = proposer_note() if live else ''
+            if pr:
+                notes.append(pr)
+            bn = behind_note() if live else ''
+            if bn:
+                notes.append(bn)
             m = mode_note(only_ended=True)
             if m:
                 notes.append(m)
             r = rename_note(p, transcript)
             if r:
                 notes.append(r)
+            if live or os.environ.get('HARNESS_ANNOUNCE_DIR'):
+                try:
+                    ann = _announce_mod()
+                    notes.extend(ann.unseen_notes(_announce_session_id(p)))
+                except Exception:
+                    pass
+            pb = _pending_block()
+            if pb:
+                notes.append(pb)
             if notes:
                 print(json.dumps({'hookSpecificOutput': {
                     'hookEventName': 'UserPromptSubmit', 'additionalContext': '\n'.join(notes)}}))
@@ -3036,7 +5062,11 @@ def main():
                 open(state, 'w').write(str(z))
             if spend_note and said('spend', spend_note[len('SPEND WARNING: '):], 1800):
                 spend_note = ''
-            notes = ([zone_note(ctx)] if z > seen else []) + ([spend_note] if spend_note else [])
+            notes = (([zone_note(ctx)] if z > seen else []) + ([spend_note] if spend_note else [])
+                     + ([cpu_note] if cpu_note else []))
+            park_line = park_request_note(ROOT, agent=bool(p.get('agent_id')))
+            if park_line:
+                notes.append(park_line)
             if notes:
                 print(json.dumps({'hookSpecificOutput': {
                     'hookEventName': 'PostToolUse', 'additionalContext': '\n'.join(notes)}}))
@@ -3044,6 +5074,16 @@ def main():
         if mode == 'stop':
             record_state = None
             try:
+                rescue_tmp(transcript=transcript or p.get('transcript_path'))  # 20261216-072145
+            except Exception as e:
+                clog('rescue at stop failed: %s' % e)
+            try:
+                # Harness notes in pending.md go out first, before an accepted /compact too: COMPACT_REQ stays in
+                # place, so the next Stop (same notes, already shown: no block) carries it out.
+                pb = _stop_pending_block()
+                if pb:
+                    print(json.dumps({'decision': 'block', 'reason': pb}))
+                    return 0
                 # Background tasks survive a compaction, and the helper waits for turn_state idle, so they do
                 # not hold it back (they used to, silently, and the session ran on past the ceiling).
                 # The idle watchdog (time-based idle compaction): one detached watcher per project, started
@@ -3052,12 +5092,16 @@ def main():
                     watch_pane = os.environ['TMUX_PANE']
                     try:
                         import subprocess
-                        if pane_real(watch_pane) and pane_runs_me(watch_pane):
+                        watch_transcript = transcript or session_transcript(p.get('session_id', ''))
+                        if not watch_transcript:
+                            clog('stop hook: no transcript_path and none found for session %s; idle watchdog not '
+                                 'started' % (p.get('session_id', '') or '?'))
+                        elif pane_real(watch_pane) and pane_runs_me(watch_pane):
                             import tool_updates
                             watch_env = dict(os.environ, HARNESS_IDLE_SESSION=p.get('session_id', ''),
                                              HARNESS_IDLE_CLAUDE_PID=str(tool_updates.claude_pid()))
                             subprocess.Popen([sys.executable, os.path.abspath(__file__), 'idlewatch', watch_pane,
-                                              transcript], env=watch_env,
+                                              watch_transcript], env=watch_env,
                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                              stderr=subprocess.DEVNULL, start_new_session=True)
                     except Exception as ex:
@@ -3070,6 +5114,7 @@ def main():
                         write_epoch(COMPACT_QUEUED)   # before idle: a waiting continue helper must drop (1.0.136)
                         set_turn('idle')
                         record_state = 'idle'
+                        _clear_pending_if_injected()
                         # A newer Claude Code installed than the one running: restart on it after this compaction.
                         # Not with a Codex wait: that continue prompt waits for the reset; the next compaction restarts.
                         restart = ''
@@ -3083,6 +5128,7 @@ def main():
                         try:
                             subprocess.Popen([sys.executable, os.path.abspath(__file__), 'sendcompact', pane]
                                              + (['', restart] if restart else wait),
+                                             env=dict(os.environ, HARNESS_IDLE_TRANSCRIPT=transcript or ''),
                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                              stderr=subprocess.DEVNULL, start_new_session=True)
                             clog('stop hook started the /compact helper for %s' % pane)
@@ -3090,6 +5136,7 @@ def main():
                             clog('stop hook could not start the /compact helper for %s: %s' % (pane, ex))
                             open(GAVE_UP, 'a').write('%s harness: /compact helper not started (%s)\n' % (
                                 datetime.now().isoformat(timespec='seconds'), ex))
+                        park_request_at_stop(ROOT)
                         return 0
                     # Never drop a request silently: say why in the log, on the next prompt, and here.
                     calls = []
@@ -3142,6 +5189,17 @@ def main():
                 if not z or unsaved == 0 or p.get('stop_hook_active') or p.get('background_tasks'):
                     set_turn('idle')
                     record_state = 'idle'
+                    _clear_pending_if_injected()
+                    park_request_at_stop(ROOT)
+                    stop_msgs = [colab_note] if colab_note else []
+                    if os.environ.get('HARNESS_LIVE_NOTES') != '0' or os.environ.get('HARNESS_ANNOUNCE_DIR'):
+                        try:
+                            ann = _announce_mod()
+                            stop_msgs.extend(ann.unseen_notes(_announce_session_id(p)))
+                        except Exception:
+                            pass
+                    if stop_msgs:
+                        print(json.dumps({'systemMessage': '\n'.join(stop_msgs)}))
                     return 0
                 print(json.dumps({'decision': 'block', 'reason':
                       'CONTEXT %s: %s, %d work call(s) not in the RESUME file (last: "%s"). Finish a nearly done task '

@@ -116,6 +116,36 @@ await check('toTray removes the pane and keeps validity',()=>{
   assert.deepEqual(toTray(FIX,'runs'),L.copy(FIX));
 });
 
+await check('addPane (ctrl-click) splits the largest pane instead of replacing one',()=>{
+  const {addPane}=L;
+  const gap=toTray(FIX,'core');
+  assert.deepEqual(addPane(gap,'runs').find(e=>e.pane==='runs'),{pane:'runs',col:8,row:0,w:4,h:3},'free slot first');
+  const before=panes(PRESETS.focus);
+  const a=addPane(PRESETS.focus,'runs');
+  assert.ok(validate(a));
+  for(const p of before)assert.ok(panes(a).includes(p),'kept '+p);
+  assert.deepEqual(a.find(e=>e.pane==='terminal'),{pane:'terminal',col:0,row:0,w:8,h:6});
+  assert.deepEqual(a.find(e=>e.pane==='runs'),{pane:'runs',col:8,row:2,w:4,h:2});
+  const b=addPane([{pane:'terminal',col:0,row:0,w:12,h:2},{pane:'alerts',col:0,row:2,w:12,h:4}],'logs');
+  assert.ok(validate(b));
+  assert.deepEqual(b.find(e=>e.pane==='alerts'),{pane:'alerts',col:0,row:2,w:6,h:4});
+  const c=addPane([{pane:'terminal',col:0,row:0,w:1,h:6}],'logs');
+  assert.ok(panes(c).includes('logs')&&panes(c).includes('terminal'));
+  assert.deepEqual(addPane(PRESETS.focus,'terminal'),L.copy(PRESETS.focus),'placed pane stays');
+  assert.match(src,/chip\.addEventListener\('click',\(\)=>api\.show\(id,\{add:true\}\)\)/,'a click on a tray chip adds');
+  assert.match(src,/apply\(\(add\?addPane:summon\)\(base,id\)\)/);
+});
+
+await check('nothing replaces the terminal',()=>{
+  const only=[{pane:'terminal',col:0,row:0,w:12,h:6}];
+  for(const l of [L.addPane(only,'runs'),summon(only,'runs'),swap(only,'runs','terminal'),swap(only,'terminal','runs')]){
+    assert.ok(validate(l));
+    assert.deepEqual(panes(l).sort(),['runs','terminal']);
+  }
+  const two=[{pane:'terminal',col:0,row:0,w:8,h:6},{pane:'alerts',col:8,row:0,w:4,h:6}];
+  assert.deepEqual(L.addPane(two,'runs').find(e=>e.pane==='terminal'),two[0],'the other pane is split');
+});
+
 await check('summon fills the first free slot, else replaces the smallest pane',()=>{
   const gap=toTray(FIX,'core');
   assert.deepEqual(freeSlot(gap),{col:8,row:0,w:4,h:3});
@@ -307,6 +337,37 @@ await check('track sizes round-trip through storage and reject junk',()=>{
 
 await check('template turns track weights into CSS grid tracks',()=>{
   assert.equal(L.template([1,2]),'minmax(0, 1fr) minmax(0, 2fr)');
+  assert.equal(L.template([1,2,3],2),'minmax(0, 1fr) minmax(0, 2fr) minmax(0, 0fr)');
+  assert.equal(L.usedRows([{pane:'a',col:0,row:0,w:6,h:4},{pane:'b',col:6,row:2,w:6,h:2}]),4);
+  assert.equal(L.usedRows([]),6);
+  assert.equal(L.usedRows(L.PRESETS.ops),6);
+});
+
+await check('jobqueue is a known pane, titled Queue',()=>{
+  assert.equal(KNOWN_PANES.includes('jobqueue'),true);
+  assert.equal(L.TITLES['jobqueue'],'Queue');
+  assert.equal(L.migrateQueue,undefined,'no migration drops its cells');
+});
+
+await check('saved layout keeps its jobqueue cell after load and save',()=>{
+  const saved=[{pane:'compose',col:0,row:0,w:6,h:4},{pane:'runs',col:6,row:0,w:6,h:2},{pane:'jobqueue',col:6,row:2,w:6,h:2},{pane:'alerts',col:0,row:4,w:12,h:2}];
+  for(const name of ['ops','focus','night']){
+    const got=parse(JSON.stringify(saved),name);
+    assert.deepEqual(got.find(e=>e.pane==='jobqueue'),{pane:'jobqueue',col:6,row:2,w:6,h:2},name+' keeps the jobqueue cell');
+  }
+  const got=parse(JSON.stringify(saved),'ops');
+  assert.deepEqual(got,saved);
+  assert.deepEqual(parse(L.serialize(got),'ops'),saved,'unchanged after save and reload');
+  // A layout that is only the queue pane loads as saved, not as the fallback preset.
+  const cell={pane:'jobqueue',col:0,row:0,w:12,h:6};
+  assert.deepEqual(parse(JSON.stringify([cell]),'ops'),[cell]);
+  assert.deepEqual(parse(JSON.stringify([cell]),'focus'),[cell]);
+  assert.ok(validate([cell]));
+  // Adding the queue pane keeps the terminal pane.
+  const added=L.addPane(L.copy(PRESETS.focus),'jobqueue');
+  assert.ok(added.some(e=>e.pane==='jobqueue'),'jobqueue added');
+  assert.ok(added.some(e=>e.pane==='terminal'),'terminal kept');
+  assert.ok(validate(added),problems(added).join(', '));
 });
 
 await check('branches pane: known, titled, in Focus with no hole; other presets unchanged',()=>{
@@ -497,6 +558,48 @@ await check('collapseEmpty prefers the terminal neighbour over a larger one',()=
   const r=L.collapseEmpty(input,new Set(['alerts']));
   assert.deepEqual(r.strip,['alerts']);
   assert.deepEqual(r.cells,[cc('runs',0,0,6,4),cc('terminal',6,0,6,4)]);
+});
+
+await check('Panes popover: #panes-btn toggles #tray.open, Reset preset restores the tab preset, chips keep ctrl-click add',()=>{
+  assert.match(src,/panes-btn/);
+  assert.match(src,/aria-expanded/);
+  assert.match(src,/classList\.toggle\('open'/);
+  assert.match(src,/resetLayout\(\)\{maxId=null;apply\(preset\(name\)\)/);
+  assert.match(src,/tray-reset/);
+  assert.match(css,/#tray\.open/);
+});
+
+// L is ./mc_layout.js, imported by load() above.
+const {tokenStats}=L;
+await check('tokenStats normal values',()=>{
+  const r=tokenStats({lifetime:1234567890,week:49000000,week_new:9000000,week_cached:40000000,share_pct:23.4,complete:true});
+  assert.equal(r.text,'lifetime 1.2B · week 49M · 23% of all');
+  for(const s of ['1,234,567,890','49,000,000','9,000,000','40,000,000','Claude tokens only'])assert.ok(r.title.includes(s),s+' in '+r.title);
+  // '9,000,000' is also a substring of '49,000,000': pin the new count on its own.
+  assert.match(r.title,/(^|[^\d,])9,000,000/);
+  assert.equal(tokenStats({lifetime:999950}).text,'lifetime 1M');
+});
+
+await check('tokenStats small share',()=>{
+  assert.ok(tokenStats({lifetime:1500,week:1000,share_pct:0.4}).text.endsWith(' · <1% of all'));
+  assert.ok(tokenStats({lifetime:1500,week:1000,share_pct:0}).text.endsWith(' · 0% of all'));
+});
+
+await check('tokenStats missing parts',()=>{
+  assert.equal(tokenStats({lifetime:1500,week:null}).text,'lifetime 1.5K');
+  assert.equal(tokenStats({lifetime:999,week:2000000}).text,'lifetime 999 · week 2M');
+  assert.equal(tokenStats({share_pct:50}),null);
+});
+
+await check('tokenStats incomplete',()=>{
+  const base={lifetime:1500,week:1000,share_pct:5};
+  assert.ok(tokenStats({...base,complete:false}).text.endsWith(' · counting…'));
+  assert.ok(!tokenStats({...base,complete:true}).text.includes('counting'));
+  assert.ok(!tokenStats(base).text.includes('counting'));
+});
+
+await check('tokenStats null input',()=>{
+  for(const v of [null,undefined,'x',5,{}])assert.equal(tokenStats(v),null);
 });
 
 if(failed){console.log(failed+' mc_layout test(s) failed');process.exit(1);}

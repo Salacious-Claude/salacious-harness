@@ -90,8 +90,17 @@ class InputTests(unittest.TestCase):
             ['tmux', 'load-buffer', '-b', 'hxaug', '-'],
             ['tmux', 'paste-buffer', '-p', '-d', '-b', 'hxaug', '-t', '%8'],
             ['tmux', 'send-keys', '-t', '%8', 'Enter']])
-        self.assertEqual(self.run.call_args_list[0].kwargs['input'], text)
+        self.assertEqual(self.run.call_args_list[0].kwargs['input'], text.encode())
         a.time.sleep.assert_called_once_with(0.15)
+
+    def test_send_text_default_goes_through_session_api(self):
+        with mock.patch.object(a._session_api(), 'raw_bytes') as raw_bytes:
+            self.assertIsNone(a.send_text('%8', 'line one\nline two'))
+        self.assertEqual(raw_bytes.call_args_list, [
+            mock.call('load-buffer', '-b', 'hxaug', '-', input=b'line one\nline two', timeout=5, run=None),
+            mock.call('paste-buffer', '-p', '-d', '-b', 'hxaug', '-t', '%8', input=None, timeout=5, run=None),
+            mock.call('send-keys', '-t', '%8', 'Enter', input=None, timeout=5, run=None),
+        ])
 
     def test_multiline_commands_are_one_paste_and_enter(self):
         text = 'a\n/compact\n!ls'
@@ -100,7 +109,7 @@ class InputTests(unittest.TestCase):
             ['tmux', 'load-buffer', '-b', 'hxaug', '-'],
             ['tmux', 'paste-buffer', '-p', '-d', '-b', 'hxaug', '-t', '%8'],
             ['tmux', 'send-keys', '-t', '%8', 'Enter']])
-        self.assertEqual(self.run.call_args_list[0].kwargs['input'], text)
+        self.assertEqual(self.run.call_args_list[0].kwargs['input'], text.encode())
 
     def test_duplicate_client_id_sends_once(self):
         first = self.send()
@@ -142,6 +151,11 @@ class InputTests(unittest.TestCase):
         a.interrupt('%8', run=self.run)
         self.assertEqual(self.run.call_args.args[0], ['tmux', 'send-keys', '-t', '%8', 'Escape'])
         self.assertEqual(self.run.call_count, 1)
+
+    def test_interrupt_default_goes_through_session_api(self):
+        with mock.patch.object(a._session_api(), 'raw_bytes') as raw_bytes:
+            self.assertIsNone(a.interrupt('%8'))
+        raw_bytes.assert_called_once_with('send-keys', '-t', '%8', 'Escape', input=None, timeout=5, run=None)
 
     def test_permission_failure_and_repeat(self):
         self.run.side_effect = PermissionError('denied')
@@ -201,8 +215,8 @@ class InputTests(unittest.TestCase):
         text = 'a\x1b[201~\n/quit\r\n!echo\rend\t' + ''.join(map(chr, range(32))) + '\x7f'
         a.send_text('%8', text, run=self.run)
         loaded = self.run.call_args_list[0].kwargs['input']
-        self.assertEqual(loaded, 'a[201~\n/quit\n!echo\nend\t\t\n\n')
-        self.assertNotIn('\x1b', loaded)
+        self.assertEqual(loaded, b'a[201~\n/quit\n!echo\nend\t\t\n\n')
+        self.assertNotIn(b'\x1b', loaded)
 
     def test_last_200_results_retained(self):
         for i in range(201):
@@ -348,6 +362,18 @@ class BridgeTests(unittest.TestCase):
                                  type=kind, **extra))
         return self.service.emit.call_args.kwargs
 
+    def idle_pane(self, other=None):
+        """Fake the pane capture as the idle input box; other tmux calls return `other`, or run as before."""
+        real = self.b.tmux
+        screen = ('─' * 20 + '\n❯ \n' + '─' * 20 + '\n').encode()
+
+        def tmux(*args):
+            if args[0] == 'capture-pane':
+                return screen
+            return real(*args) if other is None else other
+
+        return mock.patch.object(self.b, 'tmux', side_effect=tmux)
+
     def test_aug_refs_unknown_prefix(self):
         self.assertEqual(self.request('aug_refs', prefix='unknown', query='')['refs'], [])
         self.assertEqual(self.service.emit.call_args.args, ('aug_refs',))
@@ -427,7 +453,7 @@ class BridgeTests(unittest.TestCase):
         client.pane_allowed.return_value = True
         self.service.clients = {'$1': client}
         for kind in ('input', 'aug_send', 'aug_interrupt'):
-            with self.subTest(kind=kind), mock.patch.object(self.b, 'tmux', return_value=b'6'):
+            with self.subTest(kind=kind), self.idle_pane(b'6'):
                 self.request('aug_take')
                 self.service.aug_activity = {'$1': 5}
                 if kind == 'input':
@@ -501,7 +527,7 @@ class BridgeTests(unittest.TestCase):
                 self.request('aug_take')
                 self.request('aug_state')
                 activity.assert_called_with(expected)
-                with mock.patch.object(self.b.aug_input.time, 'sleep'):
+                with mock.patch.object(self.b.aug_input.time, 'sleep'), self.idle_pane():
                     self.request('aug_send', client_id=str(pin), text='hello')
                 self.assertEqual(self.run.call_args.args[0], ['tmux', 'send-keys', '-t', expected, 'Enter'])
                 self.request('aug_interrupt')
@@ -544,14 +570,14 @@ class BridgeTests(unittest.TestCase):
                 (dict(time=100, busy='idle', session_id='claude-1'), [dict(session_id='claude-1')], 'permission')]:
             self.row['status'] = status
             self.service.permissions.snapshot.return_value = permissions
-            with mock.patch.object(self.b, 'main_transcript', return_value=str(self.path)):
+            with mock.patch.object(self.b, 'main_transcript', return_value=str(self.path)), self.idle_pane():
                 self.assertEqual(self.request('aug_send', client_id='c', text='hello')['reason'], reason)
 
         self.run.assert_not_called()
 
     def test_dispatch_rejects_control_only_text(self):
         self.request('aug_take')
-        with mock.patch.object(self.service.aug.sender, 'send') as send:
+        with mock.patch.object(self.service.aug.sender, 'send') as send, self.idle_pane():
             result = self.request('aug_send', client_id='c', text='\x00\x01\x1b\x7f')
         self.assertFalse(result['ok'])
         self.assertEqual(result['reason'], 'empty')
@@ -574,14 +600,15 @@ class BridgeTests(unittest.TestCase):
 
     def test_delivered_and_stream_after_uuid(self):
         self.request('aug_take')
-        with mock.patch.object(self.b.aug_input.time, 'sleep'):
+        with mock.patch.object(self.b.aug_input.time, 'sleep'), self.idle_pane():
             self.assertTrue(self.request('aug_send', client_id='c', text='hello')['ok'])
         self.path.write_text(json.dumps(dict(type='user', uuid='u', message=dict(content='hello world'))) + '\n')
         result = self.request('aug_stream')
         self.assertEqual(result['deliveries']['c'], 'delivered')
         self.assertEqual(result['events'][0]['uuid'], 'u')
         self.assertEqual(self.request('aug_stream', after_uuid='u')['events'], [])
-        self.request('aug_send', client_id='c', text='hello')
+        with self.idle_pane():
+            self.request('aug_send', client_id='c', text='hello')
         self.assertEqual(self.run.call_count, 3)
 
 

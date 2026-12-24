@@ -37,6 +37,28 @@ export function esc(text){
   return String(text).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function fmtDuration(sec){
+  const s=Math.max(0,Math.floor(Number.isFinite(sec)?sec:0));
+  if(s<60)return `${s} s`;
+  if(s<3600)return `${Math.floor(s/60)} min`;
+  const h=Math.floor(s/3600);
+  const m=Math.floor((s%3600)/60);
+  return `${h}h ${m}m`;
+}
+
+export function fmtRunTime(started,ended,live,now=Date.now()){
+  if(typeof started!=='number'||!Number.isFinite(started))return '';
+  const months=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const d=new Date(started*1000);
+  const hh=String(d.getHours()).padStart(2,'0');
+  const mm=String(d.getMinutes()).padStart(2,'0');
+  let out=`${months[d.getMonth()]} ${d.getDate()} ${hh}:${mm}`;
+  if(d.getFullYear()!==new Date(now).getFullYear())out+=` ${d.getFullYear()}`;
+  if(live)out+=` \u00b7 running ${fmtDuration(now/1000-started)}`;
+  else if(typeof ended==='number'&&Number.isFinite(ended))out+=` \u00b7 ${fmtDuration(ended-started)}`;
+  return out;
+}
+
 export function runRows(reply){
   if(!reply||!Array.isArray(reply.runs))return [];
   return reply.runs.map(r=>({
@@ -47,6 +69,8 @@ export function runRows(reply){
     attempts:num(r?.attempts),
     tokens:num(r?.tokens),
     live:r?.live===true,
+    started:typeof r?.started==='number'&&Number.isFinite(r.started)?r.started:null,
+    ended:typeof r?.ended==='number'&&Number.isFinite(r.ended)?r.ended:null,
   }));
 }
 
@@ -740,21 +764,57 @@ export function pickerHtml(model){
   return `<section class="rt-picker" data-row="${esc(m.row)}"><div class="rt-pick-head"><span class="rt-pick-title">Next run</span></div>${pendingHtml}${errHtml}<div class="rt-pick-rows">${plannerRow}${rowPicker}${workerRows}${judgeRow}</div>${fallbackRow}${actions}</section>`;
 }
 
-function listHtml(reply){
+export function filterRuns(rows,filter){
+  const f=filter||{};
+  const q=str(f.q).trim().toLowerCase();
+  const group=str(f.status)||'all';
+  return rows.filter(r=>{
+    const st=normStatus(r.status);
+    if(group==='live'&&!r.live)return false;
+    if(group==='ok'&&st!=='ok'&&st!=='applied'&&st!=='pass')return false;
+    if(group==='fail'&&(st==='ok'||st==='applied'||st==='pass'||r.live))return false;
+    if(q&&!(r.run+' '+r.request+' '+r.status).toLowerCase().includes(q))return false;
+    return true;
+  });
+}
+
+const FILTER_GROUPS=[['all','All'],['live','Live'],['ok','Done'],['fail','Failed']];
+
+function toolbarHtml(filter){
+  const f=filter||{};
+  const group=str(f.status)||'all';
+  const chips=FILTER_GROUPS.map(([k,l])=>`<button type="button" class="rt-chip${k===group?' on':''}" data-filter="${k}">${l}</button>`).join('');
+  return `<div class="rt-toolbar"><input type="search" class="rt-filter-q" placeholder="Filter runs" value="${esc(str(f.q))}">${chips}</div>`;
+}
+
+function rowsHtml(rows){
+  if(!rows.length)return '<div class="rt-empty">no matching runs</div>';
+  return rows.map(r=>runRowHtml(r)).join('');
+}
+
+function listHtml(reply,filter){
   const rows=runRows(reply);
   if(!rows.length)return '<div class="rt-empty">no route runs</div>';
-  return rows.map(r=>{
+  return toolbarHtml(filter)+'<div class="rt-rows">'+rowsHtml(filterRuns(rows,filter))+'</div>';
+}
+
+function runRowHtml(r){
+  {
     const st=normStatus(r.status);
     const cls=r.live?'rt-run rt-live-row':'rt-run';
     const badge=r.live?'<span class="rt-live">live</span>':'';
+    const time=r.started!==null
+      ?`<span class="rt-time" title="${esc(new Date(r.started*1000).toISOString())}">${esc(fmtRunTime(r.started,r.ended,r.live,Date.now()))}</span>`
+      :'';
     return `<button type="button" class="${cls}" data-run="${esc(r.run)}">`
       +`<span class="rt-id">${esc(r.run)}</span>`
+      +time
       +`<span class="rt-status rt-${esc(st)}">${esc(r.status)}</span>`
       +badge
       +`<span class="rt-req">${esc(r.request)}</span>`
       +`<span class="rt-counts">${esc(r.slices)} slices · ${esc(r.attempts)} attempts · ${esc(r.tokens)} tok</span>`
       +`</button>`;
-  }).join('');
+  }
 }
 
 function isDetailError(detail){
@@ -764,8 +824,14 @@ function isDetailError(detail){
 
 function detailViewHtml(detail){
   const back='<button type="button" class="rt-back">Back</button>';
-  const live=detail?.live===true?'<div class="rt-live">live, refreshing every 5 s</div>':'';
-  return back+live+`<div class="rt-graph">${graphSvg(graphModel(detail))}</div>`+detailsHtml(detail);
+  const started=typeof detail?.started==='number'&&Number.isFinite(detail.started)?detail.started:null;
+  const ended=typeof detail?.ended==='number'&&Number.isFinite(detail.ended)?detail.ended:null;
+  const isLive=detail?.live===true;
+  const time=started!==null
+    ?`<div class="rt-time" title="${esc(new Date(started*1000).toISOString())}">${esc(fmtRunTime(started,ended,isLive,Date.now()))}</div>`
+    :'';
+  const live=isLive?'<div class="rt-live">live, refreshing every 5 s</div>':'';
+  return back+time+live+`<div class="rt-graph">${graphSvg(graphModel(detail))}</div>`+detailsHtml(detail);
 }
 
 function findMatch(target,cls,attr){
@@ -876,22 +942,27 @@ function getSlots(body){
   if(!body||typeof body.querySelector!=='function')return null;
   const pickSlot=body.querySelector('.rt-pick-slot');
   const viewSlot=body.querySelector('.rt-view-slot');
+  const detailSlot=body.querySelector('.rt-detail-slot');
   if(pickSlot&&viewSlot&&typeof pickSlot.innerHTML==='string'&&typeof viewSlot.innerHTML==='string'){
-    return {pickSlot,viewSlot};
+    return {pickSlot,viewSlot,detailSlot:detailSlot&&typeof detailSlot.innerHTML==='string'?detailSlot:null};
   }
   return null;
 }
 
 function composeHtml(pickHtml,viewHtml){
   if(!pickHtml)return viewHtml;
-  return `<div class="rt-pick-slot">${pickHtml}</div><div class="rt-view-slot">${viewHtml}</div>`;
+  return `<button type="button" class="rt-next-toggle" aria-label="Collapse next run">Next run</button><div class="rt-pick-slot">${pickHtml}</div><div class="rt-view-slot">${viewHtml}</div><div class="rt-detail-slot"></div>`;
 }
 
 function writeView(body,state,viewHtml){
   state.viewHtml=viewHtml;
   const slots=getSlots(body);
   if(slots){
+    const det=slots.detailSlot;
+    // A run detail opens in its own slide-over slot so the run list stays visible beside it.
+    if(det&&typeof viewHtml==='string'&&viewHtml.includes('rt-back')){det.innerHTML=viewHtml;return;}
     slots.viewSlot.innerHTML=viewHtml;
+    if(det)det.innerHTML='';
     return;
   }
   const pickHtml=state.picker.loaded?pickerHtml(currentPickerModel(state)):'';
@@ -973,7 +1044,7 @@ export function render(body,reply,request){
   if(!body)return;
   let state=boundBodies.get(body);
   if(!state){
-    state={reply,request,seq:0,detailRun:null,detailLive:false,viewHtml:'',picker:makePickerState()};
+    state={reply,request,seq:0,detailRun:null,detailLive:false,viewHtml:'',picker:makePickerState(),filter:{status:'all',q:''},nextOpen:true};
     boundBodies.set(body,state);
     if(typeof body.addEventListener==='function'){
       body.addEventListener('click',ev=>{
@@ -1046,11 +1117,25 @@ export function render(body,reply,request){
             writePicker(body,state);
           });
         }
+        const chip=findMatch(ev?.target,'rt-chip','data-filter');
+        if(chip){
+          state.filter.status=getAttr(chip,'data-filter')||'all';
+          writeView(body,state,listHtml(state.reply,state.filter));
+          return;
+        }
+        if(findMatch(ev?.target,'rt-next-toggle',null)){
+          state.nextOpen=!state.nextOpen;
+          const slot=typeof body.querySelector==='function'?body.querySelector('.rt-pick-slot'):null;
+          const tg=typeof body.querySelector==='function'?body.querySelector('.rt-next-toggle'):null;
+          if(slot&&slot.classList)slot.classList.toggle('rt-collapsed',!state.nextOpen);
+          if(tg&&tg.classList)tg.classList.toggle('closed',!state.nextOpen);
+          return;
+        }
         if(findMatch(ev?.target,'rt-back',null)){
           state.seq++;
           state.detailRun=null;
           state.detailLive=false;
-          writeView(body,state,listHtml(state.reply));
+          writeView(body,state,listHtml(state.reply,state.filter));
           return;
         }
         const row=findMatch(ev?.target,'rt-run','data-run');
@@ -1134,6 +1219,15 @@ export function render(body,reply,request){
         writePicker(body,state);
       });
       body.addEventListener('input',ev=>{
+        const fq=findMatch(ev?.target,'rt-filter-q',null);
+        if(fq){
+          state.filter.q=str(fq.value);
+          const rowsEl=typeof body.querySelector==='function'?body.querySelector('.rt-rows'):null;
+          if(rowsEl&&typeof rowsEl.innerHTML==='string'){
+            rowsEl.innerHTML=rowsHtml(filterRuns(runRows(state.reply),state.filter));
+          }
+          return;
+        }
         const inp=findMatch(ev?.target,'rt-pick-fallback',null);
         if(!inp)return;
         const p=state.picker;
@@ -1148,7 +1242,14 @@ export function render(body,reply,request){
     state.detailRun=null;
     state.detailLive=false;
   }
-  writeView(body,state,listHtml(reply));
+  const typing=typeof body.querySelector==='function'?body.querySelector('.rt-filter-q'):null;
+  const rowsEl=typing&&typeof body.querySelector==='function'?body.querySelector('.rt-rows'):null;
+  if(typing&&rowsEl&&body.ownerDocument&&body.ownerDocument.activeElement===typing&&typeof rowsEl.innerHTML==='string'){
+    state.viewHtml=listHtml(reply,state.filter);
+    rowsEl.innerHTML=rowsHtml(filterRuns(runRows(reply),state.filter));
+    return;
+  }
+  writeView(body,state,listHtml(reply,state.filter));
 }
 
 export function load(body,HX){
@@ -1290,6 +1391,7 @@ export function mount(HX,opts){
 
   function open(){
     if(opened)return Promise.resolve();
+    HX?.officeView?.close();
     opened=true;
     const myEpoch=++epoch;
     doc?.body?.classList?.add?.('route-on');
@@ -1299,6 +1401,8 @@ export function mount(HX,opts){
       section.hidden=false;
       section.innerHTML='<div class="rt-empty">Loading route runs...</div>';
     }
+    const ws=byId('ws');
+    if(ws)ws.hidden=true;
     const btn=byId('routebtn');
     btn?.classList?.add?.('on');
     if(btn&&typeof btn.setAttribute==='function')btn.setAttribute('aria-pressed','true');
@@ -1345,6 +1449,8 @@ export function mount(HX,opts){
       bumpBodySeq(section);
       section.hidden=true;
     }
+    const ws=byId('ws');
+    if(ws)ws.hidden=false;
     const btn=byId('routebtn');
     btn?.classList?.remove?.('on');
     if(btn&&typeof btn.setAttribute==='function')btn.setAttribute('aria-pressed','false');

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Release watch: poll the vendor model lists once a day and FLAG model ids newer than the pins in route.MODELS.
-It only flags: it never upgrades a pin and writes nothing but its own JSON cache. All network goes through one
-injectable fetch(url, headers) -> str. The Google key is passed in by the caller, never printed or cached."""
+"""Release watch: poll the vendor model lists once a day. A newer version of a pinned model line (same family as a
+route.BUILTIN_MODELS id) is adopted automatically into the machine-wide pin file (route.read_pins / route.write_pins),
+unless that id was reverted for the route; a new model family is never adopted, only pitched to the owner. Besides
+the pin file it writes only its own JSON cache. All network goes through one injectable fetch(url, headers) -> str.
+The Google key is passed in by the caller, never printed or cached."""
 import json
 import os
 import re
@@ -18,6 +20,9 @@ import route  # noqa: E402
 
 DAY = 24 * 3600
 ALLOW = {'gpt-6.1-sol'}
+# Vendor-deprecated models are never flagged, adopted or pitched (owner 2026-12-14). The Gemini model list carries no
+# deprecation field, so known ones are listed here; a description that says deprecated is dropped as well.
+DEPRECATED = {'gemini-4-argon'}
 SOURCES = {
     'anthropic': {'url': 'https://docs.anthropic.com/en/docs/about-claude/models/overview',
                   'regex': r'claude-[a-z0-9.-]+'},
@@ -96,6 +101,8 @@ def newer_than_pins(found_ids, pinned_ids):
             continue
         pin = pins.get(r[:2])
         base = _strip_date(fid.strip())
+        if base in DEPRECATED:
+            continue
         if pin is None:
             if '-' in r[1] or r[2] < top[r[0]]:
                 continue
@@ -139,9 +146,71 @@ def _pinned_default():
     return [v[1] for v in route.MODELS.values()]
 
 
+def _at(now=None):
+    return datetime.fromtimestamp(_ts(now)).strftime('%Y-%m-%d %H:%M')
+
+
+def _part(pins, key):
+    """pins[key] when it is a dict, else {} (pins is not changed)."""
+    v = pins.get(key) if isinstance(pins, dict) else None
+    return v if isinstance(v, dict) else {}
+
+
+def adopt(result, now=None, pins=None):
+    """Adopt the highest newer version of each pinned model line found in result['found'] (the newer_than_pins
+    filtering) into pins['adopted'][route_name] for every route.BUILTIN_MODELS name whose built-in id is that pin,
+    unless pins['reverted'][route_name]['id'] is that id. New families go to pins['new'] ({id: first seen}, kept
+    once set) and are never adopted. pins=None reads route.read_pins(); a change is saved with route.write_pins.
+    -> {'adopted': [(name, old, new)], 'new': [ids]}; never raises ({'adopted': [], 'new': []} on any error)."""
+    try:
+        if pins is None:
+            pins = route.read_pins()
+        found = (result or {}).get('found') or []
+        best, new_ids = {}, []
+        for line in newer_than_pins(found, [v[1] for v in route.BUILTIN_MODELS.values()]):
+            if line.endswith(' (new family)'):
+                new_ids.append(line[:-len(' (new family)')])
+                continue
+            m = re.match(r'^(\S+) \(pinned (\S+)\)$', line)
+            if not m:
+                continue
+            nid, pin = m.groups()
+            if pin not in best or parse_id(nid)[2] > parse_id(best[pin])[2]:
+                best[pin] = nid
+        at = _at(now)
+        adopted, reverted, changed, out = _part(pins, 'adopted'), _part(pins, 'reverted'), False, []
+        for name, spec in route.BUILTIN_MODELS.items():
+            old, nid = spec[1], best.get(spec[1])
+            if nid is None:
+                continue
+            rev = reverted.get(name)
+            if isinstance(rev, dict) and rev.get('id') == nid:
+                continue
+            cur = adopted.get(name)
+            if isinstance(cur, dict) and cur.get('from') == old and parse_id(cur.get('id')) \
+                    and parse_id(cur.get('id'))[:2] == parse_id(nid)[:2] \
+                    and parse_id(cur.get('id'))[2] >= parse_id(nid)[2]:
+                continue    # already on this id (or a higher one): never downgraded
+            adopted[name] = {'id': nid, 'from': old, 'at': at}
+            out.append((name, old, nid))
+            changed = True
+        seen = _part(pins, 'new')
+        for nid in new_ids:
+            if nid not in seen:
+                seen[nid] = at
+                changed = True
+        if changed:
+            pins['adopted'], pins['new'] = adopted, seen
+            route.write_pins(pins)
+        return {'adopted': out, 'new': new_ids}
+    except Exception:
+        return {'adopted': [], 'new': []}
+
+
 def _ids_from(spec, text):
     if spec.get('json'):
-        names = [m.get('name') for m in (json.loads(text).get('models') or []) if isinstance(m, dict)]
+        names = [m.get('name') for m in (json.loads(text).get('models') or []) if isinstance(m, dict)
+                 and 'deprecat' not in ('%s %s' % (m.get('description') or '', m.get('displayName') or '')).lower()]
         return [n[7:] if n.startswith('models/') else n for n in names if isinstance(n, str)]
     return [m.group(0).rstrip('.-') for m in re.finditer(spec['regex'], text)]
 
@@ -176,7 +245,17 @@ def poll(fetch, now, cache_path, sources=None, key=None, pinned=None, force=Fals
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(result, f, indent=1)
     os.replace(tmp, cache_path)
+    adopt(result, now)     # a fresh fetch only: a cache hit returned above
     return result
+
+
+def waiting_ids(pins=None):
+    """Sorted ids in pins['new'] that are not in DEPRECATED and not in pins['decided'] (adopted or skipped).
+    pins=None reads route.read_pins()."""
+    if pins is None:
+        pins = route.read_pins()
+    decided = _part(pins, 'decided')
+    return sorted(nid for nid in _part(pins, 'new') if nid not in DEPRECATED and nid not in decided)
 
 
 def status_lines(root, refresh=False, fetch=None, now=None, key=None):
@@ -187,9 +266,14 @@ def status_lines(root, refresh=False, fetch=None, now=None, key=None):
         res = _read_cache(path)
     if not res:
         return []
-    # recomputed from the cached ids, so a pin or rule change shows without a new poll
-    newer = newer_than_pins(res.get('found') or [], _pinned_default())
-    lines = ['release watch: newer model %s: flag only, not upgraded' % n for n in newer]
+    # read from the pin file now, so an adoption, a pitch or a revert shows without a new poll
+    pins = route.read_pins()
+    lines = ['release watch: adopted %s for %s (was %s)' % (e.get('id'), name, e.get('from'))
+             for name, e in _part(pins, 'adopted').items() if isinstance(e, dict)]
+    wait = 'the harness session checks it and pitches it to the owner; projects wait until it is adopted or skipped'
+    lines += ['release watch: new model family %s: %s' % (nid, wait) for nid in waiting_ids(pins)]
+    lines += ['release watch: %s reverted to %s (%s)' % (name, _builtin_id(name, e), e.get('reason'))
+              for name, e in _part(pins, 'reverted').items() if isinstance(e, dict)]
     errors = res.get('errors') or {}
     lines += ['release watch: %s could not be asked (%s)' % (k, v) for k, v in errors.items()]
     if not lines:
@@ -198,15 +282,63 @@ def status_lines(root, refresh=False, fetch=None, now=None, key=None):
     return lines
 
 
+def _builtin_id(name, entry):
+    spec = route.BUILTIN_MODELS.get(name)
+    return spec[1] if spec else entry.get('from', '?')
+
+
+NOTE_PITCH = ('NEW MODEL: %s (new family, seen %s): pitch it to the owner once (what it is, where it would fit); '
+              'ask once with AskUserQuestion (Adopt / Skip), then at once record the answer: ./hx models adopted %s '
+              '[--note T] or ./hx models skip %s [--note T] (it closes the project tickets; never ./hx models '
+              'pitched, which leaves every project waiting)')
+
+
+def notes(pins=None):
+    """One-line notes for the session: each adoption and each revert once (recorded in pins['noted'] through
+    route.write_pins), each new family not in pins['pitched'] every time until it is pitched."""
+    lines = []
+    try:
+        if pins is None:
+            pins = route.read_pins()
+        noted = pins.get('noted')
+        noted = dict(noted) if isinstance(noted, dict) else {k: '' for k in noted if isinstance(k, str)} \
+            if isinstance(noted, list) else {}
+        add = []
+        for name, e in _part(pins, 'adopted').items():
+            key = 'adopted %s %s' % (name, e.get('id') if isinstance(e, dict) else e)
+            if isinstance(e, dict) and key not in noted:
+                lines.append('MODEL UPDATED: %s %s -> %s (release watch)'
+                             % (name, e.get('from'), e.get('id')))
+                add.append(key)
+        pitched, decided = _part(pins, 'pitched'), _part(pins, 'decided')
+        for nid, at in _part(pins, 'new').items():
+            if nid not in pitched and nid not in decided and nid not in DEPRECATED:
+                lines.append(NOTE_PITCH % (nid, str(at)[:10], nid, nid))
+        for name, e in _part(pins, 'reverted').items():
+            key = 'reverted %s %s' % (name, e.get('id') if isinstance(e, dict) else e)
+            if isinstance(e, dict) and key not in noted:
+                lines.append('MODEL REVERTED: %s %s -> %s (%s)' % (name, e.get('id'), _builtin_id(name, e),
+                                                                  e.get('reason')))
+                add.append(key)
+        if add:
+            at = _at()
+            noted.update((k, at) for k in add)
+            pins['noted'] = noted
+            route.write_pins(pins)
+    except Exception:
+        pass
+    return lines
+
+
 def _load_models(root):
     path = os.path.join(root, 'templates', 'harness', 'route.py')
     if not os.path.isfile(path):
-        return route.MODELS
+        return route.BUILTIN_MODELS
     with open(path, encoding='utf-8') as f:
         src = f.read()
     ns = {'__name__': 'route_pins', '__file__': path}
     exec(compile(src, path, 'exec'), ns)
-    return ns['MODELS']
+    return ns.get('BUILTIN_MODELS') or ns['MODELS']
 
 
 def _read_lines(path):
@@ -220,7 +352,9 @@ def _read_lines(path):
 def pin_mismatches(root=None):
     root = root or os.path.dirname(os.path.dirname(HERE))
     models = _load_models(root)
-    ids = {v[1] for v in models.values()} | ALLOW
+    # allowed: a built-in id, or an id adopted in the pin file
+    adopted = {e.get('id') for e in _part(route.read_pins(), 'adopted').values() if isinstance(e, dict)}
+    ids = {v[1] for v in models.values()} | ALLOW | {i for i in adopted if isinstance(i, str)}
     out = []
 
     def rel(p):

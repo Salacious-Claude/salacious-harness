@@ -5,7 +5,7 @@
 
 export const TAIL_IDS=Object.freeze(['hunyuan','runs','logs']);
 const TITLES=Object.freeze({compose:'Composer',terminal:'Terminal',core:'Jarvis',comfy:'ComfyUI',review:'Review',llm:'LLM',hunyuan:'Hunyuan',
-  codexdiff:'Codex diff',codexqueue:'Codex queue',agenttree:'Agents',runs:'Runs',alerts:'Alerts',branches:'Branches',logs:'Logs',scout:'Proposer',cptimeline:'Checkpoints'});
+  codexdiff:'Codex diff',codexqueue:'Codex queue',jobqueue:'Queue',agenttree:'Agents',runs:'Runs',alerts:'Alerts',branches:'Branches',logs:'Logs',scout:'Proposer',cptimeline:'Checkpoints'});
 
 // Ownership map for every KNOWN_PANES id: 'feed' (adopted by mc_layout) or its host element id.
 export const PANE_SPECS=Object.freeze({
@@ -18,6 +18,7 @@ export const PANE_SPECS=Object.freeze({
   hunyuan:Object.freeze({owner:'mc_layout',source:'feed'}),
   codexdiff:Object.freeze({owner:'mc_layout',source:'feed'}),
   codexqueue:Object.freeze({owner:'mc_layout',source:'feed'}),
+  jobqueue:Object.freeze({owner:'mc_layout',source:'feed'}),
   agenttree:Object.freeze({owner:'mc_layout',source:'feed'}),
   runs:Object.freeze({owner:'mc_layout',source:'feed'}),
   alerts:Object.freeze({owner:'mc_panes',source:'alert-list',host:'alert-list',header:Object.freeze(['alerts-count','alerts-clear'])}),
@@ -82,6 +83,26 @@ export function tailOwner(shownIds,lastFocused){
   const shown=(Array.isArray(shownIds)?shownIds:[]).filter(id=>TAIL_IDS.includes(id));
   if(lastFocused&&shown.includes(lastFocused))return lastFocused;
   return shown.length?shown[shown.length-1]:null;
+}
+
+// Per-source recent-tail ring buffer: keeps the last `max` lines of each tail source so a pane that does not own
+// the shared tail can still show recent output. Pure; text only.
+export function createTailRing(max=12){
+  const rings=new Map();
+  const cap=Math.max(1,Math.floor(Number(max))||12);
+  return {
+    push(id,text,reset=false){
+      if(!id)return;
+      let r=reset||!rings.has(id)?[]:rings.get(id);
+      const parts=String(text==null?'':text).replace(/\x1b\[[0-9;]*[A-Za-z]/g,'').replace(/\r/g,'').split('\n');
+      if(r.length&&parts.length)r[r.length-1]+=parts.shift();
+      for(const l of parts)r.push(l);
+      while(r.length>cap+1)r.shift();
+      rings.set(id,r);
+    },
+    lines(id){return (rings.get(id)||[]).filter((l,i,a)=>l!==''||i<a.length-1).slice(-cap);},
+    clear(id){if(id)rings.delete(id);else rings.clear();}
+  };
 }
 
 // Which pane a backend frame belongs to (for the title live dot); null when none.
@@ -239,7 +260,7 @@ export function mount(HX){
     const msg=make('p',null,'No checkpoint timeline yet.');
     const pick=make('button','mini','Show timeline');pick.type='button';
     empty.append(msg,pick);host.appendChild(empty);
-    let moved=[];
+    let moved=[],autoTried=false;
     const timelineButton=()=>[...ldBody.querySelectorAll('.ld-views button')].find(x=>/timeline/i.test(x.textContent||''));
     const refreshEmpty=()=>{
       const has=moved.some(n=>n.parentNode===host);
@@ -252,6 +273,11 @@ export function mount(HX){
       if(!isShown('cptimeline'))return;
       const parts=[...ldBody.children].filter(n=>n.classList&&(n.classList.contains('cp-since')||n.classList.contains('cp-list')));
       if(parts.length){for(const n of moved)if(n.parentNode===host)n.remove();moved=parts;host.append(...parts);}
+      else if(!autoTried){
+        // Night Watch fix: showing this pane switches the decision strip to Timeline once per show.
+        const btn=timelineButton();
+        if(btn){autoTried=true;btn.click();}
+      }
       refreshEmpty();
     };
     if(typeof MutationObserver==='function')new MutationObserver(take).observe(ldBody,{childList:true});
@@ -260,7 +286,7 @@ export function mount(HX){
       onHide:()=>{
         const live=moved.filter(n=>n.parentNode===host);
         if(live.length&&!ldBody.querySelector('.cp-list'))ldBody.append(...live);
-        moved=[];refreshEmpty();
+        moved=[];autoTried=false;refreshEmpty();
       },
     });
     refreshEmpty();
@@ -441,7 +467,7 @@ export function mount(HX){
     const p=paneOf('agenttree');
     if(p&&p.pane)p.pane.classList.toggle('mc-orbit-on',orbit.mode==='orbit');
     if(orbit.toggle){
-      orbit.toggle.textContent=orbit.mode==='orbit'?'List':'Orbit';
+      orbit.toggle.textContent=orbit.mode==='orbit'?'List':'Graph';
       orbit.toggle.title=orbit.mode==='orbit'?'Show the agent list':'Show the agent orbit';
       orbit.toggle.setAttribute('aria-pressed',orbit.mode==='orbit'?'true':'false');
     }
@@ -483,7 +509,11 @@ export function mount(HX){
   }
 
   // (5) Tail arbitration: one shared tail, the last shown (or last clicked) tail pane owns it.
-  let lastFocused=null;const tailVeils=new Map();
+  let lastFocused=null;const tailVeils=new Map();const tailPins=new Map();const ring=createTailRing(12);
+  const ringId=m=>m.ai==='Hunyuan3D'?'hunyuan':m.ai==='Runs'?'runs':'logs';
+  function ringText(m){
+    try{return new TextDecoder().decode(Uint8Array.from(win.atob(m.data||''),c=>c.charCodeAt(0)));}catch(e){return '';}
+  }
   function currentOwner(){
     const shown=TAIL_IDS.filter(isShown);
     const real=call(hx.tailOwner);
@@ -497,15 +527,30 @@ export function mount(HX){
       if(!p||!p.registered||!p.body)continue;
       let v=tailVeils.get(id);
       const want=p.shown&&owner!==null&&owner!==id;
+      // Header-placed Pin live tail button (spec 6.1), beside the veil's own button.
+      let pin=tailPins.get(id);
+      if(want&&!pin&&p.pane&&typeof p.pane.querySelector==='function'){
+        const head=p.pane.querySelector('h3');
+        if(head){
+          pin=make('button','mc-pane-tool mc-tail-pin','Pin live tail');pin.type='button';
+          pin.addEventListener('click',e=>{e.stopPropagation();claim(id);});
+          pin.addEventListener('dblclick',e=>e.stopPropagation());
+          head.insertBefore(pin,head.querySelector('.act')||null);
+          tailPins.set(id,pin);
+        }
+      }
+      if(pin&&!want){pin.remove();tailPins.delete(id);}
       if(want&&!v){
         v=make('button','mc-tail-claim');v.type='button';
-        v.appendChild(make('span','mc-tail-text'));v.appendChild(make('b',null,'Click to tail'));
+        v.appendChild(make('span','mc-tail-text'));v.appendChild(make('pre','mc-tail-cache'));v.appendChild(make('b',null,'Pin live tail'));
         v.addEventListener('click',e=>{e.stopPropagation();claim(id);});
         tailVeils.set(id,v);
       }
       if(!v)continue;
       if(want){
-        v.firstChild.textContent='The tail is on '+paneTitle(owner)+'.';
+        v.firstChild.textContent='Recent output · live tail is on '+paneTitle(owner);
+        const cached=ring.lines(id);
+        v.querySelector('.mc-tail-cache').textContent=cached.length?cached.join('\n'):'No recent output cached.';
         v.setAttribute('aria-label','Tail '+paneTitle(id)+' (now on '+paneTitle(owner)+')');
         if(v.parentNode!==p.body)p.body.appendChild(v);
       }else if(v.parentNode)v.remove();
@@ -559,13 +604,14 @@ export function mount(HX){
     // mc_layout adopts new feeds on inventory frames (its listener runs first), so late panes attach here.
     if(m.type==='inventory')attachLate();
     if(m.type==='system'||m.type==='tail')updateLogsTitle();
+    if(m.type==='tail'){ring.push(ringId(m),ringText(m),!!m.reset);if(tailVeils.size)scheduleTail();}
     const id=frameTarget(m,call(hx.tailOwner)||null);
     if(id)pulse(id);
   });
   win.addEventListener('resize',()=>{if(orbit.attached&&orbit.mode==='orbit')resizeOrbit();});
 
   attachLate();paintTail();
-  const api={orbit:()=>({mode:orbit.mode,agents:orbit.agents.slice()}),setOrbitMode,claim,tailOwner:currentOwner,pulse};
+  const api={ring,orbit:()=>({mode:orbit.mode,agents:orbit.agents.slice()}),setOrbitMode,claim,tailOwner:currentOwner,pulse};
   panes.__mcPanes=api;
   return api;
 }

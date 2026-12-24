@@ -28,3 +28,22 @@
 .compose-foot details[open]{flex-basis:100%;order:9}
 .compose-foot .compose-send{margin-left:auto;padding:8px 22px}
 .compose-foot label{display:flex;align-items:center;gap:.4rem}
+
+/* Phase 5: message stream and bottom input dock. */
+.mc-compose .compose-stream{gap:.5rem;scroll-behavior:smooth}
+.mc-compose .compose-stream>*{border:1px solid var(--edge);border-radius:12px;padding:8px 12px;background:color-mix(in srgb,var(--ink) 3%,transparent)}
+.mc-compose .compose-stream details{padding:0;overflow:hidden}
+.mc-compose .compose-stream details>summary{cursor:pointer;padding:6px 12px;font:600 11px var(--mono);letter-spacing:.04em;color:var(--dim);list-style:none}
+.mc-compose .compose-stream details>summary::before{content:'▸';display:inline-block;margin-right:6px;transition:transform .15s var(--ease)}
+.mc-compose .compose-stream details[open]>summary::before{transform:rotate(90deg)}
+.mc-compose .compose-stream details>:not(summary){padding:0 12px 8px}
+.mc-compose .compose-chips{display:flex;flex-wrap:wrap;gap:6px}
+.mc-compose .compose-chips .compose-button{padding:3px 10px;border-radius:999px;font:600 11px var(--sans)}
+.mc-compose .compose-foot{position:sticky;bottom:0;padding-top:8px;border-top:1px solid var(--edge);background:var(--bg)}
+.mc-compose .compose-foot input[type=checkbox]{width:28px;height:16px;border-radius:999px;position:relative}
+.mc-compose .compose-foot input[type=checkbox]:checked::after{content:'';position:absolute;top:2px;left:14px;width:10px;height:10px;border-radius:50%;background:var(--bg)}
+.mc-compose .compose-foot input[type=checkbox]::before{content:'';position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:var(--dim);transition:opacity .15s}
+.mc-compose .compose-foot input[type=checkbox]:checked::before{opacity:0}
+@media (prefers-reduced-motion:reduce){.mc-compose .compose-stream{scroll-behavior:auto}.mc-compose .compose-stream details>summary::before{transition:none}}
+
+.mc-compose textarea{max-height:160px;overflow-y:auto;resize:none}

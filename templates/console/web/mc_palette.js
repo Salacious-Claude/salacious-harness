@@ -5,17 +5,19 @@
 export const LAYOUTS=Object.freeze(['focus','ops','voice','night']);
 export const LAYOUT_LABELS=Object.freeze({focus:'Terminal',ops:'Ops',voice:'Voice',night:'Night watch'});
 export const TITLES=Object.freeze({terminal:'Terminal',core:'Jarvis',comfy:'ComfyUI',review:'Review',llm:'LLM',hunyuan:'Hunyuan',
-  codexdiff:'Codex diff',codexqueue:'Codex queue',agenttree:'Agents',runs:'Runs',alerts:'Alerts',logs:'Logs',scout:'Proposer',cptimeline:'Checkpoints'});
+  codexdiff:'Codex diff',codexqueue:'Codex queue',jobqueue:'Queue',agenttree:'Agents',runs:'Runs',alerts:'Alerts',logs:'Logs',scout:'Proposer',cptimeline:'Checkpoints'});
 // Fixed entries always available in the palette (deduplicated against HX.menu() by exact label).
 export const FIXED=Object.freeze([
   {label:'New session…',group:'Console',action:{type:'newsession'}},
+  {label:'Import folder as session',group:'Console',action:{type:'newsession',mode:'import'}},
   {label:'Terminal',group:'Pane',action:{type:'terminal'}},
   {label:'Route view',group:'View',hint:'Full view',action:{type:'route'}},
+  {label:'Office view',group:'View',hint:'Full view',action:{type:'office'}},
   {label:'Settings',group:'Console',hint:'Ctrl+,',action:{type:'settings'}},
   {label:'Help',group:'Console',hint:'Keyboard reference',action:{type:'help'}},
   {label:'Toggle log pane',group:'View',action:{type:'logs'}},
 ]);
-const MENU_LABELS=['Terminal','Route view','Settings','Help','Toggle log pane'];
+const MENU_LABELS=['Terminal','Route view','Office view','Settings','Help','Toggle log pane'];
 const CMD_RE=/^\.\/h[xg]\b/;
 
 function wordStart(text,i){
@@ -202,12 +204,16 @@ export function mount(HX){
       case 'terminal':summon(null);focusTerminal();break;
       case 'layout':call(HX.panes?.setLayout,action.name);break;
       case 'session':call(HX.open,action.session);break;
-      case 'newsession':doc.dispatchEvent(new CustomEvent('hx:newsession'));break;
+      case 'newsession':
+        if(action.mode)doc.dispatchEvent(new CustomEvent('hx:newsession',{detail:{mode: action.mode}}));
+        else doc.dispatchEvent(new CustomEvent('hx:newsession'));
+        break;
       case 'command':call(HX.typeCommand,action.command);focusTerminal();break;
       case 'settings':call(HX.openSettings);break;
       case 'help':call(HX.setHelp,true);break;
       case 'logs':toggleLogs();break;
       case 'route':call(HX.routeView&&HX.routeView.open);break;
+      case 'office':call(HX.officeView&&HX.officeView.open);break;
       case 'menu':
         if(action.label==='Toggle log pane')toggleLogs();
         else if(action.label==='Terminal'){summon(null);focusTerminal();}

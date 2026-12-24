@@ -9,10 +9,12 @@ import re
 import shutil
 import sys
 import tempfile
+import scratch_tmp  # noqa: F401,E402  every temp dir of this run goes under one scratch dir, removed at exit
 from unittest import mock
 
 HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, HARNESS)
+import ctx_guard  # noqa: E402
 import harness  # noqa: E402
 
 
@@ -34,7 +36,9 @@ def _fake_env():
         os.makedirs(fake_proj)
         fake_state = os.path.join(base, 'state')
         # 1.0.73 distrusts a session record without this boot's boot_id; the fixtures here carry none
-        with mock.patch.object(harness, '_current_boot_id', return_value=''):
+        # HX_TICKETS_DIR: filing and closing write ticket events; keep them out of the real user store
+        with mock.patch.object(harness, '_current_boot_id', return_value=''), \
+                mock.patch.dict(os.environ, {'HX_TICKETS_DIR': os.path.join(base, 'tickets')}):
             yield os.path.realpath(fake_home), os.path.realpath(fake_proj), fake_state
     finally:
         shutil.rmtree(base, ignore_errors=True)
@@ -100,8 +104,10 @@ def test_file_writes_ticket_and_wait():
         assert parsed['pane'] == '%7', parsed
         assert parsed['fixed_in'] == '', parsed
         assert parsed['note'] == '', parsed
-        assert lines[9:11] == ['tested:', ''], lines[9:]
-        assert '\n'.join(lines[11:]) == detail, lines[11:]
+        assert lines[9] == 'tested:', lines[9:]
+        assert re.fullmatch(r'id: T-\d{4,}', lines[10]), lines[9:]
+        assert lines[11:14] == ['kind: bug', 'links:', ''], lines[9:]
+        assert '\n'.join(lines[14:]) == detail, lines[14:]
 
         wait_path = os.path.join(fake_state, 'harness_wait')
         assert os.path.isfile(wait_path)
@@ -259,6 +265,73 @@ def test_close_sets_fixed_and_nudges_origin():
         assert state_arg == os.path.join(fake_proj, '.claude', 'harness', 'state'), state_arg
 
 
+def test_close_lifts_origin_park():
+    """2026-12-16 announce design: bug close keeps a model park and writes the close note to pending.md."""
+    with _fake_env() as (fake_home, fake_proj, fake_state), \
+            tempfile.TemporaryDirectory(prefix='test_announce_') as ann_dir:
+        inbox = os.path.join(fake_home, 'docs', 'inbox')
+        os.makedirs(inbox, exist_ok=True)
+        proj_state = os.path.join(fake_proj, '.claude', 'harness', 'state')
+        os.makedirs(proj_state, exist_ok=True)
+        parked = os.path.join(proj_state, 'parked')
+        with open(parked, 'w', encoding='utf-8') as f:
+            f.write('0\n')
+        tid = '20261203-065050-myproj'
+        harness._write_ticket(os.path.join(inbox, tid + '.md'), {
+            'title': 'Park blocks update', 'status': 'open', 'project': 'myproj', 'root': fake_proj,
+            'version': '1.0.311', 'filed': '2026-12-03 06:50', 'pane': '%5', 'fixed_in': '', 'note': '',
+        })
+        with mock.patch.dict(os.environ, {'HARNESS_ANNOUNCE_DIR': ann_dir}), \
+                mock.patch.object(harness, 'ROOT', fake_home), \
+                mock.patch.object(harness, '_state_dir', return_value=fake_state), \
+                mock.patch.object(harness, 'pane_alive', return_value=True), \
+                mock.patch.object(harness, 'tmux', return_value=''), \
+                mock.patch.object(harness, 'wake_parked_home') as wake, \
+                mock.patch.object(harness, 'spawn_nudge') as nudge:
+            rc, out = _run(['close', tid, '--note', 'done'])
+        assert rc == 0, (rc, out)
+        assert not wake.called, wake.call_args_list
+        assert not nudge.called, nudge.call_args_list
+        assert os.path.isfile(parked) and open(parked, encoding='utf-8').read() == '0\n'
+        pending = os.path.join(proj_state, 'pending.md')
+        assert os.path.isfile(pending), 'pending.md not written'
+        text = open(pending, encoding='utf-8').read()
+        assert 'HARNESS FIX RELEASED' in text and '9.9.9' in text and 'Park blocks update' in text, text
+
+
+def test_bug_close_keeps_model_park_and_writes_pending():
+    with _fake_env() as (fake_home, fake_proj, fake_state), \
+            tempfile.TemporaryDirectory(prefix='test_announce_') as ann_dir:
+        inbox = os.path.join(fake_home, 'docs', 'inbox')
+        os.makedirs(inbox, exist_ok=True)
+        proj_state = os.path.join(fake_proj, '.claude', 'harness', 'state')
+        os.makedirs(proj_state, exist_ok=True)
+        parked = os.path.join(proj_state, 'parked')
+        with open(parked, 'w', encoding='utf-8') as f:
+            f.write('0\n')
+        tid = '20261216-120000-myproj'
+        harness._write_ticket(os.path.join(inbox, tid + '.md'), {
+            'title': 'Quiet park close', 'status': 'open', 'project': 'myproj', 'root': fake_proj,
+            'version': '1.0.400', 'filed': '2026-12-16 12:00', 'pane': '%5', 'fixed_in': '', 'note': '',
+        })
+        with mock.patch.dict(os.environ, {'HARNESS_ANNOUNCE_DIR': ann_dir}), \
+                mock.patch.object(harness, 'ROOT', fake_home), \
+                mock.patch.object(harness, '_state_dir', return_value=fake_state), \
+                mock.patch.object(harness, 'pane_alive', return_value=True), \
+                mock.patch.object(harness, 'tmux', return_value=''), \
+                mock.patch.object(harness, 'wake_parked_home') as wake, \
+                mock.patch.object(harness.subprocess, 'Popen') as popen:
+            rc, out = _run(['close', tid, '--note', 'fixed'])
+        assert rc == 0, (rc, out)
+        assert not wake.called, wake.call_args_list
+        assert not popen.called, popen.call_args_list
+        assert os.path.isfile(parked) and open(parked, encoding='utf-8').read() == '0\n'
+        pending = os.path.join(proj_state, 'pending.md')
+        assert os.path.isfile(pending), 'pending.md not written'
+        text = open(pending, encoding='utf-8').read()
+        assert 'HARNESS FIX RELEASED' in text and '9.9.9' in text and 'Quiet park close' in text, text
+
+
 def test_close_unknown_id_exits_1():
     with _fake_env() as (fake_home, _fake_proj, fake_state):
         with mock.patch.object(harness, 'ROOT', fake_home), \
@@ -273,30 +346,50 @@ def test_close_unknown_id_exits_1():
 
 
 def test_status_and_clear():
+    # bug 20261202-070409: two filed bugs, a fix released for one; --clear keeps the wait for the other
     with _fake_env() as (fake_home, fake_proj, fake_state):
         inbox = os.path.join(fake_home, 'docs', 'inbox')
         os.makedirs(inbox, exist_ok=True)
-        tpath = os.path.join(inbox, '20261120-120000-myproj.md')
-        harness._write_ticket(tpath, {
-            'title': 'Broken compact', 'status': 'open', 'project': 'myproj',
-            'root': fake_proj, 'version': '1.0.44', 'filed': '2026-11-20 12:00',
-            'pane': '%5', 'fixed_in': '', 'note': '', 'detail': '',
-        })
+        paths = []
+        for tid, title in (('20261120-120000-myproj', 'Broken compact'), ('20261120-120500-myproj', 'Lost hold')):
+            tpath = os.path.join(inbox, tid + '.md')
+            harness._write_ticket(tpath, {
+                'title': title, 'status': 'open', 'project': 'myproj',
+                'root': fake_proj, 'version': '1.0.44', 'filed': '2026-11-20 12:00',
+                'pane': '%5', 'fixed_in': '', 'note': '', 'detail': '',
+            })
+            paths.append(tpath)
         os.makedirs(fake_state, exist_ok=True)
         wait_file = os.path.join(fake_state, 'harness_wait')
         with open(wait_file, 'w', encoding='utf-8') as f:
-            f.write(tpath + '\n')
+            f.write(''.join(p + '\n' for p in paths))
+
+        def mark_fixed(tpath):
+            t = harness._read_ticket(tpath)
+            t.update(status='fixed', fixed_in='1.0.45')
+            harness._write_ticket(tpath, t)
 
         with mock.patch.object(harness, 'ROOT', fake_proj), \
                 mock.patch.object(harness, '_state_dir', return_value=fake_state), \
                 mock.patch.dict(os.environ, {'HARNESS_STATE_DIR': fake_state}):
             rc1, out1 = _run(['status'])
+            mark_fixed(paths[0])
+            note_mixed = ctx_guard.wait_note(fake_state)
             rc2, out2 = _run(['status', '--clear'])
-            rc3, out3 = _run(['status'])
+            kept = open(wait_file).read()
+            mark_fixed(paths[1])
+            note_fixed = ctx_guard.wait_note(fake_state)
+            rc3, out3 = _run(['status', '--clear'])
+            rc4, out4 = _run(['status'])
 
-        assert rc1 == 0 and 'Broken compact' in out1 and 'open' in out1, (rc1, out1)
-        assert rc2 == 0 and not os.path.exists(wait_file), (rc2, out2)
-        assert rc3 == 0 and 'no harness wait' in out3, (rc3, out3)
+        assert rc1 == 0 and 'Broken compact' in out1 and 'Lost hold' in out1 and 'open' in out1, (rc1, out1)
+        assert note_mixed.startswith('WAITING FOR HARNESS FIX: Lost hold') and 'Broken compact in 1.0.45' in note_mixed, \
+            note_mixed
+        assert rc2 == 1 and 'still open' in out2 and '20261120-120500-myproj' in out2, (rc2, out2)
+        assert kept == paths[1] + '\n', kept
+        assert note_fixed.startswith('HARNESS FIX RELEASED: Lost hold in 1.0.45'), note_fixed
+        assert rc3 == 0 and 'cleared' in out3 and not os.path.exists(wait_file), (rc3, out3)
+        assert rc4 == 0 and 'no harness wait' in out4, (rc4, out4)
 
 
 def test_usage_exit_2():
@@ -304,6 +397,15 @@ def test_usage_exit_2():
                      ['list', '--bogus'], ['status', '--bogus'], ['Some bug', '--detail']):
         rc, out = _run(bad_args)
         assert rc == 2 and 'usage:' in out, (bad_args, rc, out)
+
+
+def test_close_names_an_option_it_does_not_take():
+    # 2026-12-10: close <id> --tested --note ... printed only the usage, whose last line
+    # ('--detail is required when filing a ticket') read as if close had been parsed as a filing.
+    rc, out = _run(['close', 'tk1', '--tested', '--note', 'done'])
+    assert rc == 2 and 'unknown option --tested' in out and 'only --note' in out, (rc, out)
+    rc, out = _run(['close', 'tk1', '--note', 'a', 'b'])
+    assert rc == 2 and 'one --note' in out, (rc, out)
 
 
 def test_home_uses_source_lookup():
@@ -352,10 +454,27 @@ def test_dotenv_falls_back_to_user_env():
 
 
 def test_wake_parked_home_lifts_park_with_real_guard():
-    # owner 2026-11-20: a parked harness session must wake for a bug report, not sit on it
+    # 2026-12-16 announce design: quiet parked sessions keep their park and receive notes in pending.md;
+    # wake_parked_home itself stays defined for unfreeze and still respects owner parks.
     guard = os.path.join(HARNESS, 'ctx_guard.py')
     base = tempfile.mkdtemp(prefix='test_wake_')
     try:
+        with tempfile.TemporaryDirectory(prefix='test_announce_') as ann_dir:
+            proj = os.path.join(base, 'proj')
+            proj_state = os.path.join(proj, '.claude', 'harness', 'state')
+            os.makedirs(proj_state, exist_ok=True)
+            proj_parked = os.path.join(proj_state, 'parked')
+            with open(proj_parked, 'w', encoding='utf-8') as f:
+                f.write('0\n')
+            with mock.patch.dict(os.environ, {'HARNESS_ANNOUNCE_DIR': ann_dir}), \
+                    mock.patch.object(harness, 'tmux', return_value=''), \
+                    mock.patch.object(harness.subprocess, 'Popen') as popen:
+                harness.spawn_nudge(guard, '%9', 'HARNESS BUG queued note', proj_state)
+            assert not popen.called, popen.call_args_list
+            assert os.path.isfile(proj_parked) and open(proj_parked, encoding='utf-8').read() == '0\n'
+            pending = os.path.join(proj_state, 'pending.md')
+            assert os.path.isfile(pending)
+            assert 'HARNESS BUG queued note' in open(pending, encoding='utf-8').read()
         parked = os.path.join(base, 'parked')
         assert harness.wake_parked_home(guard, base) is None            # not parked
         open(parked, 'w').write('0\n')
@@ -372,29 +491,43 @@ def test_wake_parked_home_lifts_park_with_real_guard():
         open(parked, 'w').write('0\n')                                   # guard missing: park lifted anyway
         assert harness.wake_parked_home(os.path.join(base, 'nope.py'), base) == './hx park'
         assert not os.path.exists(parked)
+        # 20261205-072605: the owner's /park is never lifted
+        for text in ('0 owner\n', '%d owner\n' % until):
+            open(parked, 'w').write(text)
+            assert harness.wake_parked_home(guard, base, now=1000) == ''
+            assert open(parked).read() == text
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
 
 def test_file_wakes_parked_home_and_says_repark():
-    with _fake_env() as (fake_home, fake_proj, fake_state):
-        sessions = os.path.join(fake_home, '.claude', 'harness', 'state', 'sessions')
+    with _fake_env() as (fake_home, fake_proj, fake_state), \
+            tempfile.TemporaryDirectory(prefix='test_announce_') as ann_dir:
+        home_state = os.path.join(fake_home, '.claude', 'harness', 'state')
+        sessions = os.path.join(home_state, 'sessions')
         with open(os.path.join(sessions, 's.json'), 'w', encoding='utf-8') as f:
             json.dump({'pane': '%1'}, f)
-        with mock.patch.object(harness, 'ROOT', fake_proj), \
+        parked = os.path.join(home_state, 'parked')
+        with open(parked, 'w', encoding='utf-8') as f:
+            f.write('0\n')
+        with mock.patch.dict(os.environ, {'HARNESS_STATE_DIR': fake_state, 'HARNESS_ANNOUNCE_DIR': ann_dir}), \
+                mock.patch.object(harness, 'ROOT', fake_proj), \
                 mock.patch.object(harness, '_state_dir', return_value=fake_state), \
                 mock.patch.object(harness, 'home', return_value=fake_home), \
                 mock.patch.object(harness, 'config', return_value={'harness_version': '1.0.0'}), \
                 mock.patch.object(harness, 'pane_alive', return_value=True), \
-                mock.patch.object(harness, 'wake_parked_home', return_value='./hx park') as wake, \
-                mock.patch.object(harness, 'spawn_nudge') as nudge, \
-                mock.patch.dict(os.environ, {'HARNESS_STATE_DIR': fake_state}):
+                mock.patch.object(harness, 'tmux', return_value=''), \
+                mock.patch.object(harness, 'wake_parked_home') as wake, \
+                mock.patch.object(harness, 'spawn_nudge') as nudge:
             rc, out = _run(['Parked home', '--detail', DETAIL])
         assert rc == 0, (rc, out)
-        assert wake.call_args[0][1] == os.path.join(fake_home, '.claude', 'harness', 'state')
-        text = nudge.call_args[0][2]
-        assert 'park was lifted' in text and text.endswith('park again: ./hx park.'), text
-        assert 'unparked it' in out, out
+        assert not wake.called, wake.call_args_list
+        assert not nudge.called, nudge.call_args_list
+        assert os.path.isfile(parked) and open(parked, encoding='utf-8').read() == '0\n'
+        pending = os.path.join(home_state, 'pending.md')
+        assert os.path.isfile(pending), 'pending.md not written'
+        text = open(pending, encoding='utf-8').read()
+        assert 'HARNESS BUG' in text and 'Parked home' in text, text
 
 
 def test_unfreeze_wakes_sessions_parked_during_freeze():
@@ -664,6 +797,108 @@ def test_no_wait_without_key_preserves_existing_note():
         name, = os.listdir(inbox)
         assert 'incident' not in harness._read_ticket(os.path.join(inbox, name))
         assert out.splitlines()[-1] == 'HARNESS_BUG_ID=' + name[:-3]
+
+
+def _file_as(proj, state, args, pane):
+    with mock.patch.object(harness, 'ROOT', proj), \
+            mock.patch.object(harness, '_state_dir', return_value=state), \
+            mock.patch.dict(os.environ, {'TMUX_PANE': pane}), \
+            contextlib.redirect_stderr(io.StringIO()):
+        return _run(args)
+
+
+def test_incident_second_project_joins_wait_and_waiters_sidecar():
+    with _fake_env() as (fake_home, fake_proj, fake_state), \
+            mock.patch.object(harness, 'home', return_value=fake_home), \
+            mock.patch.object(harness, 'config', return_value={'harness_version': '1.0.0'}):
+        base = os.path.dirname(fake_proj)
+        other = os.path.join(base, 'otherproj')
+        os.makedirs(other)
+        other_state = os.path.join(base, 'other_state')
+        args = ['Model gone', '--detail', DETAIL, '--incident', 'model:gpt-9']
+        rc1, out1 = _file_as(fake_proj, fake_state, args, '%1')
+        rc2, out2 = _file_as(other, other_state, args, '%2')
+        assert rc1 == 0 and rc2 == 0, (out1, out2)
+        id1, id2 = out1.splitlines()[-1], out2.splitlines()[-1]
+        assert id1 == id2 and id1.startswith('HARNESS_BUG_ID='), (out1, out2)
+        tid = id1[len('HARNESS_BUG_ID='):]
+        inbox = os.path.join(fake_home, 'docs', 'inbox')
+        assert [n for n in os.listdir(inbox) if n.endswith('.md')] == [tid + '.md'], os.listdir(inbox)
+        tpath = os.path.abspath(os.path.join(inbox, tid + '.md'))
+        assert harness._harness_wait_paths(os.path.join(fake_state, 'harness_wait')) == [tpath]
+        assert harness._harness_wait_paths(os.path.join(other_state, 'harness_wait')) == [tpath]
+        sidecar = os.path.join(inbox, tid + '.waiters')
+        assert open(sidecar, encoding='utf-8').read() == other + '\t%2\n'
+        # filing again from either project adds no sidecar line: the origin is never listed, a root only once
+        for proj, state, pane in ((other, other_state, '%2'), (fake_proj, fake_state, '%1')):
+            rc, out = _file_as(proj, state, args, pane)
+            assert rc == 0 and out.splitlines()[-1] == id1, out
+        lines = open(sidecar, encoding='utf-8').read().splitlines()
+        assert lines == [other + '\t%2'], lines
+        assert fake_proj not in [ln.split('\t')[0] for ln in lines], lines
+        assert harness._harness_wait_paths(os.path.join(other_state, 'harness_wait')) == [tpath]
+
+
+def test_incident_joiner_of_closed_ticket_does_not_wait():
+    with _fake_env() as (fake_home, fake_proj, fake_state), \
+            mock.patch.object(harness, 'home', return_value=fake_home), \
+            mock.patch.object(harness, 'config', return_value={'harness_version': '1.0.0'}):
+        inbox = os.path.join(fake_home, 'docs', 'inbox')
+        os.makedirs(inbox)
+        tid = '20261218-100000-myproj'
+        harness._write_ticket(os.path.join(inbox, tid + '.md'), {
+            'title': 'Model gone', 'status': 'fixed', 'project': 'myproj', 'root': fake_proj,
+            'version': '1.0.0', 'filed': '2026-12-18 10:00', 'pane': '%1', 'fixed_in': '1.0.1',
+            'note': 'done', 'incident': 'model:gpt-9',
+        })
+        base = os.path.dirname(fake_proj)
+        other = os.path.join(base, 'otherproj')
+        os.makedirs(other)
+        other_state = os.path.join(base, 'other_state')
+        rc, out = _file_as(other, other_state, ['Model gone', '--detail', DETAIL, '--incident', 'model:gpt-9'], '%2')
+        assert rc == 0, out
+        assert out.splitlines()[-1] == 'HARNESS_BUG_ID=' + tid, out
+        assert harness._harness_wait_paths(os.path.join(other_state, 'harness_wait')) == []
+        assert not os.path.exists(os.path.join(inbox, tid + '.waiters'))
+        assert [n for n in os.listdir(inbox) if n.endswith('.md')] == [tid + '.md']
+
+
+def test_close_model_incident_notifies_origin_and_waiter_with_model_text():
+    with _fake_env() as (fake_home, fake_proj, fake_state), \
+            tempfile.TemporaryDirectory(prefix='test_announce_') as ann_dir:
+        inbox = os.path.join(fake_home, 'docs', 'inbox')
+        os.makedirs(inbox)
+        other = os.path.join(os.path.dirname(fake_proj), 'otherproj')
+        other_state = os.path.join(other, '.claude', 'harness', 'state')
+        os.makedirs(other_state)
+        with open(os.path.join(other_state, 'parked'), 'w', encoding='utf-8') as f:
+            f.write('0\n')   # the waiter's session is quiet: its note goes to pending.md
+        tid = '20261218-110000-myproj'
+        harness._write_ticket(os.path.join(inbox, tid + '.md'), {
+            'title': 'Model gone', 'status': 'open', 'project': 'myproj', 'root': fake_proj,
+            'version': '1.0.0', 'filed': '2026-12-18 11:00', 'pane': '%5', 'fixed_in': '', 'note': '',
+            'incident': 'model:gpt-9',
+        })
+        with open(os.path.join(inbox, tid + '.waiters'), 'w', encoding='utf-8') as f:
+            f.write(other + '\t%6\n')
+        with mock.patch.dict(os.environ, {'HARNESS_ANNOUNCE_DIR': ann_dir}), \
+                mock.patch.object(harness, 'ROOT', fake_home), \
+                mock.patch.object(harness, '_state_dir', return_value=fake_state), \
+                mock.patch.object(harness, 'pane_alive', return_value=True), \
+                mock.patch.object(harness, 'tmux', return_value=''), \
+                mock.patch.object(harness, 'spawn_nudge') as nudge:
+            rc, out = _run(['close', tid, '--note', 'adopted: fast'])
+        assert rc == 0, (rc, out)
+        expected = ('NEW MODEL gpt-9 handled by the harness session (adopted: fast): run ./hx harness-bug '
+                    'status --clear, then carry on from the checkpoint.')
+        assert nudge.call_count == 1, nudge.call_args_list
+        guard_arg, pane_arg, text_arg, _ = nudge.call_args[0]
+        assert guard_arg == os.path.join(fake_proj, '.claude', 'harness', 'ctx_guard.py'), guard_arg
+        assert pane_arg == '%5' and text_arg == expected, (pane_arg, text_arg)
+        pending = open(os.path.join(other_state, 'pending.md'), encoding='utf-8').read()
+        assert pending.rstrip('\n').endswith('] ' + expected), pending
+        assert './hx update' not in pending, pending
+        assert not os.path.exists(os.path.join(fake_proj, '.claude', 'harness', 'state', 'pending.md'))
 
 
 if __name__ == '__main__':

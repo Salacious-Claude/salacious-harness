@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import scratch_tmp  # noqa: F401,E402  every temp dir of this run goes under one scratch dir, removed at exit
 from unittest import mock
 
 HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')

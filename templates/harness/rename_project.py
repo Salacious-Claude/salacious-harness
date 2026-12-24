@@ -169,11 +169,12 @@ class Env:
         return False
 
     def tmux(self, *args):
+        import session_api
         try:
-            r = subprocess.run(['tmux'] + list(args), capture_output=True, text=True, timeout=20)
-            return r.returncode, r.stdout
-        except (OSError, subprocess.TimeoutExpired):
+            rc, out, _err = session_api.raw(*args, timeout=20)
+        except subprocess.TimeoutExpired:
             return 1, ''
+        return rc, out
 
     def git(self, cwd, *args):
         r = subprocess.run(['git', '-C', cwd] + list(args), capture_output=True, text=True, timeout=120)
@@ -919,8 +920,12 @@ def helper(spec_path, env=None, load=_load_guard):
     env = env or Env(spec['root'])
     env.root, env.cwd = spec['root'], '/'
     g, pane = load(spec['root']), spec['pane']
-    if not g.type_when_idle(pane, '/exit', '/exit'):
-        _say('gave up: /exit not typed')
+    # Owner 2026-12-02 (task stoppage): /exit waits for background subagents, shells and monitors to end,
+    # counted again right before it is typed.
+    typed = g.type_after_live_work(pane, '/exit', '/exit', g.restart_transcript(spec.get('command', '')),
+                                   cap=int(os.environ.get('HARNESS_RESTART_BG_WAIT', 1800)))
+    if not typed:
+        _say('gave up: /exit not typed (background work still running, or the session never went idle)')
         return 1
     if _wait_gone(env, [spec['pid']], int(os.environ.get('HARNESS_RESTART_EXIT_WAIT', 60))):
         g.give_up(pane, 'rename', 'Claude Code (pid %s) still running after /exit; nothing renamed' % spec['pid'])
@@ -1203,6 +1208,12 @@ def _self_test(c, tmp):
         def type_when_idle(self, pane, text, what, wait=None, confirm=False):
             log.append(('type', what, self.root, text))
             return True
+
+        def type_after_live_work(self, pane, text, what, transcript, confirm=False, stale=None, cap=None):
+            return self.type_when_idle(pane, text, what, confirm=confirm)
+
+        def restart_transcript(self, command):
+            return ''
 
         def give_up(self, pane, what, why):
             log.append(('give_up', what, why))

@@ -1,0 +1,62 @@
+body.colab-on #app > main { display: none; }
+
+.colabview {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--r);
+  background: var(--glass);
+  border: 1px solid var(--edge);
+  border-radius: var(--r);
+  overflow-wrap: anywhere;
+}
+
+#colabbtn, .colabview button {
+  background: var(--glass-hi);
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  color: var(--ink);
+  cursor: pointer;
+  font: 600 12px var(--sans);
+  padding: 5px 10px;
+}
+
+#colabbtn { background: none; color: var(--dim); padding: 7px 12px; }
+#colabbtn:hover, .colabview button:hover { border-color: var(--edge-hi); color: var(--ink); }
+#colabbtn[aria-pressed="true"] {
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+  border-color: var(--accent);
+  color: var(--bg);
+}
+
+.colab-summary, .colab-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.colab-summary { gap: 8px 24px; color: var(--dim); }
+.colab-summary strong { color: var(--ink); }
+.colab-tripped, .colab-notice { color: var(--red); }
+.colab-notice:empty { display: none; }
+.colabview h3 { font-size: 13px; margin: 16px 0 6px; }
+.colabview ul { list-style: none; margin: 0; padding: 0; }
+.colab-job {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 6px;
+  padding: 7px 10px;
+  background: var(--glass-hi);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+.colab-job strong, .colab-meta { font: 12px var(--mono); }
+.colab-meta { color: var(--dim); }
+
+/* Phase 6: centered empty-state / status card. */
+.colabview{display:flex;flex-direction:column;align-items:center}
+.colabview>*{width:100%;max-width:720px;box-sizing:border-box}
+.colabview .colab-summary{padding:16px 18px;border:1px solid var(--edge);border-radius:14px;background:var(--glass-hi);margin:12px 0}
+.colabview section h3{font:600 10px var(--sans);letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+.colabview .colab-job{padding:10px 12px;border:1px solid var(--edge);border-radius:10px;margin:0 0 6px;list-style:none}
+.colabview section>p.colab-meta{text-align:center;padding:14px;border:1px dashed var(--edge);border-radius:12px}

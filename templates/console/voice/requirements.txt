@@ -5,3 +5,4 @@ websockets==17.4
 onnxruntime==1.32.0
 piper-tts==1.8.0
 f5-tts==1.1.22
+inworld-voice-isolation==1.0.0   # Jarvis voice isolation, opt-in with JARVIS_ISOLATE=1 (owner 2026-12-10)

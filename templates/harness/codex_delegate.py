@@ -41,13 +41,26 @@ def _find_bin():
 
 
 BIN = os.environ.get("HARNESS_CODEX_BIN") or _find_bin()
-MODEL = CODEX_CFG.get("model", "gpt-6.2-sol")
+def resolve_model(configured):
+    """The codex model: an owner-set id wins; a missing one or the built-in sol id follows route's effective sol id."""
+    try:
+        import route
+    except Exception:
+        return configured or "gpt-6.2-sol"
+    if not configured or configured == route.BUILTIN_MODELS["sol"][1]:
+        return route.MODELS["sol"][1]
+    return configured
+
+
+MODEL = resolve_model(CODEX_CFG.get("model"))
 FORCE = ["-c", 'forced_login_method="chatgpt"']
 SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|OPENAI_|CODEX_(?!HOME)", re.I)
 LIMIT_RE = re.compile(r"usage limit|rate limit|quota|too many requests|\b429\b|limit reached", re.I)
 MODEL_RE = re.compile(r"model[^\n]{0,80}(not (found|supported|available)|does not exist|no access)|unsupported model", re.I)
 AUTH_RE = re.compile(r"not logged in|unauthorized|\b401\b|login required|token (is )?expired|please (log|sign) in", re.I)
 WAIT_UNKNOWN_S = 1800
+# A limit recorded this many seconds ago or more no longer blocks a launch: the launch probes Codex again.
+LIMIT_PROBE_AFTER = 1800
 # A limit that resets later than this is not waited out in context: the session checkpoints and compacts early
 # (the prompt cache does not last the wait, and Claude Code would compact the idle window by itself anyway).
 LONG_WAIT_S = int(CODEX_CFG.get("long_wait_min", 60)) * 60
@@ -462,6 +475,19 @@ def reread_limit(d):
             return
 
 
+def limit_blocks(limit, now):
+    """True only when limit is a dict whose until is in the future and whose 'at' is less than
+    LIMIT_PROBE_AFTER seconds before now; a missing 'at' counts as old."""
+    if not isinstance(limit, dict):
+        return False
+    until, at = limit.get("until"), limit.get("at")
+    if until is None or not now < until:
+        return False
+    if at is None:
+        return False
+    return now - at < LIMIT_PROBE_AFTER
+
+
 CODEX_WAIT_CHOICE = ('run ./hx compact --codex-wait last if Codex is next (continue waits for the reset), '
                      'else plain ./hx compact.')
 # Bug 1.0.71: outside tmux ./hx compact cannot type /compact.
@@ -654,7 +680,7 @@ def execute(tid, prompt, resume=False, timeout_min=45, force=False):
         if t['state'] == 'PAUSED' and not resume:
             die(f"{tid} is PAUSED; explicitly resume it after ./hx spend resume", SPEND_PAUSE)
         lim = d.get("limit")
-        if lim and now() < lim["until"] and not force:
+        if limit_blocks(lim, now()) and not force:
             note = long_wait_note(d)
             die(f"subscription limit hit at {stamp(lim['at'])}; no launch before {stamp(lim['until'])} "
                 f"({'reported by Codex' if lim['known'] else 'reset time unknown, waiting 30 min'}); --force to try anyway"
@@ -757,6 +783,25 @@ def execute(tid, prompt, resume=False, timeout_min=45, force=False):
         except Exception as error:
             # A polling bug is a failure, not a spend pause.
             outcome, poll_problem = 'error', repr(error)[:200]
+            # Owner 2026-12-02 (task stoppage): a bug in the poller is no reason to kill a live job; let it
+            # finish within its own time limit, and stop it only when that limit passes.
+            # The spend guard still pauses it (checked every 10 s).
+            try:
+                while p.poll() is None:
+                    if now() >= t0 + int(timeout_min or 0) * 60:
+                        outcome = 'timeout'
+                        break
+                    if spend_tripped('codex:run'):
+                        outcome = 'pause'
+                        break
+                    try:
+                        p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    outcome = 'done' if p.returncode == 0 else 'error'
+            except (KeyboardInterrupt, SystemExit) as stop:
+                outcome, poll_problem = 'pause', type(stop).__name__
         finally:
             if outcome != 'done' or p.poll() is None:
                 try:
@@ -978,6 +1023,12 @@ def cmd_add(a):
     body = Path(a.task_file).read_text() if a.task_file else sys.stdin.read()
     if not body.strip():
         die("empty task text (give --task-file or pipe it in)")
+    try:
+        from tool_rules import gpu_launch
+        if gpu_launch(body, ROOT, CONFIG):
+            body = "Local GPU commands go through ./hx gpu run -- <cmd>.\n" + body
+    except Exception:
+        pass
     with Store() as d:
         tid = f"cx-{d['next']:03d}"
         d["next"] += 1
@@ -1104,6 +1155,11 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import freeze
         freeze.guard("./hx codex " + sys.argv[1])
+        try:
+            import disk_guard
+            disk_guard.guard("./hx codex " + sys.argv[1])
+        except Exception:
+            pass
         import providers
         providers.guard("codex", "./hx codex " + sys.argv[1])   # 1.0.206: the owner's manual Codex off
     ap = argparse.ArgumentParser(prog="hx codex", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

@@ -27,9 +27,17 @@ check('frame order: header.glass, aside.sessions#sessions, section.ws#ws, footer
   for(const [i,p] of order.entries())assert(p>app[0]&&p<app[1],`part ${i} of the frame is missing or outside #app`);
   for(let i=1;i<order.length;i++)assert(order[i]>order[i-1],`frame part ${i} out of order`);
 });
+check('views: section.routeview#routeview inside <main> right after #ws; no #keyhints in the footer',()=>{
+  assert(inside('routeview','app'),'#routeview missing or outside #app');
+  const main=[at(/<main>/),at(/<\/main>/)],ws=span('ws'),rv=at(/<section class="routeview" id="routeview" hidden><\/section>/);
+  assert(ws&&rv>ws[0]&&rv<main[1]&&rv>main[0],'#routeview is not inside <main> after #ws');
+  assert(/<\/section>\s*<section class="routeview" id="routeview" hidden><\/section>\s*<\/main>/.test(html.slice(ws[0])),'#routeview does not follow #ws');
+  assert(at(/<aside class="sessions" id="sessions"/)>main[0]&&at(/<aside class="sessions" id="sessions"/)<main[1],'#sessions left <main>');
+  assert(!ids.has('keyhints')&&!/keyhints/.test(html),'#keyhints still in index.html');
+});
 check('header: orb, brand + ticker, layouts pill with 4 buttons, gauges, Alerts badge, Ctrl K',()=>{
   for(const id of ['orb','ticker','layouts','gauges','bell','bellN','kbtn'])assert(inside(id,'app')&&at(new RegExp(`\\sid="${id}"`))<at(/<main>/),`#${id} not in the header`);
-  assert(/<div class="brand"><b>Mission Control<\/b>/.test(html),'brand text');
+  assert(/<div class="brand"><b>MC<\/b>/.test(html),'brand text');
   assert(/<div class="layouts" id="layouts"><div class="pill"><\/div>/.test(html),'layout pill');
   const ls=[...html.matchAll(/<button[^>]*data-l="([a-z]+)"[^>]*>([^<]*)</g)].map(m=>[m[1],m[2]]);
   assert.deepEqual(ls,[['focus','Terminal'],['ops','Ops'],['voice','Voice'],['night','Night watch']]);
@@ -63,18 +71,18 @@ check('help lists the former key strip; settings says left column; same scripts'
 });
 
 const plain=css.replace(/\/\*[\s\S]*?\*\//g,'');
-const TOKENS={'--bg':'#05070d','--ink':'#e8eefc','--dim':'#8a97b4','--faint':'#4a5675','--glass':'rgba(14,20,36,.58)','--glass-hi':'rgba(28,38,66,.72)',
-  '--edge':'rgba(140,170,255,.14)','--edge-hi':'rgba(140,190,255,.45)','--cyan':'#5ee7ff','--violet':'#a07bff','--pink':'#ff5fb8','--lime':'#7dffa8',
-  '--amber':'#ffc35e','--red':'#ff4d6a','--accent':'var(--cyan)','--accent2':'var(--violet)','--r':'16px','--spring':'cubic-bezier(.34,1.56,.64,1)',
-  '--ease':'cubic-bezier(.22,1,.36,1)','--mono':'"Cascadia Code","JetBrains Mono",Consolas,monospace','--sans':'"Segoe UI Variable","Segoe UI",Inter,system-ui,sans-serif'};
-check('console.css :root has every mockup token with the mockup value',()=>{
+const TOKENS={'--bg':'var(--bg-0)','--ink':'var(--ink-primary)','--dim':'var(--ink-secondary)','--faint':'var(--ink-muted)','--glass':'var(--bg-2)','--glass-hi':'var(--bg-3)',
+  '--edge':'var(--border-default)','--edge-hi':'var(--border-strong)','--cyan':'var(--accent)','--violet':'var(--accent-2)','--pink':'#ec4899','--lime':'var(--ok)',
+  '--amber':'var(--warn)','--red':'var(--crit)','--accent':'#38bdf8','--accent2':'var(--accent-2)','--r':'var(--r-md)','--spring':'var(--ease-snappy)',
+  '--ease':'cubic-bezier(0.22, 1, 0.36, 1)','--mono':'"JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace','--sans':'"Segoe UI Variable Text", "Segoe UI Variable", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif'};
+check('console.css :root has every Phase 1 token (legacy aliases onto the spec set)',()=>{
   const root=/(^|})\s*:root\s*\{([^}]*)\}/.exec(plain);assert(root,'no :root rule');
   const decl=Object.fromEntries([...root[2].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);?/g)].map(m=>[m[1],m[2].trim()]));
   for(const [k,v] of Object.entries(TOKENS))assert.equal(decl[k],v,`${k}`);
 });
 check('console.css: no legacy variables, no rule for a deleted id, body font is var(--sans)',()=>{
   assert(!/--c-[0-9a-f]{3,8}\b/i.test(plain),'a --c-<hex> variable remains');
-  assert(!/--(bg-[a-z]+|mc-glass-[a-z]+)\b/.test(plain),'a --bg-* or --mc-glass-* variable remains');
+  assert(!/--mc-glass-[a-z]+\b/.test(plain),'a --mc-glass-* variable remains');
   const selectors=[...plain.matchAll(/([^{}]+)\{/g)].map(m=>m[1]);
   for(const id of LEGACY.filter(x=>!['runs','alerts'].includes(x)))
     for(const s of selectors)assert(!new RegExp(`#${id}(?![\\w-])`).test(s),`selector ${s.trim()} targets deleted #${id}`);
@@ -82,7 +90,7 @@ check('console.css: no legacy variables, no rule for a deleted id, body font is 
   assert(body.some(m=>/font\s*:[^;]*var\(--sans\)/.test(m[2])),'body font is not var(--sans)');
   for(const cls of ['.glass','.brand','.ticker','.layouts','.pill','.gauges','.kbd','.bell','.btn','.sessions','.side-h','.mini','.row','.ws','.pane','.dk','.ic','.st','.tray','.chip'])
     assert(selectors.some(s=>s.includes(cls)),`mockup class ${cls} has no rule`);
-  assert(/\.glass\s*\{[^}]*backdrop-filter:blur\(18px\) saturate\(1\.4\)[^}]*border:1px solid var\(--edge\)[^}]*border-radius:var\(--r\)/.test(plain),'glass band');
+  assert(/\.glass\s*\{[^}]*background:var\(--glass\)[^}]*border:1px solid var\(--edge\)[^}]*border-radius:var\(--r\)/.test(plain),'glass band');
   assert(!/\.dk[^{]*\{[^}]*transform\s*:/.test(plain.replace(/transition:[^;}]*/g,'')),'dock tiles never transform');
 });
 check('frame never grows past the window: #app column minmax(0,1fr), header/main/footer min-width:0',()=>{

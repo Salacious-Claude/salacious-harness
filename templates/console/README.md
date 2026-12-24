@@ -138,3 +138,16 @@ Comments are stored per project in
 changed shows as stale, and one whose image is gone shows as missing. Status
 is `open`, `claimed` or `done`. `review_store.py` is installed beside
 `backend.py` by the installer and by `hx console update`.
+
+View driver: `hx console view <terminal|ops|voice|night|route|colab>` writes
+JSON `{view, n}` (atomic replace, `n` = time_ns) to
+`.claude/harness/state/console_view`. `backend.py` polls that stamp every 2 s,
+like `console_reload`, ignores the stamp present at start, and emits a `ui`
+frame `{type:'ui', view}` for each new `n`. `web/console.js` handles the `ui`
+frame: terminal/ops/voice/night use the existing layout switch, route and colab
+call the open functions of `mc_route.js` / `mc_colab.js` (closing the other
+first), and an unknown view is ignored. `hx console shot <out.png> [--view NAME]`
+runs `view`, waits about 1.5 s, captures with `capture-window.ps1` (PrintWindow)
+and fails with a clear error on a blank or tiny capture (width or height <= 16,
+or one colour) or a minimized window. The driver never sends input to, focuses,
+raises or restores any window.

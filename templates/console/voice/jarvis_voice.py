@@ -81,12 +81,46 @@ def load_whisper(name: str):
     return _whisper
 
 
+# Voice isolation before Whisper (owner 2026-12-10): inworld-ai/voice-isolator, Apache-2.0, pip
+# inworld-voice-isolation. Off unless JARVIS_ISOLATE=1. It runs on each kept utterance (VAD still
+# reads the raw microphone) and resamples 16 kHz in and out itself. JARVIS_ISOLATE_MODE picks the
+# checkpoint: streaming (v1-realtime, default) or offline (v1). JARVIS_ISOLATE_DEVICE defaults to
+# cpu, so the flag alone puts no load on the GPU.
+ISOLATE_REPO = 'inworld/voice-isolator'
+_isolator = None
+
+
+def isolate_enabled() -> bool:
+    return os.environ.get('JARVIS_ISOLATE') == '1'
+
+
+def load_isolator():
+    global _isolator
+    from inworld.voice_isolation import VoiceIsolator
+    mode = os.environ.get('JARVIS_ISOLATE_MODE', 'streaming')
+    kw = {'lookahead_frames': 2} if mode == 'streaming' else {}
+    _isolator = VoiceIsolator(ISOLATE_REPO, mode=mode, device=os.environ.get('JARVIS_ISOLATE_DEVICE', 'cpu'), **kw)
+    return _isolator
+
+
+def isolate_audio(audio: np.ndarray) -> np.ndarray:
+    """The voice in 16 kHz mono float32 audio, same rate and length; noise and other sound removed."""
+    if _isolator is None:
+        load_isolator()
+    out = np.asarray(_isolator.isolate(audio, RATE, output_sample_rate=RATE), np.float32).reshape(-1)
+    if len(out) < len(audio):
+        out = np.pad(out, (0, len(audio) - len(out)))
+    return np.ascontiguousarray(out[:len(audio)])
+
+
 def transcribe_default(pcm: bytes) -> tuple[str, int]:
-    """Text of 16 kHz mono int16 PCM, and the milliseconds Whisper took."""
+    """Text of 16 kHz mono int16 PCM, and the milliseconds isolation (when on) and Whisper took."""
     if _whisper is None:
         load_whisper('base.en')
     t0 = time.perf_counter()
     audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    if isolate_enabled():
+        audio = isolate_audio(audio)
     segments, _ = _whisper.transcribe(audio, language='en', beam_size=1, vad_filter=True,
                                       condition_on_previous_text=False)
     text = keep_text(list(segments), len(pcm) * 1000 // (2 * RATE))
@@ -313,7 +347,10 @@ async def main_async(args):
     t0 = time.perf_counter()
     load_whisper(args.model)
     vad_session()
-    log('models ready in %.1f s (%s)' % (time.perf_counter() - t0, args.model))
+    if isolate_enabled():
+        load_isolator()
+    log('models ready in %.1f s (%s%s)' % (time.perf_counter() - t0, args.model,
+                                            ', voice isolation on' if isolate_enabled() else ''))
     worker = Worker(token, args.model)
     stop = asyncio.get_running_loop().create_future()
     async with serve(worker.handler, '127.0.0.1', 0, max_size=2 ** 16) as server:

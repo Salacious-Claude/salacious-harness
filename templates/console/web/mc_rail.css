@@ -27,15 +27,58 @@
   border-color: color-mix(in srgb, var(--cyan) 60%, transparent);
 }
 
-.sess.need {
-  border-color: var(--amber);
+/* Waiting for the owner: pulsing amber fill. !important is needed because console.css (GPU budget) turns
+   the .sess.need animation off with !important; steps() keeps the pulse to a few repaints per second. */
+@keyframes mc-need-pulse {
+  0%, 100% { background-color: color-mix(in srgb, var(--amber) 12%, var(--glass)); }
+  50% { background-color: color-mix(in srgb, var(--amber) 30%, var(--glass)); }
 }
 
+.sess.need {
+  border-color: var(--amber);
+  background-color: color-mix(in srgb, var(--amber) 20%, var(--glass));
+  animation: mc-need-pulse 2s steps(5, end) infinite !important;
+}
+
+/* Stale: solid red-orange fill (red mixed with amber), no animation. */
 .sess.stale {
-  opacity: 0.65;
+  border-color: color-mix(in srgb, var(--red) 60%, var(--amber));
+  background-color: color-mix(in srgb, color-mix(in srgb, var(--red) 60%, var(--amber)) 34%, var(--glass));
 }
 
 .sess.stale .ring .dot {
+  background: var(--faint);
+  box-shadow: none;
+  animation: none;
+}
+
+/* Waiting on a route run: muted dot instead of the default green one, no row fill. */
+.sess.route .ring .dot {
+  background: var(--dim);
+  box-shadow: none;
+  animation: none;
+}
+
+/* Parked session: grey dashed border, dimmed, pause glyph; no animation. */
+.sess.parked {
+  border-style: dashed;
+  border-color: var(--faint);
+  opacity: 0.55;
+  animation: none;
+}
+
+.sess.parked:hover,
+.sess.parked:focus,
+.sess.parked:focus-within {
+  opacity: 1;
+}
+
+.sess.parked b::before {
+  content: "\23F8";
+  margin-right: 4px;
+}
+
+.sess.parked .ring .dot {
   background: var(--faint);
   box-shadow: none;
   animation: none;
@@ -320,6 +363,39 @@
   text-overflow: ellipsis;
 }
 
+/* Header count badges: "N waiting" and "N stale" */
+.mc-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  font: 600 11px var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--dim);
+}
+
+.mc-badge-waiting {
+  color: var(--amber);
+  border-color: var(--amber);
+  background-color: color-mix(in srgb, var(--amber) 20%, var(--glass));
+}
+
+.mc-badge-waiting.pulse {
+  animation: mc-need-pulse 2s steps(5, end) infinite;
+}
+
+.mc-badge-stale {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--red) 60%, var(--amber));
+  background-color: color-mix(in srgb, color-mix(in srgb, var(--red) 60%, var(--amber)) 34%, var(--glass));
+}
+
+.mc-badge[hidden] {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sess,
   .sess.need,
@@ -331,7 +407,19 @@
   }
 
   .sess.need {
+    animation: none !important;
+    border: 2px solid var(--amber);
     box-shadow: 0 0 0 2px var(--amber);
+  }
+
+  .mc-badge-waiting.pulse {
+    animation: none;
+  }
+
+  .sess.parked,
+  .sess.parked .ring .dot {
+    animation: none;
+    transition: none;
   }
 }
 
@@ -369,3 +457,151 @@
   border-radius: 4px;
   padding: 1px 4px;
 }
+
+/* Archived sessions split (docs/specs/2026-12-16-archived-sessions-split-design.md):
+   main cards list, splitter bar, archived cards list. Additive only. */
+.rail-cards:has(~ .mc-split-bar) {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 60vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+}
+
+.mc-archive-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: max-content; /* never taller than its tiles; the inline split height is the upper limit */
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-top: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+}
+
+.mc-archive-list.is-collapsed {
+  display: none;
+}
+
+.mc-split-bar {
+  position: relative;
+  z-index: 2;
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 4px 8px;
+  border-top: 1px solid var(--edge);
+  border-radius: 6px;
+  font: 600 10px var(--sans);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--dim);
+  background: var(--glass-hi);
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+  transition: background .2s var(--ease), border-color .2s var(--ease);
+}
+
+.mc-split-bar:hover {
+  color: var(--ink);
+  border-top-color: var(--edge-hi);
+}
+
+.mc-split-bar:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mc-split-bar .mc-split-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mc-split-bar .mc-split-chevron {
+  flex: 0 0 auto;
+  display: inline-block;
+  transition: transform .2s var(--ease);
+}
+
+.mc-split-bar.is-collapsed .mc-split-chevron {
+  transform: rotate(-90deg);
+}
+
+.mc-split-bar .mc-split-badge {
+  display: none;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font: 600 10px var(--mono);
+  color: var(--amber);
+  border: 1px solid var(--amber);
+}
+
+.mc-split-bar.is-collapsed.has-badge .mc-split-badge {
+  display: inline-flex;
+}
+
+.mc-split-bar.is-collapsed {
+  position: sticky;
+  bottom: 0;
+  margin-top: auto;
+  cursor: pointer;
+}
+
+.mc-split-bar.is-collapsed.has-badge {
+  border-top-color: var(--amber);
+}
+
+.mc-split-bar.is-dragging {
+  color: var(--ink);
+  border-top-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--glass-hi));
+}
+
+.mc-split-bar.is-drop-target {
+  color: var(--ink);
+  border-top-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--glass-hi));
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-split-bar,
+  .mc-split-bar .mc-split-chevron {
+    transition: none;
+  }
+}
+
+/* Phase 3-4: collapsible rail (full 224px / mini 56px / hidden 0) */
+main{transition:grid-template-columns .2s ease}
+body.rail-full main{grid-template-columns:224px minmax(0,1fr)}
+body.rail-mini main{grid-template-columns:56px minmax(0,1fr)}
+body.rail-hidden main{grid-template-columns:0 minmax(0,1fr);gap:0}
+body.rail-hidden .sessions{display:none}
+.rail-toggle{position:absolute;top:4px;right:4px;width:20px;height:20px;padding:0;border:1px solid var(--edge);border-radius:6px;background:none;color:var(--dim);cursor:pointer;z-index:2}
+.rail-toggle:hover{color:var(--ink);border-color:var(--edge-hi)}
+.rail-tab{display:none;position:fixed;left:0;top:50%;width:14px;height:48px;padding:0;border:1px solid var(--edge);border-left:0;border-radius:0 8px 8px 0;background:var(--glass-hi);color:var(--dim);cursor:pointer;z-index:30}
+body.rail-hidden .rail-tab{display:block}
+/* mini: ring only */
+body.rail-mini .sessions .side-h,body.rail-mini .sessions .rail-sec:not([data-section="Sessions"]),body.rail-mini .sess-text,body.rail-mini .sess .meta{display:none}
+body.rail-mini .sess{grid-template-columns:28px;justify-content:center;padding:6px}
+/* full: 48px cards, 28px ring, crisp active edge, tabular counters */
+body.rail-full .sess{min-height:48px;height:48px;padding:0 10px;grid-template-columns:28px 1fr;gap:8px}
+.sess .ring,.sess .ring svg{width:28px;height:28px}
+.sess.on{box-shadow:inset 3px 0 0 var(--accent)}
+.sess.need{box-shadow:inset 3px 0 0 var(--amber)}
+.sess small,.sess .tok{font-variant-numeric:tabular-nums}

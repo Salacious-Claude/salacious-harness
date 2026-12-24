@@ -18,7 +18,7 @@ let P;
 await check('loads without DOM, no static import, mount guarded',async()=>{
   assert.ok(!/^\s*import\s/m.test(src),'no static import');
   P=await load();
-  for(const n of ['orbitPositions','cardKeys','tailOwner','paneTitle','frameTarget','orbitLinks','treeAgents','mount'])
+  for(const n of ['orbitPositions','cardKeys','tailOwner','createTailRing','paneTitle','frameTarget','orbitLinks','treeAgents','mount'])
     assert.equal(typeof P[n],'function',n);
   assert.equal(P.mount({}),null);
   assert.equal(P.mount(null),null);
@@ -128,7 +128,9 @@ await check('pane specs cover every KNOWN_PANES id: feed (mc_layout) or #hx-host
   assert.ok(hostsHtml,'#hx-hosts exists in index.html');
   const wsHtml=htmlSpan('ws');
   assert.ok(wsHtml,'#ws exists in index.html');
-  const FEEDS=['core','comfy','llm','hunyuan','codexdiff','codexqueue','agenttree','runs','branches','scout'];
+  assert.ok(L.KNOWN_PANES.includes('jobqueue'),'jobqueue is a known pane');
+  assert.deepEqual({...P.paneSpec('jobqueue')},{owner:'mc_layout',source:'feed'});
+  const FEEDS=['core','comfy','llm','hunyuan','codexdiff','codexqueue','jobqueue','agenttree','runs','branches','scout'];
   for(const id of L.KNOWN_PANES){
     const spec=P.paneSpec(id);
     assert.ok(spec,id);
@@ -195,5 +197,31 @@ await check('mc_panes.css uses mockup tokens only and styles feed bodies via #<i
     assert.ok(plain.includes(sel),'mc_panes.css styles '+sel);
 });
 
+await check('tail ring buffer keeps recent lines per source; veil offers Pin live tail',async()=>{
+  const m=await load();const r=m.createTailRing(3);
+  r.push('runs','a\nb\nc\nd\n');r.push('logs','x\n');
+  assert.deepEqual(r.lines('runs'),['b','c','d']);assert.deepEqual(r.lines('logs'),['x']);
+  r.push('runs','e\u001b[0mf\ng');assert.deepEqual(r.lines('runs'),['d','ef','g']);
+  r.push('runs','new\n',true);assert.deepEqual(r.lines('runs'),['new']);
+  assert.deepEqual(r.lines('none'),[]);
+  assert.match(src,/Pin live tail/);assert.doesNotMatch(src,/The tail is on /);
+  assert.match(src,/mc-tail-pin/,"header Pin live tail button");
+});
+await check('core.js drops AGENTS/LIMITS/SYSTEM overlays, keeps event log',async()=>{
+  const core=await readFile(new URL('./core.js',import.meta.url),'utf8');
+  for(const t of ["'AGENTS'","'LIMITS'","'SYSTEM'"])assert.ok(!core.includes(t),t+' removed');
+  assert.ok(core.includes("'EVENT LOG'"));
+});
+
 if(failed){console.log(`fails=${failed}`);process.exit(1);}
 console.log('mc_panes: all passed (fails=0)');
+
+// Night Watch fix: the checkpoint timeline pane switches the strip to Timeline once per show.
+{
+  const psrc=await readFile(new URL('./mc_panes.js',import.meta.url),'utf8');
+  assert.ok(psrc.includes('autoTried')&&psrc.includes('btn.click()'),'cptimeline auto-activates the Timeline view');
+  const csrc=await readFile(new URL('./mc_compose.js',import.meta.url),'utf8');
+  assert.ok(csrc.includes('Math.min(input.scrollHeight||0,160)'),'composer textarea grows to 160px');
+  const jsrc=await readFile(new URL('./console.js',import.meta.url),'utf8');
+  assert.ok(jsrc.includes("className='scout-badge'")&&jsrc.includes("className='scout-path'")&&jsrc.includes("button('Dismiss',()=>act('scoutdismiss',{proposal:p.id}),row)"),'Proposer waiting rows are cards with badge, path and quick Dismiss');
+}

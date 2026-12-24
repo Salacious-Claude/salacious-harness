@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 const source=await readFile(new URL('./mc_new_session.js',import.meta.url),'utf8');
-const {targetPath,rootOptions,nameFromURL,validate,statusModel,buttonsFor,mount,sessionId,blockedNotice}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+const {targetPath,rootOptions,nameFromURL,nameFromPath,pathHint,validate,statusModel,buttonsFor,mount,sessionId,blockedNotice}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 assert.equal(mount({}),null);
 for(const url of ['https://host/team/project.git','git@host:team/project.git','https://host/project.git/','https://host/project.git?branch=main'])assert.equal(nameFromURL(url),'project');
 assert.equal(nameFromURL(''),'');
@@ -40,3 +40,33 @@ assert.equal(blockedNotice({blocked:null}), '');
 assert.equal(blockedNotice({blocked:'trust',path:'~/my-project'}), 'Claude is asking you to trust ~/my-project. Answer it in the session.');
 assert.equal(blockedNotice({blocked:'login'}), 'Claude needs you to sign in in the session.');
 assert.equal(blockedNotice({blocked:'other'}), '');
+
+// nameFromPath derives a safe name
+assert.equal(nameFromPath('E:\\Code\\My Game'),'My-Game');
+assert.equal(nameFromPath('/mnt/e/x/'),'x');
+assert.equal(nameFromPath('/home/user/--My.App--/'),'My-App');
+assert.equal(nameFromPath(''),'');
+
+// validate import
+assert(validate({mode:'import',path:'',name:'proj'}));
+assert(validate({mode:'import',path:'   ',name:'proj'}));
+assert(validate({mode:'import',path:'/mnt/e/x',name:'bad name'}));
+assert.equal(validate({mode:'import',path:'/mnt/e/x',name:'proj_1-x'}),'');
+assert(validate({mode:'unknown',name:'a'}));
+assert.equal(validate({mode:'open',scan_id:'s',folder_id:'f'}),'');
+assert.equal(validate({mode:'new',name:'proj'}),'');
+assert.equal(validate({mode:'clone',name:'proj',url:'https://host/a'}),'');
+
+// pathHint only for /mnt and drive paths
+assert(pathHint('/mnt/e/x/'));
+assert(pathHint('E:\\Code\\My Game'));
+assert(pathHint('E:/Code/My Game'));
+assert.equal(pathHint('/home/user/project'),'');
+assert.equal(pathHint(''),'');
+
+// source has the Import folder tab and sends mode import with path
+assert(source.includes("['import','Import folder']"));
+assert(source.includes('tabButtons.length'));
+assert(source.includes("mode:'import',path:"));
+assert(source.includes('reply.imported'));
+assert(source.includes('event?.detail?.mode'));

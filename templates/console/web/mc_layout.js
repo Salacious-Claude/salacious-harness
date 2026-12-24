@@ -6,9 +6,9 @@
 export const COLS=12;
 export const ROWS=6;
 export const PRESET_NAMES=Object.freeze(['focus','ops','voice','night']);
-export const KNOWN_PANES=Object.freeze(['compose','terminal','core','comfy','review','llm','hunyuan','codexdiff','codexqueue','agenttree','runs','alerts','logs','cptimeline','branches','scout']);
+export const KNOWN_PANES=Object.freeze(['compose','terminal','core','comfy','review','llm','hunyuan','codexdiff','codexqueue','jobqueue','agenttree','runs','alerts','logs','cptimeline','branches','scout']);
 export const TITLES=Object.freeze({compose:'Composer',terminal:'Terminal',core:'Jarvis',comfy:'ComfyUI',review:'Review',llm:'LLM',hunyuan:'Hunyuan',
-  codexdiff:'Codex diff',codexqueue:'Codex queue',agenttree:'Agents',runs:'Runs',alerts:'Alerts',logs:'Logs',scout:'Proposer',cptimeline:'Checkpoints',branches:'Branches'});
+  codexdiff:'Codex diff',codexqueue:'Codex queue',jobqueue:'Queue',agenttree:'Agents',runs:'Runs',alerts:'Alerts',logs:'Logs',scout:'Proposer',cptimeline:'Checkpoints',branches:'Branches'});
 export const STORAGE_PREFIX='mc-layout:';
 export const STORAGE_CURRENT='mc-layout-current';
 
@@ -85,8 +85,9 @@ export function swap(layout,a,b){
   if(a===b)return L;
   const ia=L.findIndex(e=>e.pane===a),ib=L.findIndex(e=>e.pane===b);
   if(ia>=0&&ib>=0){L[ia].pane=b;L[ib].pane=a;}
-  else if(ia>=0)L[ia].pane=b;
-  else if(ib>=0)L[ib].pane=a;
+  // Owner 2026-12-23: nothing ever takes the terminal's place; the other pane is added beside it.
+  else if(ia>=0){if(a==='terminal')return addPane(L,b);L[ia].pane=b;}
+  else if(ib>=0){if(b==='terminal')return addPane(L,a);L[ib].pane=a;}
   return L;
 }
 
@@ -112,15 +113,37 @@ export function freeSlot(layout){
   return null;
 }
 
-// Place id in the first free slot; with no free cell it replaces the smallest pane (first one on a tie).
+// Place id in the first free slot; with no free cell it replaces the smallest pane (first one on a tie), never
+// the terminal: when that is the only pane, id is added beside it.
 export function summon(layout,id){
   const L=copy(layout);
   if(typeof id!=='string'||!id||L.some(e=>e.pane===id))return L;
   const slot=freeSlot(L);
   if(slot){L.push({pane:id,...slot});return L;}
   let best=-1;
-  L.forEach((e,i)=>{if(best<0||e.w*e.h<L[best].w*L[best].h)best=i;});
-  if(best>=0)L[best].pane=id;
+  L.forEach((e,i)=>{if(e.pane!=='terminal'&&(best<0||e.w*e.h<L[best].w*L[best].h))best=i;});
+  if(best<0)return addPane(L,id);
+  L[best].pane=id;
+  return L;
+}
+
+// Tray chip click: add id without replacing anything. A free slot is used first; else the largest pane
+// (first one on a tie) is halved along its longer side and id takes the right or lower half. The terminal is
+// halved only when no other pane is big enough (6 wide or 4 tall).
+// Only when no pane can be split (all 1x1) does it fall back to summon().
+export function addPane(layout,id){
+  const L=copy(layout);
+  if(typeof id!=='string'||!id||L.some(e=>e.pane===id))return L;
+  const slot=freeSlot(L);
+  if(slot){L.push({pane:id,...slot});return L;}
+  let best=-1;
+  const largest=ok=>L.forEach((e,i)=>{if(ok(e)&&(best<0||e.w*e.h>L[best].w*L[best].h))best=i;});
+  largest(e=>e.pane!=='terminal'&&(e.w>=6||e.h>=4));
+  if(best<0)largest(e=>e.w>1||e.h>1);
+  if(best<0)return summon(L,id);
+  const e=L[best];
+  if(e.w>=e.h&&e.w>1&&(e.pane==='terminal'||e.w>=6)||e.h<2){const half=Math.ceil(e.w/2);L.push({pane:id,col:e.col+half,row:e.row,w:e.w-half,h:e.h});e.w=half;}
+  else{const half=Math.ceil(e.h/2);L.push({pane:id,col:e.col,row:e.row+half,w:e.w,h:e.h-half});e.h=half;}
   return L;
 }
 
@@ -185,6 +208,43 @@ export function modelChips(models,now=Date.now()/1000){
     out.push({role:m.role,text,title,fallback:!!m.fallback&&!stale});
   }
   return out;
+}
+// Roles whose header chip opens the model popover; every other chip (route) stays plain.
+export const SETTABLE_ROLES=Object.freeze(['main','planner','explorer','worker','tester']);
+// The option CONFIGURED stands for: itself, or the alias inside a full id ('claude-opus-5-5' -> 'opus'); '' when none does.
+export function modelOption(configured,options){
+  const v=String(configured||'').toLowerCase();
+  return options.includes(v)?v:options.find(o=>v.split(/[^a-z]+/).includes(o))||'';
+}
+// Terminal header token stats: inventory row tokens {lifetime, week, week_new, week_cached, share_pct, complete} -> {text, title} or null.
+function compactCount(value){
+  const n=Math.round(value);
+  if(n<1000)return String(n);
+  const units=[[1e3,'K'],[1e6,'M'],[1e9,'B']];
+  for(const [size,unit] of units){
+    const v=Math.round(n/(size/10))/10;
+    // A value that rounds to 1000 of a unit moves up to the next one; B is the last unit.
+    if(v<1000||unit==='B')return v+unit;
+  }
+}
+function commaCount(value){return String(Math.round(value)).replace(/\B(?=(\d{3})+$)/g,',');}
+export function tokenStats(tokens){
+  if(!tokens||typeof tokens!=='object')return null;
+  const {lifetime,week,week_new:fresh,week_cached:cached,share_pct:share}=tokens;
+  const has=Number.isFinite;
+  if(!has(lifetime)&&!has(week))return null;
+  const parts=[];
+  if(has(lifetime))parts.push('lifetime '+compactCount(lifetime));
+  if(has(week))parts.push('week '+compactCount(week));
+  if(has(share))parts.push((share>0&&share<1?'<1':Math.round(share))+'% of all');
+  if(tokens.complete===false)parts.push('counting…');
+  const full=[];
+  if(has(lifetime))full.push('lifetime '+commaCount(lifetime));
+  if(has(week))full.push('week '+commaCount(week));
+  if(has(fresh))full.push('week new '+commaCount(fresh));
+  if(has(cached))full.push('week cached '+commaCount(cached));
+  full.push('Claude tokens only');
+  return {text:parts.join(' · '),title:full.join(' · ')};
 }
 export const MIGRATED_BRANCHES='mc.layout.migrated.branches';
 export function migrateBranches(layout){
@@ -289,7 +349,15 @@ export function parseTracks(text){
   const ok=(a,n)=>Array.isArray(a)&&a.length===n&&a.every(x=>typeof x==='number'&&Number.isFinite(x)&&x>0);
   return v&&ok(v.cols,COLS)&&ok(v.rows,ROWS)?{cols:v.cols.slice(),rows:v.rows.slice()}:fallback;
 }
-export function template(tracks){return tracks.map(w=>`minmax(0, ${+w.toFixed(4)}fr)`).join(' ');}
+// Owner 2026-12-19 (Ops had an empty band under the panes): rows below the lowest pane edge take no space, so the
+// panes that are placed fill the workspace (a layout without its Alerts pane no longer leaves rows 5-6 blank).
+export function usedRows(layout){
+  const L=Array.isArray(layout)?layout:[];
+  return L.length?Math.min(ROWS,Math.max(...L.map(e=>e.row+e.h))):ROWS;
+}
+export function template(tracks,used=tracks.length){
+  return tracks.map((w,i)=>i<used?`minmax(0, ${+w.toFixed(4)}fr)`:'minmax(0, 0fr)').join(' ');
+}
 
 export function mount(HX){
   if(typeof document==='undefined'||typeof window==='undefined')return null;
@@ -355,6 +423,19 @@ export function mount(HX){
   ws.appendChild(splits);
 
   const recs=new Map();
+  // Panes popover (spec phase 3): the tray opens upward from a footer button; chips keep their own click and Ctrl-click.
+  let panesBtn=doc.getElementById('panes-btn');
+  if(!panesBtn){
+    panesBtn=make('button','panes-btn','Panes ');panesBtn.id='panes-btn';panesBtn.type='button';
+    panesBtn.setAttribute('aria-haspopup','true');panesBtn.setAttribute('aria-expanded','false');
+    const caret=make('span','caret','▾');panesBtn.appendChild(caret);
+    tray.parentNode.insertBefore(panesBtn,tray);
+    const setOpen=o=>{tray.classList.toggle('open',o);panesBtn.setAttribute('aria-expanded',String(o));};
+    panesBtn.addEventListener('click',e=>{e.stopPropagation();setOpen(!tray.classList.contains('open'));});
+    doc.addEventListener('click',e=>{if(tray.classList.contains('open')&&!tray.contains(e.target))setOpen(false);});
+    doc.addEventListener('keydown',e=>{if(e.key==='Escape'&&tray.classList.contains('open'))setOpen(false);});
+    tray.addEventListener('click',e=>{if(e.target.closest&&e.target.closest('.chip,.tray-reset')&&!e.ctrlKey&&!e.metaKey)setOpen(false);});
+  }
   let name=storedPreset(load(STORAGE_CURRENT)),base=null,maxId=null,fitTimer=0,roTimer=0;
   let tracks=parseTracks(load(TRACKS_PREFIX+name)),dragging=null;
   const MIN_PX={col:180,row:90};
@@ -425,13 +506,17 @@ export function mount(HX){
     for(const id of ids){
       const r=recs.get(id);
       const chip=make('button','chip',r.title);chip.type='button';chip.dataset.pane=id;chip.draggable=true;
-      chip.title='Show '+r.title;
+      chip.title='Add '+r.title;
       const feed=hx.feeds instanceof Map?hx.feeds.get(id):null;
       if(feed&&feed.button&&feed.button.classList.contains('fresh'))chip.classList.add('fresh');
-      chip.addEventListener('click',()=>api.show(id));
+      chip.addEventListener('click',()=>api.show(id,{add:true}));
       chip.addEventListener('dragstart',e=>dragData(e,id));
       tray.appendChild(chip);
     }
+    const rs=make('button','tray-reset','Reset preset');rs.type='button';rs.title='Restore the default layout of this tab';
+    rs.addEventListener('click',()=>{api.resetLayout();});
+    tray.appendChild(rs);
+    if(panesBtn){panesBtn.firstChild.nodeValue='Panes'+(ids.length?' '+ids.length:'')+' ';panesBtn.hidden=false;}
     for(const b of presetBtns){
       const on=b.dataset.l===name;
       b.classList.toggle('on',on);
@@ -480,7 +565,7 @@ export function mount(HX){
   }
   function applyTracks(){
     ws.style.gridTemplateColumns=template(tracks.cols);
-    ws.style.gridTemplateRows=template(tracks.rows);
+    ws.style.gridTemplateRows=template(tracks.rows,maxId?ROWS:usedRows(base));
     placeSplits();
   }
   function saveTracks(){save(TRACKS_PREFIX+name,serializeTracks(tracks));}
@@ -629,14 +714,15 @@ export function mount(HX){
   const api={
     __mcLayout:true,
     register,
-    show(id){
+    show(id,opts){
       id=id==null?'terminal':id;
+      const add=!!(opts&&opts.add);
       const r=recs.get(id);
       if(!r&&!KNOWN_PANES.includes(id))return false;
       if(!paneAllowed(id,name)){api.setLayout(PANE_HOME[id]);flash(id);return true;}
       const wasMax=maxId;
       if(maxId&&maxId!==id)maxId=null;
-      if(!placed(base).includes(id))apply(summon(base,id));
+      if(!placed(base).includes(id))apply((add?addPane:summon)(base,id));
       else if(wasMax!==maxId)apply(base);
       flash(id);return true;
     },
@@ -660,6 +746,7 @@ export function mount(HX){
       return {id:r.id,title:r.title,el:r.el,pane:r.pane,body:r.body,registered:r.registered,shown:r.shown};
     },
     list:registeredIds,
+    resetLayout(){maxId=null;apply(preset(name));return true;},
     setLayout(n){
       if(!PRESET_NAMES.includes(n))return false;
       endDrag(); // Persist the drag's tracks under the old tab, before switching names.
@@ -683,16 +770,115 @@ export function mount(HX){
   const syncProject=()=>{const n=(call(hx.conn)||{}).name||'';if(proj.textContent!==n)proj.textContent=n;proj.hidden=!n;};
   doc.addEventListener('hx:conn',syncProject);doc.addEventListener('hx:frame',syncProject);syncProject();
   const chips=make('span','pane-models');chips.hidden=true;proj.after(chips);
+  // Model popover of a settable role chip. It lives in <body> (the pane clips its overflow) and requests go over the
+  // console bridge: feedRequest('api',{method,path,body}) answers {result}. Nothing is set without a change event.
+  let pop=null;
+  const saved=new Map(); // project+role -> values set since the last inventory, which may still hold the old ones
+  const closePop=()=>{if(pop){pop.el.remove();pop=null;}};
+  const apiCall=async(method,path,body)=>{
+    const reply=await hx.feedRequest('api',{method,path,body}),r=reply&&reply.result;
+    if(!r||typeof r!=='object')throw new Error((reply&&reply.message)||'no reply from the backend');
+    if(r.ok===false)throw new Error(r.error||'request failed');
+    return r;
+  };
+  const fillSelect=(sel,options)=>sel.replaceChildren(...['',...options].map(o=>{
+    const n=make('option',null,o||'choose…');n.value=o;n.disabled=!o;return n;}));
+  function openPop(chip,role){
+    closePop();
+    const project=call(hx.session),key=project+'\n'+role;
+    const row=(call(hx.sessions)||[]).find(r=>r&&r.session===project);
+    const m=(row&&Array.isArray(row.models)?row.models:[]).find(x=>x&&x.role===role)||{};
+    const el=make('div','model-pop console-overlay'); // console-overlay: console.js leaves the focus alone
+    const model=make('select'),effort=make('select'),fallback=make('input'),error=make('div');
+    el.dataset.role=role;el.tabIndex=-1;el.setAttribute('role','dialog');el.setAttribute('aria-label',role+' model');
+    model.name='model';effort.name='effort';fallback.name='fallback';fallback.type='checkbox';
+    error.setAttribute('role','alert');error.hidden=true;
+    const box=chip.getBoundingClientRect();
+    Object.assign(el.style,{position:'fixed',top:Math.max(8,Math.min(box.bottom+6,win.innerHeight-200))+'px',
+      left:Math.max(8,Math.min(box.left,win.innerWidth-236))+'px',width:'228px',
+      boxSizing:'border-box',zIndex:'60',display:'grid',gap:'8px',padding:'10px 12px',background:'var(--bg-2)',color:'var(--ink)',
+      border:'1px solid var(--edge)',borderRadius:'8px',font:'12px var(--sans)',outline:'none'});
+    Object.assign(error.style,{color:'var(--red)',overflowWrap:'anywhere'});
+    el.append(make('b',null,role));
+    for(const [text,ctl] of [['Model',model],['Effort',effort],['Fallback',fallback]]){
+      const l=make('label');l.append(make('span',null,text),ctl);
+      Object.assign(l.style,{display:'flex',justifyContent:'space-between',alignItems:'center',gap:'8px'});
+      if(ctl!==fallback)Object.assign(ctl.style,{width:'130px',background:'var(--bg-3)',color:'var(--ink)',border:'1px solid var(--edge)',borderRadius:'6px',padding:'3px'});
+      el.append(l);
+    }
+    el.append(error);
+    const cur={model:'',effort:'',on:false};
+    const lock=on=>{model.disabled=effort.disabled=fallback.disabled=on;};
+    const say=text=>{error.textContent=text;error.hidden=!text;};
+    const paint=()=>{model.value=cur.model;effort.value=cur.effort;fallback.checked=cur.on;};
+    // Send one owner change; a failure shows its text and puts the controls back to the values in force.
+    const change=async(path,body,next)=>{
+      say('');lock(true);
+      try{
+        await apiCall('POST',path,{project,role,...body});
+        Object.assign(cur,next);
+        if(next.model)saved.set(key,next);
+      }catch(e){say(String(e&&e.message||e));}
+      paint();lock(false);
+    };
+    const set=()=>{
+      const next={model:model.value,effort:effort.value};
+      // A worker chip showing a route run does not say which Claude model is configured: the owner picks both.
+      if(!next.model||!next.effort){say('Choose a model and an effort');return;}
+      return change('/api/models/set',next,next);
+    };
+    model.addEventListener('change',set);effort.addEventListener('change',set);
+    fallback.addEventListener('change',()=>change('/api/models/fallback',{on:fallback.checked},{on:fallback.checked}));
+    el.addEventListener('mousedown',e=>e.stopPropagation()); // console.js refocuses the terminal on a document mousedown
+    pop={el,chip,project,back:doc.activeElement};
+    lock(true);doc.body.appendChild(el);el.focus();
+    apiCall('GET','/api/models/state?project='+encodeURIComponent(project)).then(s=>{
+      fillSelect(model,s.models);fillSelect(effort,s.efforts);
+      const routed=m.via==='route',eff=m.effort||'none';
+      Object.assign(cur,{model:routed?'':modelOption(m.configured,s.models),effort:!routed&&s.efforts.includes(eff)?eff:''},saved.get(key));
+      cur.on=!!(s.fallback&&s.fallback[role]);
+      paint();lock(false);
+    }).catch(e=>say(String(e&&e.message||e)));
+  }
+  function clickable(chip,role){
+    chip.style.cursor='pointer';chip.tabIndex=0;chip.setAttribute('role','button');chip.setAttribute('aria-haspopup','dialog');
+    const toggle=()=>{if(pop&&pop.chip===chip)closePop();else openPop(chip,role);};
+    chip.addEventListener('click',toggle);
+    chip.addEventListener('dblclick',e=>e.stopPropagation()); // the header maximises on a double click
+    chip.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}});
+    return chip;
+  }
+  // Capture phase: a handler that stops propagation cannot keep the popover open, and Escape never reaches the terminal.
+  doc.addEventListener('click',e=>{if(pop&&!pop.el.contains(e.target)&&!pop.chip.contains(e.target))closePop();},true);
+  doc.addEventListener('keydown',e=>{
+    if(!pop||e.key!=='Escape')return;
+    const back=pop.back;
+    e.preventDefault();e.stopPropagation();closePop();
+    if(back&&typeof back.focus==='function')back.focus();
+  },true);
+  doc.addEventListener('hx:frame',e=>{if(e.detail&&e.detail.type==='inventory')saved.clear();});
   let chipKey='';
   const syncModels=()=>{
     const sid=call(hx.session),row=(call(hx.sessions)||[]).find(r=>r&&r.session===sid);
+    if(pop&&pop.project!==sid)closePop();
     const list=modelChips(row&&row.models);
     const key=JSON.stringify(list.map(c=>[c.text,c.fallback,c.title]));
     if(key===chipKey)return;chipKey=key;
-    chips.replaceChildren(...list.map(c=>{const e=make('span','model-chip'+(c.fallback?' fallback':''),c.text);e.title=c.title;return e;}));
+    chips.replaceChildren(...list.map(c=>{const e=make('span','model-chip'+(c.fallback?' fallback':''),c.text);e.title=c.title;return SETTABLE_ROLES.includes(c.role)?clickable(e,c.role):e;}));
     chips.hidden=!list.length;
   };
-  doc.addEventListener('hx:conn',syncModels);doc.addEventListener('hx:frame',e=>{if(e.detail&&e.detail.type==='inventory')syncModels();});syncModels();
+  const tokenEl=make('span','pane-tokens');tokenEl.hidden=true;chips.after(tokenEl);
+  let tokenKey='';
+  const syncTokens=()=>{
+    const sid=call(hx.session),row=(call(hx.sessions)||[]).find(r=>r&&r.session===sid);
+    const stats=tokenStats(row&&row.tokens);
+    const key=stats?JSON.stringify([stats.text,stats.title]):'';
+    if(key===tokenKey)return;tokenKey=key;
+    if(!stats){tokenEl.hidden=true;return;}
+    tokenEl.textContent=stats.text;tokenEl.title=stats.title;tokenEl.hidden=false;
+  };
+  const syncHeader=()=>{syncModels();syncTokens();};
+  doc.addEventListener('hx:conn',syncHeader);doc.addEventListener('hx:frame',e=>{if(e.detail&&e.detail.type==='inventory')syncHeader();});syncHeader();
   const note=make('div','pane-note');
   note.appendChild(make('p',null,'Logs stream here when opened.'));
   const open=make('button','mini','Open logs');open.type='button';open.addEventListener('click',()=>call(hx.showFeed,'logs'));

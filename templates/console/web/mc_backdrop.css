@@ -9,6 +9,7 @@
   z-index: -1;
   pointer-events: none;
   display: block;
+  opacity: 0.4;
   transition: opacity 600ms var(--ease);
 }
 
@@ -21,8 +22,8 @@ body.mc-backdrop::before {
   z-index: -2;
   pointer-events: none;
   background:
-    radial-gradient(ellipse at 25% 30%, color-mix(in srgb, var(--cyan) 24%, transparent), transparent 60%),
-    radial-gradient(ellipse at 75% 70%, color-mix(in srgb, var(--violet) 22%, transparent), transparent 65%),
+    radial-gradient(ellipse at 25% 30%, color-mix(in srgb, var(--cyan) 8%, transparent), transparent 60%),
+    radial-gradient(ellipse at 75% 70%, color-mix(in srgb, var(--violet) 7%, transparent), transparent 65%),
     var(--bg);
 }
 
@@ -34,8 +35,8 @@ body.mc-backdrop::before {
 body.mc-nebula-guard::before,
 body.alert.mc-backdrop::before {
   background:
-    radial-gradient(ellipse at 30% 35%, color-mix(in srgb, var(--red) 28%, transparent), transparent 60%),
-    radial-gradient(ellipse at 70% 65%, color-mix(in srgb, var(--accent2) 22%, transparent), transparent 65%),
+    radial-gradient(ellipse at 30% 35%, color-mix(in srgb, var(--red) 14%, transparent), transparent 60%),
+    radial-gradient(ellipse at 70% 65%, color-mix(in srgb, var(--accent2) 9%, transparent), transparent 65%),
     var(--bg);
 }
 
@@ -47,9 +48,13 @@ body.mc-backdrop {
   background: transparent;
 }
 
+/* Reduced motion: the script draws one static frame; keep it at ambient opacity with no fades. */
 @media (prefers-reduced-motion: reduce) {
   #mc-nebula {
-    opacity: 0;
+    opacity: 0.3;
     transition: none;
+  }
+  #mc-nebula.mc-nebula-fallback {
+    opacity: 0;
   }
 }

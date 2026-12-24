@@ -67,80 +67,139 @@ header.glass > .brand {
   font-size: 11px;
 }
 
-/* Allowance gauges: 5x2 grid from console.css .gauges; tone colours on console.css tokens.
-   Owner 2026-11-20: "slightly too small looking make them slightly bigger and add the timer resets".
-   Larger type and bar than the mockup, and a third line (.sub) with the reset countdown; the header row is 84px. */
+/* Context pill, quota trigger and popover (redesign phase 2). The ten meters live in #quota-pop. */
 #gauges {
   flex: none;
-  grid-template-columns: repeat(5, 132px);
-  gap: 7px 18px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: relative;
 }
 
+.ctxpill {
+  font: 600 11px var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+  background: var(--bg-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pill);
+  padding: 4px 10px;
+  white-space: nowrap;
+}
+
+.ctxpill.tone-amber { color: var(--warn); border-color: var(--warn); }
+.ctxpill.tone-red { color: var(--crit); border-color: var(--crit); }
+
+.quota-trigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 600 11px var(--sans);
+  color: var(--ink-primary);
+  background: var(--bg-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pill);
+  padding: 3px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.quota-trigger:hover,
+.quota-trigger[aria-expanded="true"] { background: var(--bg-3); border-color: var(--border-default); }
+.quota-trigger.ok .qok { color: var(--ok); }
+.quota-trigger .qcaret { color: var(--ink-muted); }
+.qchip { display: inline-flex; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; }
+.qchip.tone-amber { color: var(--warn); }
+.qchip.tone-red { color: var(--crit); }
+.qmore-n { color: var(--ink-secondary); }
+
+.quota-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 10px);
+  width: 400px;
+  max-height: 80vh;
+  overflow: auto;
+  padding: 12px 14px;
+  background: var(--bg-elevated);
+
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-float);
+  z-index: 60;
+}
+
+.quota-pop[hidden] { display: none !important; }
+.qsec + .qsec { margin-top: 10px; }
+
+.qsec h4 {
+  margin: 0 0 6px;
+  font: 600 10px var(--sans);
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.gauge { margin-bottom: 8px; cursor: default; }
+
 .gauge .row {
-  font-size: 12px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font: 500 12px var(--sans);
   margin-bottom: 4px;
 }
 
-.gauge .row b {
-  font-size: 12px;
-}
+.gauge .row > span:first-child { color: var(--ink-primary); flex: none; }
 
-.gauge .trk {
-  height: 7px;
-}
-
-.gauge .sub {
-  margin-top: 3px;
-  min-height: 11px;
+.gauge .row > .sub {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
   font: 500 10px var(--mono);
-  /* Owner 2026-11-23: reset lines brighter. */
-  color: var(--dim);
+  color: var(--ink-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-}
-
-.gauge .row {
-  gap: 4px;
-}
-
-.gauge .row > span {
-  /* Owner 2026-11-23: gauge labels brighter. */
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
 }
 
 .gauge .row > b {
   flex: none;
+  min-width: 36px;
+  text-align: right;
+  font: 700 12px var(--mono);
   font-variant-numeric: tabular-nums;
+  color: var(--ink-primary);
 }
 
-.gauge .val {
+.gauge .trk { height: 4px; border-radius: 4px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+.gauge .val { height: 100%; width: 0; border-radius: 4px; background: var(--accent); }
+.gauge.tone-amber .val { background: var(--warn); }
+.gauge.tone-red .val { background: var(--crit); }
+.gauge.tone-red .row > b { color: var(--crit); }
+.gauge.tone-amber .row > b { color: var(--warn); }
+.gauge.tone-none .val { background: var(--ink-muted); }
+.gauge.tone-none .row > b { color: var(--ink-muted); }
+
+.qfoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  font: 11px var(--sans);
+  color: var(--ink-secondary);
+}
+
+.qfoot.red .qguard { color: var(--crit); }
+
+.qmore {
+  background: none;
+  border: 0;
   color: var(--accent);
-}
-
-.gauge.tone-amber .val {
-  color: var(--amber);
-}
-
-.gauge.tone-red .val {
-  color: var(--red);
-}
-
-.gauge.tone-red .row b {
-  color: var(--red);
-}
-
-.gauge.tone-none .val {
-  color: var(--faint);
-  box-shadow: none;
-}
-
-.gauge.tone-none .row b {
-  color: var(--faint);
+  font: 600 11px var(--sans);
+  cursor: pointer;
 }
 
 /* Alerts chip (#bell, #bellN) and command palette button (#kbtn). */
@@ -167,16 +226,7 @@ header.glass > .brand {
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 1180px) {
-  #gauges {
-    grid-template-columns: repeat(5, 112px);
-    gap: 5px 10px;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .gauge .val,
-  .gauge.hot .val,
   #ticker,
   #bell,
   #kbtn {
@@ -185,16 +235,172 @@ header.glass > .brand {
   }
 }
 
-/* Owner 2026-11-23: the second gauge row's reset line was cut off at the bottom of the 84px header row
-   (two rows of label + bar + reset line need about 90px). Header row 98px; the maximised pane and toasts move down with it. */
-#app {
-  grid-template-rows: 98px 1fr 74px;
+/* Slim 52px header (redesign phase 2): 24px orb, MC badge + checkpoint pill, one segmented mode switcher. */
+header.glass { gap: 10px; padding: 0 12px; }
+
+header.glass .orb {
+  width: 24px;
+  height: 24px;
+  animation: none;
+  box-shadow: 0 0 0 2px var(--bg-1), 0 0 0 3px var(--accent);
 }
 
-.pane.max {
-  top: 98px !important;
+header.glass .orb::after { display: none; }
+
+header.glass .brand { flex-direction: row; align-items: center; gap: 8px; min-width: 0; }
+
+header.glass .brand b {
+  flex: none;
+  font: 600 12px var(--sans);
+  letter-spacing: .04em;
+  text-transform: none;
+  color: var(--ink-secondary);
+  background: var(--bg-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-xs);
+  padding: 2px 7px;
+  -webkit-background-clip: border-box;
 }
 
-.toasts {
-  top: 98px;
+header.glass .brand .ticker {
+  font: 11.5px var(--sans);
+  color: var(--ink-secondary);
+  background: var(--bg-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pill);
+  padding: 3px 12px;
+  /* Owner 2026-12-23: the pill is only as wide as its text. */
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+header.glass .ticker span { animation: none; }
+
+header.glass .layouts {
+  margin-left: 0;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  background: var(--bg-0);
+  border: 1px solid var(--border-subtle);
+}
+
+header.glass .layouts .pill {
+  top: 3px;
+  bottom: 3px;
+  border-radius: var(--r-xs);
+  background: var(--bg-3);
+  border: 1px solid var(--border-strong);
+  border-bottom: 2px solid var(--accent);
+  box-shadow: none;
+  transition: left var(--dur-med) var(--ease), width var(--dur-med) var(--ease);
+}
+
+header.glass .layouts button,
+header.glass #routebtn,
+header.glass #colabbtn {
+  padding: 5px 11px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: none;
+  color: var(--ink-secondary);
+  font: 600 12px var(--sans);
+}
+
+header.glass .layouts button.on { color: var(--ink-primary); }
+
+header.glass #routebtn.on,
+header.glass #colabbtn[aria-pressed="true"] {
+  color: var(--ink-primary);
+  background: var(--bg-3);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+header.glass #routebtn:hover,
+header.glass #colabbtn:hover { color: var(--ink-primary); border: 0; }
+
+#bell, #kbtn { border-radius: var(--r-pill); }
+
+.pane.max { top: calc(var(--header-h) + 10px) !important; }
+.toasts { top: calc(var(--header-h) + 10px); }
+
+/* A full-area view (Route, Colab) replaces the workspace: the preset pill and tab stop claiming the mode. */
+header.glass:has(#routebtn.on, #colabbtn[aria-pressed="true"]) .layouts .pill { opacity: 0; }
+header.glass:has(#routebtn.on, #colabbtn[aria-pressed="true"]) .layouts button.on { color: var(--ink-secondary); }
+
+/* Quota glance strip: every provider meter visible in the bar (owner 2026-12-22). */
+.quota-trigger { gap: 10px; padding: 3px 12px; }
+.qm { display: inline-flex; flex-direction: column; gap: 2px; min-width: 56px; font-variant-numeric: tabular-nums; }
+.qm .qml { font: 600 9px var(--sans); letter-spacing: .04em; color: var(--ink-muted); }
+.qm b { font: 700 11px var(--sans); color: var(--ink-primary); }
+.qm .qbar { display: block; height: 3px; border-radius: 2px; background: var(--border-subtle); overflow: hidden; }
+.qm .qfill { display: block; height: 100%; background: var(--ok); }
+.qm.tone-amber b { color: var(--warn); }
+.qm.tone-amber .qfill { background: var(--warn); }
+.qm.tone-red b { color: var(--crit); }
+.qm.tone-red .qfill { background: var(--crit); }
+.qm.tone-none b { color: var(--ink-muted); }
+.qm.tone-none .qfill { background: var(--ink-muted); }
+
+/* Quota forecast: a small clock after the label of the chip and of the popover row (watch amber, hard red). */
+.fc-watch .qml::after,
+.fc-watch .row > span:first-child::after,
+.fc-hard .qml::after,
+.fc-hard .row > span:first-child::after {
+  content: "";
+  display: inline-block;
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  margin-left: 4px;
+  border: 1px solid;
+  border-radius: 50%;
+  vertical-align: -1px;
+  background:
+    linear-gradient(var(--ink-primary), var(--ink-primary)) 3px 1px / 1px 3px no-repeat,
+    linear-gradient(var(--ink-primary), var(--ink-primary)) 3px 3px / 3px 1px no-repeat;
+}
+.fc-watch .qml::after,
+.fc-watch .row > span:first-child::after { border-color: var(--warn); }
+.fc-hard .qml::after,
+.fc-hard .row > span:first-child::after { border-color: var(--crit); }
+
+/* Session count badges: "N waiting" (amber, pulses while shown) and "N stale" (solid red-orange). Hidden at 0. */
+@keyframes mc-stat-pulse {
+  0%, 100% { background-color: color-mix(in srgb, var(--amber) 12%, var(--bg-0)); }
+  50% { background-color: color-mix(in srgb, var(--amber) 40%, var(--bg-0)); }
+}
+
+.stat-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pill);
+  font: 600 11px var(--sans);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.stat-badge[hidden] { display: none; }
+
+.stat-waiting {
+  color: var(--amber);
+  border-color: var(--amber);
+  background-color: color-mix(in srgb, var(--amber) 20%, var(--bg-0));
+  animation: mc-stat-pulse 2s steps(5, end) infinite;
+}
+
+.stat-stale {
+  color: var(--ink-primary);
+  border-color: color-mix(in srgb, var(--red) 60%, var(--amber));
+  background-color: color-mix(in srgb, color-mix(in srgb, var(--red) 60%, var(--amber)) 45%, var(--bg-0));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stat-waiting {
+    animation:none;
+    border: 2px solid var(--amber);
+  }
 }

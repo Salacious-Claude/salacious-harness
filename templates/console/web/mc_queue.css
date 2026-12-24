@@ -1,0 +1,78 @@
+/* Queue pane (#jobqueue): scrolls inside its own layout cell and wraps at narrow width. */
+#jobqueue { overflow: auto; min-width: 0; min-height: 0; }
+#jobqueue .feed-body {
+  display: block;
+  height: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#jobqueue .feed-body > * { box-sizing: border-box; max-width: 100%; }
+#jobqueue .queue-readings { margin-top: 0; }
+#jobqueue .queue-head > *, #jobqueue .queue-reading { min-width: 0; }
+#jobqueue .queue-reading { flex-wrap: wrap; }
+
+.queue-error { margin: 0 0 8px; color: var(--red); font: 12px var(--mono); }
+
+.queue-readings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  background: var(--glass-hi);
+}
+.queue-reading { display: flex; align-items: baseline; gap: 8px; }
+.queue-reading-name { font: 600 12px var(--sans); color: var(--ink); }
+.queue-reading-value { font: 12px var(--mono); color: var(--dim); }
+
+.queue-title {
+  font: 600 11px var(--sans);
+  letter-spacing: .12em;
+  color: var(--dim);
+  margin: 14px 0 8px;
+}
+
+.queue-list { list-style: none; margin: 0; padding: 0; }
+
+.queue-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  margin: 0 0 6px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--glass-hi);
+}
+
+.queue-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.queue-project { font: 600 13px var(--sans); color: var(--ink); }
+.queue-cmd { font: 12px var(--mono); color: var(--ink); }
+.queue-reason { font: 12px var(--sans); color: var(--amber); }
+.queue-meta { font: 11px var(--mono); color: var(--dim); }
+
+.queue-label, .queue-next, .queue-flag {
+  padding: 2px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--glass);
+  color: var(--ink);
+  font: 600 11px var(--mono);
+}
+.queue-waits { border-color: var(--accent2); color: var(--accent2); }
+.queue-next { border-color: var(--lime); color: var(--lime); }
+.queue-flag { border-color: var(--amber); color: var(--amber); }
+.queue-flag[data-flag="overrun"] { border-color: var(--red); color: var(--red); }
+.queue-flag[data-flag="yield"] { border-color: var(--edge); color: var(--dim); }
+
+.queue-empty {
+  text-align: center;
+  margin: 0;
+  padding: 14px;
+  border: 1px dashed var(--edge);
+  border-radius: 12px;
+  color: var(--dim);
+  font: 12px var(--mono);
+}

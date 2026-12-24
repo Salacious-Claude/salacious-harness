@@ -327,6 +327,25 @@ console.log('PASS keymap: Alt+digit, Ctrl+Tab, ?, roving index, terminal keys un
   assert.equal(scoutLabel({title:'T',kind:'duplicate',paths:['a.md','b.md']}),'T · duplicate · a.md + b.md');
   assert.equal(scoutLabel({title:'T',kind:'fix',paths:['a.js']}),'T · fix · a.js');
   assert.equal(scoutLabel({title:'T',kind:'fix',paths:[]}),'T · fix');
+
+  // Slice s2: scoutRows sorts by score descending (stable, unscored last); scoutLabel score prefix.
+  {
+    const k=(id,score)=>({id,status:'kept',owner:{decision:null},title:id,kind:'fix',paths:[],...(score===undefined?{}:{score})});
+    const input=[k('u1'),k('a',50),k('n1',null),k('b',80),k('c',50),k('d',90),k('u2'),k('e',80)];
+    const before=input.map(p=>p.id);
+    assert.deepEqual(scoutRows(input).map(p=>p.id),['d','b','e','a','c','u1','n1','u2']);
+    assert.deepEqual(input.map(p=>p.id),before,'scoutRows must not mutate its input');
+    assert.deepEqual(scoutRows([k('x',10),k('y',10),k('z',10)]).map(p=>p.id),['x','y','z'],'equal scores keep input order');
+    assert.deepEqual(scoutRows([k('u'),k('s',1)]).map(p=>p.id),['s','u'],'unscored rows last');
+    const scored={title:'T',kind:'fix',paths:['a.js'],score:80,category:'bug'};
+    assert(scoutLabel(scored).startsWith('[80 bug] '));
+    assert.equal(scoutLabel(scored),'[80 bug] T · fix · a.js');
+    assert.equal(scoutLabel({title:'T',kind:'fix',paths:['a.js'],category:'bug'}),'T · fix · a.js');
+    assert(!scoutLabel({title:'T',kind:'fix',paths:['a.js'],score:null,category:'bug'}).startsWith('['));
+    assert.match(block,/act\('proposerdrive',\{value:/);
+    assert.match(block,/last 7 days: /);
+    console.log('PASS s2: scoutRows score sort, scoutLabel score prefix, drive toggle');
+  }
   const modeChunk=block.slice(block.indexOf('let scoutPick='),block.indexOf('function scoutStopOld'));
   const store=new Map();
   const fakeLS={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v))};
@@ -458,8 +477,27 @@ console.log('PASS keymap: Alt+digit, Ctrl+Tab, ?, roving index, terminal keys un
   const S2=new Function(cutS2[1]+'\nreturn {MAX_AGE_MS,meterText,isFresh,allowanceModel,allowanceText,comfyDisplay,fleetRows,MeterStore};')();
   const runTest=(name,fn)=>{fn();console.log('PASS '+name);};
 
+  const colab={available:true,balance:137.5,rate:1.25,pct:31.25,tone:'green',running:1,tripped:false};
+  runTest('allowanceModel adds a Colab CU row when available',()=>{
+    assert.deepEqual(S2.allowanceModel(null,null,1000,null,null,colab),[
+      {group:'Colab',label:'CU 137.5',pct:31.25,tone:'green',reset:'1.25/h · 1 running'}
+    ]);
+  });
+
+  runTest('allowanceModel has no Colab row when unavailable',()=>{
+    assert.equal(S2.allowanceModel(null,null,1000,null,null,colab)[0]?.group,'Colab');
+    assert.deepEqual(S2.allowanceModel(null,null,1000,null,null,{...colab,available:false}),[]);
+  });
+
+  runTest('Colab row is red when tripped or under the floor',()=>{
+    const tripped={...colab,tripped:true,tone:'red'};
+    const underFloor={...colab,balance:10,pct:95,tone:'red'};
+    assert.equal(S2.allowanceModel(null,null,1000,null,null,tripped)[0]?.tone,'red');
+    assert.equal(S2.allowanceModel(null,null,1000,null,null,underFloor)[0]?.tone,'red');
+  });
+
   runTest('unknown: null used renders --',()=>{
-    assert.deepEqual(S2.MAX_AGE_MS,{gemini:300000,gemini_plan:600000,claude:900000,codex:60000,status:60000,system:60000,comfy:60000});
+    assert.deepEqual(S2.MAX_AGE_MS,{gemini:300000,gemini_plan:600000,claude:900000,codex:60000,colab:60000,status:60000,system:60000,comfy:60000});
     assert.ok(S2.MAX_AGE_MS.gemini_plan>=(300+90+60)*1000,'gemini_plan outlives one agy refresh cycle plus a poll');
     for(const bad of [null,undefined,NaN,Infinity,-Infinity,'','5',false,true,{}]){
       assert.equal(S2.meterText(bad),'--');

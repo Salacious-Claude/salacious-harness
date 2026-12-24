@@ -5,10 +5,14 @@ import json
 import os
 import sys
 import tempfile
+import scratch_tmp  # noqa: F401,E402  every temp dir of this run goes under one scratch dir, removed at exit
 import time
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+# the machine-wide model pin file is never ~/.claude in a test: an empty temp dir, so MODELS == BUILTIN_MODELS
+os.environ['HARNESS_MODEL_PINS_FILE'] = os.path.join(tempfile.mkdtemp(), 'harness-model-pins.json')
+os.environ['HARNESS_QUOTA_DIR'] = tempfile.mkdtemp()
 import route  # noqa: E402
 
 A, O, G, F = 'anthropic', 'openai', 'gemini', 'gemini_free'
@@ -40,7 +44,7 @@ class Fake:
         elif agent == 'triage':
             text = json.dumps({'status': 'pass' if payload['exit_code'] == 0 else 'fail', 'frame': 'frame'})
         elif agent == 'judge':
-            text = json.dumps({'verdict': self.judge, 'defects': [] if self.judge == 'pass' else [{'defect': 'defect', 'where': 'a.py:1', 'to_pass': 'fix it'}]})
+            text = json.dumps({'verdict': self.judge, 'defects': [] if self.judge == 'pass' else [{'defect': 'defect', 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}]})
         elif agent == 'worker':
             text = json.dumps({'slice_id': 's1', 'hypothesis': 'h', 'files_changed': [], 'notes': ''})
         elif agent == 'router':
@@ -54,7 +58,7 @@ class Fake:
 
 
 def sl(tag='edit', files=('a.py',), sid='s1', deps=()):
-    return {'id': sid, 'goal': 'g', 'tag': tag, 'files_owned': list(files), 'acceptance': ['works'],
+    return {'id': sid, 'goal': 'g', 'tag': tag, 'files_owned': list(files), 'acceptance': ['works as asked'],
             'depends_on': list(deps)}
 
 
@@ -313,6 +317,154 @@ def test_a_slice_opus_failed_in_an_earlier_run_holds_for_the_fallback_click_then
     assert sub and sub[0]['note'] == 'owner rule 2026-11-30, Fallback approved by the owner', eng3.ledger.subs
 
 
+def test_a_gate_refusal_by_older_gate_code_is_not_an_opus_failure_for_opus_once():
+    # 20261215-051259: a false missing_test refusal (fixed in 1.0.397) held the rerun for a Fallback
+    for code, held in ((None, False), ('0ldc0de', False), (route.gate_code_hash(), True)):
+        path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+        row = {'run': 'run-1', 'attempt': 1, 'writer': 'opus', 'judge': 'gate', 'reason': 'missing test: test_x'}
+        if code:
+            row['gate_code'] = code
+        route.tried_record(path, sl('edit'), row)
+        eng, fake = engine(tried_state=path, fallback_ok=lambda: False)
+        eng.run_id = 'run-2'
+        res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+        if held:
+            assert res['status'] == 'needs_fallback_approval' and fake.of('worker') == [], res
+        else:
+            assert fake.of('worker')[0][1] == 'claude-opus-5-5', (code, fake.of('worker'))
+
+
+def test_an_empty_diff_row_by_older_code_is_not_an_opus_failure_for_opus_once():
+    # 20261223-142344: a false no-change row on an already-done slice held the rerun after the 1.0.479 fix
+    for code, held in ((None, False), ('0ldc0de', False), (route.gate_code_hash(), True)):
+        path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+        row = {'run': 'run-1', 'attempt': 1, 'writer': 'opus', 'judge': None, 'reason': route.NO_CHANGE}
+        if code:
+            row['gate_code'] = code
+        route.tried_record(path, sl('edit'), row)
+        eng, fake = engine(tried_state=path, fallback_ok=lambda: False)
+        eng.run_id = 'run-2'
+        res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+        if held:
+            assert res['status'] == 'needs_fallback_approval' and fake.of('worker') == [], res
+        else:
+            assert fake.of('worker')[0][1] == 'claude-opus-5-5', (code, fake.of('worker'))
+
+
+def test_an_older_test_fail_row_from_a_red_baseline_run_is_not_an_opus_failure_for_opus_once():
+    # 20261215-054417: a pre-1.0.400 test-fail row of a run whose test was red the same way at baseline
+    red = 'Traceback:\n  File "/x/t.py", line 4\nAssertionError: per-mesh tris differ\nFAILED (failures=1)'
+    for after, goal, held in ((red.replace('/x', '/wt/y'), None, False), (red + '\nTypeError: new', None, True),
+                              (red, 'make per-mesh tris differ pass', True), (None, None, True)):
+        state = tempfile.mkdtemp()
+        rd = os.path.join(state, 'runs', 'run-1')
+        os.makedirs(rd)
+        open(os.path.join(rd, 'run-1-s1-1.test-0.log'), 'w').write(red)
+        if after is not None:
+            open(os.path.join(rd, 'run-1-s1-2.test-3.log'), 'w').write(after)
+        item = dict(sl('edit'), goal=goal) if goal else sl('edit')
+        path = os.path.join(state, 'tried.jsonl')
+        route.tried_record(path, item, {'run': 'run-1', 'attempt': 1, 'writer': 'opus', 'judge': 'test',
+                                        'reason': 'tests fail: exit 1', 'diff': os.path.join(rd, 'run-1-s1-2.diff')})
+        eng, fake = engine(tried_state=path, fallback_ok=lambda: False)
+        eng.run_id = 'run-2'
+        res = eng.run_slice(item, 'scoped', test_cmd='t')
+        if held:
+            assert res['status'] == 'needs_fallback_approval' and fake.of('worker') == [], (after, goal, res)
+        else:
+            assert fake.of('worker')[0][1] == 'claude-opus-5-5', fake.of('worker')
+
+
+def test_a_missing_test_refusal_records_the_gate_code():
+    path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    eng, fake = engine(tried_state=path, self_check=True,
+                       diff_files=lambda s: {'files': ['a.py'], 'text': '+++ b/a.py\n+x = 1\n'})
+    fake.replies['self_check'] = json.dumps({'ok': True, 'unmet': []})
+    eng.shell = lambda cmd: (1, '') if 'git ' in cmd else (0, 'ok')
+    item = dict(sl('edit'), acceptance=['test_never_written passes'])
+    eng.run_slice(item, 'scoped', test_cmd='t')
+    assert [r for r in eng.refusals if r['kind'] == 'missing_test'], eng.refusals
+    rows = [json.loads(line) for line in open(path) if line.strip()]
+    gates = [r for r in rows if r.get('judge') == 'gate']
+    assert gates and all(r.get('gate_code') == route.gate_code_hash() for r in gates), rows
+
+
+def test_opus_once_with_every_other_worker_off_fails_plainly_with_no_fallback_ask():
+    # bug 2026-12-10 (SalaciousHarness run 20261210-161600-2704396): Gemini and Codex off, the hold offered a Fallback
+    # to Opus; the owner approved and the rerun dropped Opus (opus_once): 'no worker model left: worker: sol off'
+    path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    route.tried_record(path, sl('edit'), {'run': 'run-1', 'attempt': 1, 'writer': 'opus', 'reason': 'review fail: a.py:3'})
+    for ok in (False, True):
+        eng, fake = engine(tried_state=path, fallback_ok=lambda ok=ok: ok, off={'gemini', 'openai'})
+        eng.run_id = 'run-2'
+        res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+        assert fake.of('worker') == [] and res['status'] == 'failed', res
+        assert 'fallback' not in res and res['action'] == 'split_or_replan', res
+        msg = res['defects'][-1]
+        assert msg.startswith('no worker model left: Opus failed this slice in an earlier run'), msg
+        assert 'gemini, openai' in msg and 'to pass:' in msg, msg
+
+
+def test_opus_once_holds_when_the_brief_was_rewritten_but_owns_the_same_files():
+    # bug 20261202-065503: Opus failed s3 (judge_fail), the hold said Opus never writes it again; the conductor
+    # rewrote the brief (new goal text and first line, same files_owned) and the rerun ran Opus again
+    d = tempfile.mkdtemp()
+    path, sstate = os.path.join(d, 'tried.jsonl'), os.path.join(d, 'sonnet_failed.json')
+    old = dict(sl('edit', files=('pkg/b.py', 'pkg/a.py')), goal='Create pkg.\nold wording')
+    route.tried_record(path, old, {'run': 'run-1', 'attempt': 1, 'writer': 'opus', 'reason': 'review fail: a.py:3'})
+    route.sonnet_record(sstate, old, 'run-1')
+    new = dict(sl('edit', files=('pkg/a.py', './pkg/b.py')), goal='Build the package pkg.\nnew wording')
+    assert route.sonnet_keys(new)[1] != route.sonnet_keys(old)[1]
+    assert [r['writer'] for r in route.tried_load(path, new)] == ['opus']
+    assert route.sonnet_failed_before(sstate, new)
+    other = dict(sl('edit', files=('pkg/a.py',)), goal='Something else')       # a subset is another slice
+    assert route.tried_load(path, other) == [] and not route.sonnet_failed_before(sstate, other)
+    eng, fake = engine(tried_state=path, sonnet_state=sstate, fallback_ok=lambda: False)
+    eng.run_id = 'run-2'
+    res = eng.run_slice(new, 'scoped', test_cmd='t')
+    assert fake.of('worker') == [] and res['status'] == 'needs_fallback_approval', res
+    assert res['fallback']['reason'] == 'opus_once', res
+    eng2, fake2 = engine(tried_state=path, sonnet_state=sstate, fallback_ok=lambda: True)   # owner approved
+    eng2.run_id = 'run-3'
+    eng2.run_slice(new, 'scoped', test_cmd='t')
+    assert 'claude-opus-5-5' not in [c[1] for c in fake2.of('worker')], fake2.of('worker')
+
+
+def test_a_run_that_stopped_on_brief_defect_does_not_count_toward_opus_once():
+    # bug 20261202-062559: Opus made no change on an impossible brief, sol's judge called it brief_defect; the
+    # rerun with the fixed brief was held for a Fallback click (opus_once). The brief's run no longer counts.
+    d = tempfile.mkdtemp()
+    path, sstate = os.path.join(d, 'tried.jsonl'), os.path.join(d, 'sonnet_failed.json')
+    item = sl('edit')
+    route.tried_record(path, item, {'run': 'run-1', 'attempt': 1, 'writer': 'opus', 'reason': route.NO_CHANGE})
+    route.tried_record(path, item, {'run': 'run-1', 'attempt': 2, 'writer': 'sol', 'reason': 'review fail: brief'})
+    route.sonnet_record(sstate, item, 'run-1')
+    route.tried_record(path, item, {'run': 'run-1', 'attempt': 2, 'writer': None, 'reason': 'brief_defect',
+                                    'brief_defect': True})
+    route.sonnet_forget(sstate, 'run-1')
+    assert not route.sonnet_failed_before(sstate, item)
+    rows = route.tried_load(path, item)
+    assert len(rows) == 2 and all(r.get('brief_defect') for r in rows), rows
+    eng, fake = engine(tried_state=path, sonnet_state=sstate, fallback_ok=lambda: False)
+    eng.run_id = 'run-2'
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res
+    assert [c[1] for c in fake.of('worker')][0] == 'claude-opus-5-5', fake.of('worker')
+
+
+def test_a_brief_defect_stop_writes_the_marker_row():
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, 'tried.jsonl')
+    eng, fake = engine(tried_state=path, sonnet_state=os.path.join(d, 's.json'))
+    fake.replies['judge'] = _fail_judge()
+    eng.fault = lambda *a, **k: ('brief', 'judge: names a missing function')
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert res['status'] == 'brief_defect', res
+    rows = [json.loads(l) for l in open(path)]
+    assert rows[-1].get('brief_defect') is True and rows[-1]['writer'] is None, rows
+    assert all(r.get('brief_defect') for r in route.tried_load(path, sl('edit'))), path
+
+
 def test_opus_is_not_a_stand_in_after_it_failed_and_neon_is_down():
     eng, fake = engine(shell_code=1)
     eng.health.models_down = {'neon'}
@@ -386,6 +538,41 @@ def test_exhausting_free_bucket_does_not_exhaust_paid_gemini():
     assert fake.of('scout_search') == [(A, 'claude-haiku-5-5', 'low')]
 
 
+def test_web_read_uses_flash_lite_first():
+    eng, fake = engine()
+    out = eng.web_read('what is x', 'https://example.com/x', 'x is a thing\n' * 50)
+    assert fake.of('web_read') == [(F, 'gemini-3.5-flash-lite', 'low')], fake.calls
+    assert out == {'model': 'flash_lite', 'text': 'ok'}, out
+
+
+def test_web_read_falls_back_to_haiku_only():
+    eng, fake = engine()
+    exhaust(eng, F)
+    out = eng.web_read('what is x', 'https://example.com/x', 'x is a thing\n' * 50, truncated=True)
+    assert fake.of('web_read') == [(A, 'claude-haiku-5-5', 'low')], fake.calls
+    assert out['model'] == 'haiku', out
+    assert len(route.AGENTS['web_read']['chain']) == 2
+
+
+def test_web_read_secret_question_skips_free_lane():
+    question = 'rotate key AKIAABCDEFGHIJKLMNOP now'
+    assert route.has_secret_text(question)
+    eng, fake = engine()
+    out = eng.web_read(question, 'https://example.com/x', 'page text\n' * 50)
+    assert fake.of('web_read') == [(A, 'claude-haiku-5-5', 'low')], fake.calls
+    assert not [c for c in fake.calls if c[1] == F], fake.calls
+    assert out['model'] == 'haiku', out
+
+
+def test_web_read_page_text_is_not_secret_scanned():
+    page = 'example config: AKIAABCDEFGHIJKLMNOP\n' * 20
+    assert route.has_secret_text(page)
+    eng, fake = engine()
+    out = eng.web_read('what is x', 'https://example.com/x', page)
+    assert fake.of('web_read') == [(F, 'gemini-3.5-flash-lite', 'low')], fake.calls
+    assert out['model'] == 'flash_lite', out
+
+
 @sonnet_first
 def test_quota_error_walks_other_labs_without_using_an_attempt():
     eng, fake = engine()
@@ -417,6 +604,8 @@ def test_quality_retry_after_first_failure_switches_lab():
                                  (A, 'claude-fable-5-2', 'medium')]
     assert res['status'] == 'failed' and res['action'] == 'split_or_replan' and res['attempts'] == 3
     for row, cells in route.WORKER_TABLE.items():
+        if ':off_' in row:    # a provider-off row repeats its last on cell to keep 3 attempts (20261202-030907)
+            continue
         for one, two in zip(cells, cells[1:]):
             if one[0] == two[0]:
                 assert row == 'long_job', row
@@ -432,7 +621,7 @@ def test_judge_and_retry_worker_get_the_diff_by_path_not_inline():
                 'sha1': 'ab%d' % len(n)}
     eng, fake = engine(diff_files=diff)
     fake.replies['judge'] = lambda p, k: json.dumps({'verdict': 'fail' if k == 1 else 'pass',
-                                                     'defects': [{'defect': 'x', 'where': 'a.py:1', 'to_pass': 'fix it'}] if k == 1 else []})
+                                                     'defects': [{'defect': 'x', 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}] if k == 1 else []})
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res['status'] == 'done' and res['attempts'] == 2
     judges = [p for p in fake.payloads if p['agent'] == 'judge']
@@ -506,7 +695,18 @@ def test_planner_replan_reruns_on_fable_over_cap():
     eng3, fake3 = engine()
     eng3.health.add_tokens(A, 'fable', 1000)
     eng3.run_slice(sl('long_job'), 'frontier')
-    assert fake3.of('worker')[0] == (O, 'gpt-6.2-sol', 'high')
+    # owner choice A, worker only: the worker's table pick of Fable now runs over the cap; a Fable
+    # reached as a fallback (table pick Opus, not runnable) is still held on fable_cap
+    assert fake3.of('worker')[0] == (A, 'claude-fable-5-2', 'medium'), fake3.of('worker')
+    eng4, fake4 = engine(fallback_ok=lambda: False)
+    eng4.health.add_tokens(A, 'fable', 1000)
+    eng4.health.set_model('opus', False)
+    try:
+        eng4.call('worker', [route.E('opus', 'high'), route.E('fable', 'medium'), route.E('sol', 'high')], {})
+        raise AssertionError('expected FallbackHeld')
+    except route.FallbackHeld as held:
+        assert held.info['from'] == 'fable' and held.info['reason'] == 'fable_cap', held.info
+    assert fake4.of('worker') == [], fake4.calls
 
 
 @sonnet_first
@@ -646,6 +846,22 @@ def test_router_with_a_secret_in_the_request_never_reaches_the_free_lane():
     assert not [c for c in fake.calls if c[1] == F], fake.calls
 
 
+def test_free_lane_switched_off_router_and_web_read_skip_flash_lite():
+    # 2026-12-03: ./hx provider off gemini_free must stop every Flash-Lite call in route
+    eng, fake = engine(off={'gemini_free'})
+    eng.route('fix typo', 'fp')
+    assert fake.of('router') and all(c[0] != F for c in fake.of('router')), fake.calls
+    eng.web_read('what is x', 'https://example.com/x', 'x is a thing\n' * 50)
+    assert fake.of('web_read') == [(A, 'claude-haiku-5-5', 'low')], fake.calls
+    assert not [c for c in fake.calls if c[1] == F], fake.calls
+
+
+def test_gemini_off_alone_keeps_free_router():
+    eng, fake = engine(off={'gemini'})
+    eng.route('fix typo', 'fp')
+    assert fake.of('router') == [(F, 'gemini-3.5-flash-lite', 'low')], fake.calls
+
+
 def test_router_is_a_free_agent_but_not_free_only():
     assert 'router' in route.FREE_AGENTS and 'router' not in route.FREE_ONLY
     assert [c['model'] for c in route.agent_candidates('router')] == ['flash_lite', 'haiku', 'hydrogen', 'luna']
@@ -751,9 +967,30 @@ def test_dropped_stream_reruns_twice_with_backoff_then_gives_up():
 
 def test_repeated_rate_limit_counts_as_quota():
     eng, fake = engine()
-    fake.errors[A] = ['rate', 'rate']
+    fake.errors[A] = ['rate'] * 4
     eng.call_agent('conductor', {})
     assert fake.of('conductor') == [(O, 'gpt-6.2-sol', 'medium')] and not eng.health.up(A)
+
+
+def test_rate_error_retries_same_model_within_budget():
+    eng, fake = engine()
+    calls, events, waits = [], [], []
+    fake.errors[A] = ['rate'] * 3
+
+    def client(provider, model, effort, payload):
+        calls.append((provider, model, effort))
+        assert eng.retry_left['opus'] == eng.retry_budget - len(calls) + 1
+        return fake(provider, model, effort, payload)
+
+    eng.client = client
+    eng.sleep = waits.append
+    eng.on_event = lambda event, **fields: events.append((event, fields))
+    assert eng.retry_budget == 6 and eng.retry_left == {}
+    used, _ = eng.call_agent('conductor', {})
+    assert used['model'] == 'opus' and calls == [(A, 'claude-opus-5-5', 'medium')] * 4
+    assert eng.retry_left == {'opus': 3} and waits == [5, 30, 60]
+    assert events == [('retry', {'model': 'opus', 'kind': 'rate', 'rerun': n, 'wait': wait})
+                      for n, wait in enumerate([5, 30, 60], 1)]
 
 
 def test_all_paid_labs_exhausted_stops_with_a_quota_report():
@@ -902,6 +1139,27 @@ def test_judge_runs_on_a_foreign_lab_and_a_failed_call_is_unverified():
     assert fake.of('judge') and fake.of('triage') == [] and res['review'] == 'pass'
 
 
+def test_an_unreachable_judge_leaves_its_reason_in_the_result_and_attempt_record():
+    # Empryo s3 2026-12-10: done with judge null and no word of why
+    eng, fake = engine()
+    records = []
+    eng.on_attempt = records.append
+    real = eng.call
+
+    def call(role, cands, payload, **kw):
+        if role == 'judge':
+            raise route.NoModel('no judge model left')
+        return real(role, cands, payload, **kw)
+    eng.call = call
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert res['status'] == 'done' and res['review'] == 'unverified' and res['judge'] is None, res
+    assert res['judge_error'] == 'NoModel: no judge model left', res
+    assert records and records[-1]['judge_error'] == 'NoModel: no judge model left', records
+    eng, fake = engine()
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert 'judge_error' not in res, res
+
+
 def test_long_job_attempt_two_waits_for_a_split():
     eng, fake = engine()
     eng.health.add_tokens(A, 'opus', 1_000_000)
@@ -928,7 +1186,8 @@ def test_unverified_without_a_test_is_not_done():
 def test_repeated_rate_limit_pauses_the_provider_for_five_minutes_only():
     clock = [1_800_000_000.0]
     eng, fake = engine(now=lambda: clock[0])
-    fake.errors[A] = ['rate', 'rate']
+    # Exhaust the first call and all three rate reruns before checking the pause.
+    fake.errors[A] = ['rate'] * 4
     eng.call_agent('conductor', {})
     assert not eng.health.up(A) and eng.health.exhausted[A] == clock[0] + 300, eng.health.exhausted
     clock[0] += 301
@@ -1023,12 +1282,84 @@ def test_fallback_after_primary_fails_is_held_for_owner_approval():
     assert res['fallback']['reason'] == 'quota' and res['fallback']['cap'] is True, res['fallback']
 
 
+def test_budget_spent_holds_for_fallback_no_swap():
+    eng, fake = engine(fallback_ok=lambda: False)
+    calls, events = [], []
+    eng.retry_left['neon'] = 0
+    fake.errors[G] = ['rate']
+
+    def client(provider, model, effort, payload):
+        calls.append((provider, model, effort))
+        return fake(provider, model, effort, payload)
+
+    eng.client = client
+    eng.on_event = lambda event, **fields: events.append((event, fields))
+    try:
+        eng.call('worker', [route.E('neon', 'high'), route.E('opus', 'high')], {})
+        raise AssertionError('expected FallbackHeld')
+    except route.FallbackHeld as held:
+        assert held.info == {'agent': 'worker', 'from': 'neon', 'to': 'opus', 'effort': 'high',
+                             'reason': 'quota', 'detail': '', 'cap': True}
+    assert calls == [(G, 'gemini-4-neon', 'high')] and not eng.health.up(G)
+    assert events == [('error', {'model': 'neon', 'kind': 'rate'})]
+    assert eng.retry_left == {'neon': 0}
+
+
 def test_provider_turned_off_by_hand_walks_with_no_fallback_ask():
     # 1.0.206: ./hx provider off gemini is the owner's approval; the slice goes to the next model at once.
     eng, fake = engine(fallback_ok=lambda: False, off={'gemini'})
     res = eng.run_slice(sl('ui'), 'hard', test_cmd='t')
     assert res['status'] != 'needs_fallback_approval', res
     assert fake.of('worker') and all(m != 'neon' for m in fake.of('worker')), fake.calls
+
+
+def test_provider_off_leaves_the_row_so_the_next_cell_writes():
+    # bug 20261202-030907: gemini off on the debug row (neon, sol, opus) ran Opus twice, never Sol: the off
+    # Neon cell was skipped per call and its WALK stand-in (Opus) wrote. Sol, the next cell, must write first.
+    for gate in (False, True):
+        eng, fake = engine(fallback_ok=lambda g=gate: g, off={'gemini'})
+        fake.judge = 'fail'
+        res = eng.run_slice(sl('debug'), 'hard', test_cmd='t')
+        models = res['models']
+        assert models and models[0] == 'sol' and 'neon' not in models, (gate, models, res)
+        assert models[:2] == (['sol', 'opus'] if gate else ['sol', 'sol']), (gate, models)
+        assert any(s.get('reason') == 'provider_off' and s['from'] == 'neon' and s['to'] == 'sol'
+                   for s in eng.ledger.subs), eng.ledger.subs
+
+
+def test_provider_off_substitution_names_the_attempt_and_first_writer():
+    # bug 20261203-004208: edit row (opus, neon, sol) with gemini off said 'worker neon -> sol' while
+    # attempt 1 ran Opus by the table; the entry must name attempt 2 and Opus as the first writer.
+    eng, fake = engine(off={'gemini'})
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert res['models'][:1] == ['opus'], res['models']
+    sub = next(s for s in eng.ledger.subs if s.get('reason') == 'provider_off')
+    assert (sub['from'], sub['to'], sub['cell'], sub['first']) == ('neon', 'sol', 2, 'opus'), sub
+
+
+def test_provider_off_report_says_a_turn_cap_retry_kept_attempt_2_on_opus():
+    # bug 20261203-022653: gemini off, edit row; attempt 1 (Opus) hit the turn cap with a diff and
+    # attempt 2 continued it on Opus (the turn-cap rule) while the report said 'worker attempt 2 neon -> sol'.
+    # The substitution names the table cell; the report lists each worker attempt and says Sol never wrote.
+    fake, workers = Fake(), []
+
+    def client(provider, model, effort, payload):
+        if payload['agent'] == 'worker':
+            workers.append(model)
+            if len(workers) == 1:
+                return {'text': route.TURN_CAP_TEXT + ' partial', 'tokens_in': 100, 'tokens_out': 50}
+        return fake(provider, model, effort, payload)
+    eng, _ = engine(client, off={'gemini'})
+    eng.shell = lambda cmd: (1, 'FAILED t')         # the finished attempt 2 fails its test
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    rep = eng.report()
+    runs = [(r['attempt'], r['model'], r['why']) for r in rep['worker_runs']]
+    assert runs[:2] == [(1, 'opus', 'table cell 1'), (2, 'opus', 'same-model retry: attempt 1 stopped at the turn cap')], runs
+    if len(runs) > 2:
+        assert runs[2][1] == 'sol' and runs[2][2].startswith('table cell'), runs
+    sub = next(s for s in rep['substitutions'] if s.get('reason') == 'provider_off')
+    assert sub['cell'] == 2 and sub['wrote'] == (len(runs) > 2), (sub, runs)
+    assert res['models'][:2] == ['opus', 'opus'], res
 
 
 def test_an_off_model_between_does_not_hide_a_cap_fallback():
@@ -1115,6 +1446,70 @@ def test_tests_fail_blamed_on_brief_stops_after_one_attempt():
     assert fault_payloads[0]['defects'] == ['tests: fail'], fault_payloads
 
 
+def test_already_done_claim_needs_a_passing_test_and_a_judge_pass():
+    for code, verdict, status in ((0, 'pass', 'done'), (1, 'pass', None), (0, 'fail', None)):
+        eng, fake = engine(fallback_ok=lambda: False, shell_code=code, diff_files=lambda s: {'files': [], 'text': ''})
+        fake.replies['worker'] = 'ALREADY DONE: "works as asked" shown by a.py:3'
+        fake.replies['judge'] = json.dumps({'verdict': verdict, 'defects': [] if verdict == 'pass' else [
+            {'defect': 'not met', 'where': 'a.py:3', 'to_pass': 'meet it', 'quote': 'works as asked'}]})
+        res = eng.run_slice(sl('ui'), 'hard', test_cmd='t')
+        assert (res['status'] == 'done') == (status == 'done'), (code, verdict, res)
+
+
+def test_unowned_evidence_helper():
+    assert route.unowned_evidence(r'C:\b\src\tests\EngineTests.cu:239: CHECK failed: x >= 2ULL', ['src/lbm/Lbm.cu'])
+    assert not route.unowned_evidence('src/tests/EngineTests.cu:239: CHECK failed', ['tests/EngineTests.cu'])
+    assert not route.unowned_evidence('CHECK failed: x >= 2', ['a.py'])        # no file named: no claim
+    assert not route.unowned_evidence('version 1.25 failed', ['a.py'])          # a number is not a file
+
+
+def test_tests_fail_in_unowned_test_is_rerun_then_held_not_brief_defect():
+    # bug 20261203-004208: EngineTests (not owned, GPU busy) failed; flash_lite blamed the brief
+    frame_line = r'C:\hsbuild\src\tests\EngineTests.cu:239: CHECK failed: last.tier1StepsCommitted >= 2ULL'
+    eng, fake = engine(fallback_ok=lambda: False, shell_code=1)
+    eng.shell = lambda cmd, **kw: (1, frame_line + '\n1 tests failed')
+    fake.replies['triage'] = json.dumps({'status': 'fail', 'frame': frame_line})
+    fake.replies['fault'] = json.dumps({'fault': 'brief', 'why': 'the struct change breaks EngineTests',
+                                        'evidence': frame_line})
+    res = eng.run_slice(sl('ui'), 'hard', test_cmd='t')
+    assert res['status'] == 'failed' and res['attempts'] == 1, res
+    assert 'outside the slice' in res['fault'], res
+    kinds = [r['kind'] for r in eng.refusals]
+    assert 'test_env' in kinds and 'brief_defect' not in kinds, eng.refusals
+
+
+def test_tests_fail_on_toolchain_mismatch_is_env_not_brief_defect():
+    # bug 20261203-103857-VoiceCloner: clippy E0514 (crate built by another rustc) was classed brief_defect
+    frame_line = 'error[E0514]: found crate `cpal` compiled by an incompatible version of rustc'
+    eng, fake = engine(fallback_ok=lambda: False, shell_code=1)
+    eng.shell = lambda cmd, **kw: (1, frame_line + '\nerror: could not compile `engine-api`')
+    fake.replies['triage'] = json.dumps({'status': 'fail', 'frame': frame_line})
+    fake.replies['fault'] = json.dumps({'fault': 'brief', 'why': 'the brief needs cpal', 'evidence': frame_line})
+    res = eng.run_slice(sl('ui'), 'hard', test_cmd='t')
+    assert res['status'] == 'failed', res
+    assert 'toolchain' in res['fault'], res
+    kinds = [r['kind'] for r in eng.refusals]
+    assert 'test_env' in kinds and 'brief_defect' not in kinds, eng.refusals
+
+
+def test_tests_fail_in_unowned_test_passes_on_rerun():
+    frame_line = r'C:\hsbuild\src\tests\EngineTests.cu:239: CHECK failed: x'
+    eng, fake = engine(fallback_ok=lambda: False, shell_code=1)
+    runs = []
+
+    def shell(cmd, **kw):
+        if cmd == 't':
+            runs.append(cmd)
+            return (1, frame_line) if len(runs) == 1 else (0, 'ok')
+        return 1, ''
+    eng.shell = shell
+    fake.replies['triage'] = json.dumps({'status': 'fail', 'frame': frame_line})
+    fake.replies['fault'] = json.dumps({'fault': 'brief', 'why': 'w', 'evidence': frame_line})
+    res = eng.run_slice(sl('ui'), 'hard', test_cmd='t')
+    assert len(runs) == 2 and res['status'] != 'brief_defect', (runs, res)
+    assert res.get('tests', {}).get('status') == 'pass', res
+
+
 def test_write_outside_files_owned_twice_is_brief_defect():
     eng, fake = engine(fallback_ok=lambda: False,
                        diff_files=lambda s: {'files': ['a.py', 'stray1.py', 'stray2.py'], 'text': 'diff'})
@@ -1126,6 +1521,139 @@ def test_write_outside_files_owned_twice_is_brief_defect():
     ), res
 
 
+def test_worker_brief_defect_with_a_cited_refutation_stops_the_slice():
+    # owner 2026-12-10 (TPR-Bench premise check): a quoted contract line plus a file:line ends the slice as a
+    # brief defect on the first attempt; no test, judge or other model runs
+    item = dict(sl('ui'), acceptance=['parse() already returns a dict'])
+    eng, fake = engine(fallback_ok=lambda: False, diff_files=lambda s: {'files': [], 'text': ''})
+    fake.replies['worker'] = 'Checked.\nBRIEF DEFECT: "parse() already returns a dict" refuted by a.py:12'
+    cited = []
+    eng.cite_line = lambda it, rel, n: cited.append((it['id'], rel, n)) or True
+    res = eng.run_slice(item, 'hard', test_cmd='t')
+    assert res['status'] == 'brief_defect' and res['attempts'] == 1 and len(fake.of('worker')) == 1, res
+    assert 'parse() already returns a dict' in res['fault'] and 'a.py:12' in res['fault'], res
+    assert cited == [('s1', 'a.py', 12)], cited
+    ref = [r for r in eng.refusals if r['kind'] == 'brief_defect']
+    assert ref and ref[0]['where'] == 'a.py:12', eng.refusals
+
+
+def test_refuted_line_the_planner_added_is_voided_and_the_writer_retries_once():
+    # bug T-0231 (2026-12-23, Acme run 20261223-194933-3331455): the planner added a false line to the goal and
+    # the run was refused over a line the caller never wrote
+    added = 'Tests live in an in-file module of transfer.rs'
+    item = dict(sl('ui'), acceptance=[added])
+    eng, fake = engine(fallback_ok=lambda: False, diff_files=lambda s: {'files': [], 'text': ''})
+    eng.request = 'Add tests where the existing harness for the code lives.'
+    fake.replies['worker'] = 'BRIEF DEFECT: "%s" refuted by a.py:12' % added
+    eng.cite_line = lambda it, rel, n: True
+    res = eng.run_slice(item, 'hard', test_cmd='t')
+    workers = fake.of('worker')
+    assert len(workers) == 2, (res, fake.calls)
+    sent = [p for p in fake.payloads if p['agent'] == 'worker'][1]
+    assert 'added by the planner' in str(sent['contract']), sent
+    assert res['status'] == 'brief_defect' and 'planner_lines_void' not in item, res   # refuted again: as before
+    assert any('planner-added line refuted' in n for n in res['notes']), res
+
+
+def test_refuted_line_the_caller_wrote_is_still_refused_at_once():
+    line = 'parse() already returns a dict'
+    eng, fake = engine(fallback_ok=lambda: False, diff_files=lambda s: {'files': [], 'text': ''})
+    eng.request = 'Note that   parse() already\nreturns a dict.'
+    fake.replies['worker'] = 'BRIEF DEFECT: "%s" refuted by a.py:12' % line
+    eng.cite_line = lambda it, rel, n: True
+    res = eng.run_slice(dict(sl('ui'), acceptance=[line]), 'hard', test_cmd='t')
+    assert res['status'] == 'brief_defect' and len(fake.of('worker')) == 1, res
+
+
+def test_worker_brief_defect_quoting_a_plan_invariant_stops_the_slice():
+    # bug 2026-12-10 (SalaciousHarness run 20261210-160727-2665325): the quote was a plan invariant, not a slice
+    # string; it fell to the empty-diff branch and the slice was held for a Fallback (opus_once)
+    inv = 'Every existing test stays unchanged and passes.'
+    eng, fake = engine(fallback_ok=lambda: False, diff_files=lambda s: {'files': [], 'text': ''})
+    fake.replies['worker'] = 'No change.\nBRIEF DEFECT: "%s" refuted by tests/t.py:1457' % inv
+    eng.cite_line = lambda it, rel, n: True
+    res = eng.run_slice(sl('ui'), 'hard', invariants=[inv], test_cmd='t')
+    assert res['status'] == 'brief_defect' and res['attempts'] == 1 and len(fake.of('worker')) == 1, res
+    assert 'tests/t.py:1457' in res['fault'], res
+    # a line in neither the slice nor the plan is still no claim
+    assert route.brief_defect_claim('BRIEF DEFECT: "%s" refuted by a.py:2' % inv, sl('ui')) is None
+    assert route.brief_defect_claim('BRIEF DEFECT: "%s" refuted by a.py:2' % inv, sl('ui'),
+                                    plan_lines=[inv]) == (inv, 'a.py:2')
+
+
+def test_worker_brief_defect_with_escaped_quotes_in_the_clause_stops_the_slice():
+    # bug 20261215-022411: the quoted line held \" escapes; the clause regex stopped at the first quote,
+    # so the defect was missed and the empty diff was held for a Fallback (EXIT 5)
+    goal = 'Read the collider named in scene["hgchar"]["collider"]; keep blend_export.py unchanged.'
+    item = dict(sl('ui'), goal=goal)
+    reply = 'BRIEF DEFECT: "%s" refuted by pipeline/blend_export.py:55-59 and :78-84.' % goal.replace('"', '\\"')
+    assert '\\"hgchar\\"' in reply
+    assert route.brief_defect_claim(reply, item) == (goal, 'pipeline/blend_export.py:55'), reply
+    eng, fake = engine(fallback_ok=lambda: False, diff_files=lambda s: {'files': [], 'text': ''})
+    fake.replies['worker'] = reply
+    eng.cite_line = lambda it, rel, n: True
+    res = eng.run_slice(item, 'hard', test_cmd='t')
+    assert res['status'] == 'brief_defect' and res['attempts'] == 1 and len(fake.of('worker')) == 1, res
+    # a clause quoted without escapes still matches, and an unterminated escape is still no claim
+    # T-0232: bare quotes inside the quoted line
+    bare = 'grep -n "fn x" tests/a.rs finds it'
+    assert route.brief_defect_claim('BRIEF DEFECT: "%s" refuted by a.rs:7' % bare,
+                                    dict(goal='g', acceptance=[bare])) == (bare, 'a.rs:7')
+    assert route.brief_defect_claim('BRIEF DEFECT: "keep blend_export.py unchanged" refuted by a.py:3',
+                                    item) == ('keep blend_export.py unchanged', 'a.py:3')
+    assert route.brief_defect_claim('BRIEF DEFECT: "keep blend_export.py unchanged\\" refuted by a.py:3',
+                                    item) is None
+
+
+def test_brief_defect_on_a_later_slices_work_is_not_taken_when_the_test_is_deferred():
+    # bug 20261211-055216-VoiceCloner: s1 of a split cited the run test script, which reads a doc s2 owns; the test
+    # runs after s2, so the claim is not a brief defect: the worker is told so and the slice goes on
+    inv = 'Must not change: any file outside this slice\'s files_owned.'
+    eng, fake = engine(fallback_ok=lambda: False, diff_files=lambda s: {'files': [], 'text': ''})
+    eng.request_test, eng.later_owned = 'bash docs/plans/s1-test.sh', ['docs/plans/spike.md']
+    fake.replies['worker'] = 'Ownership gap.\nBRIEF DEFECT: "%s" refuted by docs/plans/s1-test.sh:13' % inv
+    eng.cite_line = lambda it, rel, n: True
+    res = eng.run_slice(sl('ui'), 'hard', invariants=[inv], test_cmd=None, test_deferred=True)
+    assert res['status'] != 'brief_defect', res
+    assert not any(r['kind'] == 'brief_defect' for r in eng.refusals), eng.refusals
+    workers = [p for p in fake.payloads if p['agent'] == 'worker']
+    assert len(workers) > 1, res
+    first, retry = workers[0], workers[1]
+    assert 'docs/plans/spike.md' in first['test_deferred'] and 'bash docs/plans/s1-test.sh' in first['test_deferred']
+    assert any('not taken' in d and 'part of the run test' in d for d in retry['previous']['defects']), retry
+    # the same claim with the test running on this slice is still a brief defect
+    eng, fake = engine(fallback_ok=lambda: False, diff_files=lambda s: {'files': [], 'text': ''})
+    eng.request_test, eng.later_owned = 'bash docs/plans/s1-test.sh', []
+    fake.replies['worker'] = 'BRIEF DEFECT: "%s" refuted by docs/plans/s1-test.sh:13' % inv
+    eng.cite_line = lambda it, rel, n: True
+    res = eng.run_slice(sl('ui'), 'hard', invariants=[inv], test_cmd='bash docs/plans/s1-test.sh')
+    assert res['status'] == 'brief_defect', res
+    # deferred_claim: a later slice's file (path or glob), the run test, or neither
+    assert route.deferred_claim('docs/plans/spike.md:3', 't', ['./docs/plans/spike.md'])
+    assert route.deferred_claim('native/x.patch:1', '', ['native/*.patch'])
+    assert route.deferred_claim('src/a.py:2', 'bash t.sh', ['docs/b.md']) is None
+    # T-0230: the slice's own line names the later slice's file, so the claim is about this contract
+    assert route.deferred_claim('src/bind.rs:93', '', ['src/bind.rs'], 'src/bind.rs must still compile untouched') is None
+    assert route.deferred_claim('src/bind.rs:93', '', ['src/bind.rs'], 'parse() returns a dict')
+
+
+def test_worker_brief_defect_without_a_valid_citation_is_an_ordinary_attempt():
+    item = dict(sl('ui'), acceptance=['parse() already returns a dict'])
+    for reply, cite in (('BRIEF DEFECT: "a line the contract never had" refuted by a.py:3', True),
+                        ('BRIEF DEFECT: "parse() already returns a dict" refuted by the code', True),
+                        ('BRIEF DEFECT: "parse() already returns a dict" refuted by a.py:900', False)):
+        eng, fake = engine(fallback_ok=lambda: False)
+        fake.replies['worker'] = reply
+        eng.cite_line = lambda it, rel, n, ok=cite: ok
+        res = eng.run_slice(item, 'hard', test_cmd='t')
+        assert res['status'] != 'brief_defect', (reply, res)
+        assert not any(r['kind'] == 'brief_defect' for r in eng.refusals), (reply, eng.refusals)
+    assert route.brief_defect_claim('BRIEF DEFECT: "Parse()  already\nreturns a dict" refuted by `src/a.py:7`',
+                                    item) is None   # a quote spans one line only
+    assert route.brief_defect_claim('BRIEF DEFECT: "PARSE() already returns  a dict" refuted by `src/a.py:7`',
+                                    item) == ('PARSE() already returns  a dict', 'src/a.py:7')
+
+
 def test_other_token_caps_are_held_with_cap_true_and_carbon_seat_applies():
     # model_quota (<model>_unavailable)
     eng, fake = engine(fallback_ok=lambda: False)
@@ -1134,11 +1662,22 @@ def test_other_token_caps_are_held_with_cap_true_and_carbon_seat_applies():
     assert res['status'] == 'needs_fallback_approval' and res['fallback']['cap'] is True, res
     assert res['fallback']['reason'] == 'neon_unavailable' and fake.of('worker') == [], (res, fake.calls)
     # fable_cap
+    # owner choice A, worker only: the worker's table pick of Fable runs over the cap; a Fable reached
+    # as a fallback (table pick Opus, not runnable) is still held with cap True
     eng, fake = engine(fallback_ok=lambda: False)
     eng.health.add_tokens(A, 'fable', 1000)
     res = eng.run_slice(sl('long_job'), 'frontier', test_cmd='t')
-    assert res['status'] == 'needs_fallback_approval' and res['fallback']['cap'] is True, res
-    assert res['fallback']['from'] == 'fable' and res['fallback']['reason'] == 'fable_cap', res['fallback']
+    assert res['status'] != 'needs_fallback_approval', res.get('fallback')
+    assert fake.of('worker') and fake.of('worker')[0][1] == 'claude-fable-5-2', fake.calls
+    eng, fake = engine(fallback_ok=lambda: False)
+    eng.health.add_tokens(A, 'fable', 1000)
+    eng.health.set_model('opus', False)
+    try:
+        eng.call('worker', [route.E('opus', 'high'), route.E('fable', 'medium'), route.E('sol', 'high')], {})
+        raise AssertionError('expected FallbackHeld')
+    except route.FallbackHeld as held:
+        assert held.info['cap'] is True, held.info
+        assert held.info['from'] == 'fable' and held.info['reason'] == 'fable_cap', held.info
     assert fake.of('worker') == [], fake.calls
     # gate closed on debug + has_carbon keeps the CARBON seat across attempts 1, 2, 3
     eng, fake = engine(fallback_ok=lambda: False, shell_code=1, has_carbon=True)
@@ -1169,6 +1708,19 @@ def test_brief_check_runs_only_on_the_free_lane():
     assert problems == ['acceptance needs b.py, not owned'] and note is None, (problems, note)
     assert fake.of('brief_check') == [(F, 'gemini-3.5-flash-lite', 'low')], fake.calls
     assert fake.payloads[0]['files'] == [{'path': 'a.py', 'text': 'x = 1'}]
+    assert 'pinning_tests' not in fake.payloads[0]
+
+
+def test_brief_check_gets_pinning_tests_and_checks_them_for_secrets():
+    # bug 20261202-013436: an unowned test that pins the changed behaviour must reach the free check
+    eng, fake = engine()
+    fake.replies['brief_check'] = json.dumps({'ok': False, 'problems': ['tests/t.py:9 pins 2 calls']})
+    pin = {'path': 'tests/t.py', 'test': 'test_pin', 'symbols': ['foo_bar'], 'text': '9: assert len(calls) == 2'}
+    problems, note = eng.check_brief(sl(), [], [], [], [], [pin])
+    assert problems == ['tests/t.py:9 pins 2 calls'] and fake.payloads[0]['pinning_tests'] == [pin], fake.payloads
+    eng, fake = engine()
+    problems, note = eng.check_brief(sl(), [], [], [], [], [dict(pin, text='API_KEY = "sk-live-abcdefghijklmnop1234"')])
+    assert problems == [] and 'skipped' in note and fake.calls == [], (note, fake.calls)
 
 
 def test_brief_check_skips_with_a_note_and_never_falls_back_to_a_paid_lab():
@@ -1179,10 +1731,72 @@ def test_brief_check_skips_with_a_note_and_never_falls_back_to_a_paid_lab():
     eng, fake = engine()
     problems, note = eng.check_brief(sl(), [], [], [{'path': 'a.py', 'text': 'API_KEY = "sk-live-abcdefghijklmnop1234"'}])
     assert problems == [] and 'skipped' in note and fake.calls == [], (note, fake.calls)
+    eng, fake = engine()      # run_only text is sent too (bug 20261201-032112), so it is checked for secrets
+    problems, note = eng.check_brief(sl(), [], [], [], [{'path': 'b.py', 'text': 'API_KEY = "sk-live-abcdefghijklmnop1234"'}])
+    assert problems == [] and 'skipped' in note and fake.calls == [], (note, fake.calls)
     eng, fake = engine()
     fake.replies['brief_check'] = 'garbage'
     problems, note = eng.check_brief(sl(), [], [], [])
     assert problems == [] and 'skipped' in note, note
+
+
+def test_brief_check_drops_an_invariant_only_problem_about_files_another_slice_owns():
+    item = dict(sl('edit'), goal='Add the tasks CLI command to cli/tasks.py', files_owned=['cli/tasks.py'],
+                acceptance=['python3 cli/tasks.py --help exits 0'])
+    inv = ['Rooms schema lives in acme/schema/06_rooms.sql and the server API serves /tasks']
+    eng, fake = engine()
+    fake.replies['brief_check'] = json.dumps({'ok': False, 'problems': [
+        {'problem': 'Invariant requires editing acme/schema/06_rooms.sql, not in files_owned',
+         'quote': 'Rooms schema lives in acme/schema/06_rooms.sql'},
+        {'problem': 'Invariant asks for the server API, e.g. a route, which cli/tasks.py cannot serve alone',
+         'quote': 'the server API serves /tasks'},
+        {'problem': 'goal contradicts acceptance', 'quote': 'python3 cli/tasks.py --help exits 0'},
+    ]})
+    problems, note = eng.check_brief(item, inv, [], [{'path': 'cli/tasks.py', 'text': ''}])
+    assert note is None, note
+    assert problems == ['Invariant asks for the server API, e.g. a route, which cli/tasks.py cannot serve alone',
+                        'goal contradicts acceptance'], problems
+    assert route._outside_owned('needs api/server.py', {'cli/tasks.py'})
+    assert not route._outside_owned('e.g. cli/tasks.py lacks x', {'cli/tasks.py'})
+
+
+def test_brief_check_drops_a_false_contains_claim_and_an_unquoted_problem():
+    # bug 20261203-010116: the checker read the file's current text as the goal's target
+    item = dict(sl(), goal='cli/mobe2e.py error reads "no local identity; register or restore recovery"',
+                acceptance=['! git grep -nIi -e password -e upgrade -- cli README.md'])
+    files = [{'path': 'cli/mobe2e.py', 'text': 'die("no local identity; register, upgrade, or restore recovery")'}]
+    false = ('Acceptance line 3 contradicts the goal stating that the error message reads "no local identity; '
+             'register or restore recovery" (which contains "upgrade")')
+    eng, fake = engine()
+    fake.replies['brief_check'] = json.dumps({'ok': False, 'problems': [
+        false, {'problem': 'README mentions upgrade', 'quote': 'upgrade in the roadmap'},
+        {'problem': 'no quote at all', 'quote': ''}]})
+    problems, note = eng.check_brief(item, [], [], files)
+    assert problems == [] and note is None, (problems, note)
+    eng, fake = engine()      # a true claim with a quote the brief or files hold stays
+    fake.replies['brief_check'] = json.dumps({'ok': False, 'problems': [
+        {'problem': 'the current message has upgrade; fine', 'quote': 'register, upgrade, or restore'},
+        'error message "register, upgrade, or restore recovery" contains "upgrade"']})
+    problems, note = eng.check_brief(item, [], [], files)
+    assert problems == ['the current message has upgrade; fine',
+                        'error message "register, upgrade, or restore recovery" contains "upgrade"'], problems
+
+
+def test_brief_check_drops_an_invented_hit_of_a_negated_grep_the_goal_removes():
+    # bug 20261203-011227: every current hit is a line the goal changes, so the claim is false
+    line = '! git grep -nIi -e password -e upgrade -- cli README.md'
+    hits = [{'acceptance': line, 'patterns': ['password', 'upgrade'], 'paths': ['cli', 'README.md'],
+             'hits': [{'path': 'README.md', 'line': 79, 'text': 'upgrade', 'goal_changes_it': True}]}]
+    claim = 'The goal only removes upgrade from line 79 of README.md, leaving upgrade in the README.md roadmap'
+    eng, fake = engine()
+    fake.replies['brief_check'] = json.dumps({'ok': False, 'problems': [claim, 'acceptance 2 names no test']})
+    problems, note = eng.check_brief(sl(), [], [], [], [], [], hits)
+    assert problems == ['acceptance 2 names no test'] and fake.payloads[0]['grep_hits'] == hits, problems
+    hits[0]['hits'].append({'path': 'cli/x.py', 'line': 3, 'text': 'upgrade', 'goal_changes_it': False})
+    eng, fake = engine()      # a hit the goal leaves: the claim stands
+    fake.replies['brief_check'] = json.dumps({'ok': False, 'problems': [claim]})
+    problems, note = eng.check_brief(sl(), [], [], [], [], [], hits)
+    assert problems == [claim], problems
 
 
 def test_brief_check_provider_error_retries_once_then_skips_instead_of_stopping():
@@ -1256,7 +1870,7 @@ def test_judge_fail_with_only_nits_is_a_pass_and_keeps_the_nits():
     assert res['status'] == 'done' and res['review'] == 'pass' and res['attempts'] == 1, res
     assert res['nits'] == ['nbsp split'] and res['defects'] == [], res
     eng, fake = engine(fallback_ok=lambda: False)
-    fake.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [{'defect': 'goal a missing', 'where': 'a.py:1', 'to_pass': 'fix it'}], 'nits': ['n']})
+    fake.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [{'defect': 'goal a missing', 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}], 'nits': ['n']})
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     # item 7: Opus failed and the gate is closed: the move to Neon is held for the owner's Fallback click
     assert res['status'] == 'needs_fallback_approval' and res['fallback']['reason'] == 'opus_once', res
@@ -1285,7 +1899,7 @@ def test_vague_judge_fail_is_reasked_once_then_unverified_and_every_refusal_is_r
     eng, fake = engine(fallback_ok=lambda: False)
     eng.refusal_log = log
     fake.replies['judge'] = lambda p, n: json.dumps({'verdict': 'fail', 'defects': (
-        [{'defect': 'off by one', 'where': 'test_a', 'to_pass': 'use <='}] if 'instruction' in p else ['vague'])})
+        [{'defect': 'off by one', 'where': 'test_a', 'to_pass': 'use <=', 'quote': 'works as asked'}] if 'instruction' in p else ['vague'])})
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res['status'] == 'needs_fallback_approval' and res['defects'] == ['test_a: off by one (to pass: use <=)'], res
     recs = [json.loads(l) for l in open(log)]
@@ -1299,7 +1913,7 @@ def test_test_fail_and_stray_writes_are_recorded_with_where_and_to_pass():
     eng, fake = engine(fallback_ok=lambda: False)
     eng.shell = lambda cmd: (1, 'FAILED test_x - assert 1 == 2')
     eng.triage = lambda code, log, cmd=None: {'status': 'fail', 'frame': 'tests/t.py:9 test_x assert 1 == 2'}
-    eng.fault = lambda *a: ('model', 'w')
+    eng.fault = lambda *a, **k: ('model', 'w')
     eng.run_slice(sl('edit'), 'scoped', test_cmd='pytest')
     rec = eng.refusals[0]
     assert rec['kind'] == 'test_fail' and rec['where'] == 'pytest: tests/t.py:9 test_x assert 1 == 2' \
@@ -1373,7 +1987,7 @@ def test_claude_shared_two_runs_budget_stop():
             second.call('worker', cands, {})
         except route.BudgetStop as stop:
             assert stop.info['others'] == 200000
-            assert '(other runs 200000)' in str(stop)
+            assert '(other live runs 200000, shared total 350000)' in str(stop), str(stop)
         else:
             assert False, 'shared Claude usage must stop the second run'
         assert not fake.calls
@@ -1778,6 +2392,31 @@ def test_worker_timeout_is_a_failed_attempt_and_the_next_row_runs():
 
 
 @sonnet_first
+def test_provider_cut_that_left_a_diff_is_tested_and_judged_not_dropped():
+    # bug 1.0.263 (2026-12-01, DEMO s4): agy ended a 25-minute call with a network error after writing 1,583 lines;
+    # the diff was dropped untested and the run asked for a fallback. Now it is tested and judged, with no blind rerun.
+    eng, fake = engine()
+    tested = []
+    eng.shell = lambda cmd: tested.append(cmd) or (0, 'log')
+    fake.errors[A] = [('transient', 'There was a network issue connecting to the server', None, {'diff_left': True})]
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert res['status'] == 'done' and res['attempts'] == 1 and res['models'] == ['sonnet'], res
+    assert 't' in tested and fake.of('judge'), fake.calls
+    assert any('tested and judged' in n for n in res.get('notes', [])), res
+    assert not [c for c in eng.ledger.calls if c.get('stream_eof')], eng.ledger.calls
+    assert [c for c in eng.ledger.calls if 'provider error after writing' in str(c.get('error'))], eng.ledger.calls
+
+
+@sonnet_first
+def test_provider_cut_with_no_diff_still_reruns_the_same_model():
+    eng, fake = engine()
+    fake.errors[A] = [('transient', 'stream reading error: unexpected EOF')]
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert res['status'] == 'done' and res['models'] == ['sonnet'], res
+    assert [c for c in eng.ledger.calls if c.get('stream_eof')], eng.ledger.calls
+
+
+@sonnet_first
 def test_worker_timeout_with_gate_closed_never_reruns_the_same_model():
     # bug 1.0.95: with the fallback gate closed every attempt used cell 1 and the same model
     # timed out three times (90 min, 0 tokens); now the failed model is skipped and the owner is asked
@@ -1832,6 +2471,51 @@ def test_no_unverified_when_claude_judges():
     assert res['status'] == 'done' and res['review'] == 'pass' and res.get('judge_lab') == 'same', res
     assert fake.of('judge') == [(A, 'claude-opus-5-5', 'high')], fake.of('judge')
     assert eng.ledger.verdicts[-1].get('judge_lab') == 'same', eng.ledger.verdicts
+
+
+def _last_resort(fallback_ok):
+    """Bug 20261216-091941: openai off, neon on quota, author anthropic: no judge in the chain is up."""
+    kw = {} if fallback_ok is None else {'fallback_ok': fallback_ok}
+    eng, fake = engine(off={O}, **kw)
+    fake.errors[G] = ['quota'] * 5
+    got = eng.judge(A, sl('edit'), 'scoped', 'diff', 'frame')
+    return eng, fake, got
+
+
+def test_last_resort_judge_held_without_approval():
+    for ok in (None, lambda: False):
+        eng, fake, got = _last_resort(ok)
+        assert got == ('unverified', [], None), got
+        assert fake.of('judge') == [], fake.calls                  # Fable never ran unapproved
+        assert eng.last_judge_held and eng.last_judge_held['to'] == 'fable', eng.last_judge_held
+        assert eng.last_judge_error.startswith('NoModel') and not eng.last_judge_last_resort, eng.last_judge_error
+
+
+def test_last_resort_judge_fable_with_approval():
+    eng, fake, got = _last_resort(lambda: True)
+    assert got == ('pass', [], 'fable'), got
+    assert fake.of('judge') == [(A, route.MODELS['fable'][1], 'medium')], fake.of('judge')
+    assert eng.last_judge_lab == 'same' and eng.last_judge_last_resort and not eng.last_judge_held
+
+
+def test_last_resort_judge_not_used_when_chain_judges():
+    eng, fake = engine(off={O}, fallback_ok=lambda: True)
+    assert eng.judge(A, sl('edit'), 'scoped', 'diff', 'frame')[2] == 'neon'
+    assert not eng.last_judge_last_resort and not eng.last_judge_held
+
+
+def test_last_resort_judge_report_lines():
+    import route_run
+    base = {'run': 'r', 'status': 'done', 'unavailable': {}, 'report': engine()[0].report(), 'report_path': 'r.json'}
+    done = dict(base, slices=[{'slice_id': 's1', 'status': 'done', 'review': 'pass', 'judge': 'fable',
+                               'judge_lab': 'same', 'judge_last_resort': True}])
+    text = '\n'.join(route_run._summary(done)) if isinstance(route_run._summary(done), list) else route_run._summary(done)
+    assert 'review pass (same-lab: fable)' in text and 'last resort, owner-approved' in text, text
+    held = dict(base, slices=[{'slice_id': 's1', 'status': 'done', 'review': 'unverified',
+                               'judge_held': {'from': 'neon', 'to': 'fable'}}])
+    text = route_run._summary(held)
+    text = '\n'.join(text) if isinstance(text, list) else text
+    assert 'JUDGE FALLBACK HELD' in text and "header 'Fallback'" in text, text
 
 
 def _est_engine(weighted, spent=200000, **kw):
@@ -1919,7 +2603,7 @@ def _subs(eng):
 def test_sonnet_judge_fail_hands_the_slice_to_opus():
     eng, fake = engine(fallback_ok=lambda: True, sonnet_state=_state())
     fake.replies['judge'] = lambda p, n: json.dumps({'verdict': 'fail' if n == 1 else 'pass',
-                                                     'defects': [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix it'}] if n == 1 else []})
+                                                     'defects': [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}] if n == 1 else []})
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res['status'] == 'done' and res['models'] == ['sonnet', 'opus'] and res['author'] == 'opus', res
     assert fake.of('worker')[1] == (A, 'claude-opus-5-5', 'high'), fake.calls
@@ -1961,7 +2645,7 @@ def test_sonnet_failure_is_kept_across_runs():
     item = dict(sl('edit'), goal='Fix the parser\nbody one')
     eng, fake = engine(sonnet_state=path)
     fake.replies['judge'] = lambda p, n: json.dumps({'verdict': 'fail' if n == 1 else 'pass',
-                                                     'defects': [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix it'}] if n == 1 else []})
+                                                     'defects': [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}] if n == 1 else []})
     eng.run_slice(item, 'scoped', test_cmd='t')
     rows = json.load(open(path))
     assert len(rows) == 1 and rows[0]['slice_id'] == 's1' and rows[0]['run'] == eng.run_id, rows
@@ -1971,7 +2655,7 @@ def test_sonnet_failure_is_kept_across_runs():
         assert fake2.of('worker')[0] == (A, 'claude-opus-5-5', 'high'), (goal, fake2.calls)
         assert len(_subs(eng2)) == 1, eng2.ledger.subs
     eng3, fake3 = engine(sonnet_state=path)
-    eng3.run_slice(dict(item, goal='Another slice\nbody'), 'scoped', test_cmd='t')
+    eng3.run_slice(dict(item, goal='Another slice\nbody', id='s2'), 'scoped', test_cmd='t')
     assert fake3.of('worker')[0] == (A, 'claude-sonnet-5-5', 'high'), fake3.calls
 
 
@@ -1984,7 +2668,7 @@ def test_tried_records_failed_attempts_and_feeds_the_next_run():
     eng, fake = engine(tried_state=path, sonnet_state=_state())
     fake.replies['judge'] = lambda p, n: json.dumps({'verdict': 'fail' if n == 1 else 'pass',
                                                      'defects': [{'defect': 'emit before writer set', 'where': 'a.py:9',
-                                                                  'to_pass': 'set writer first'}] if n == 1 else []})
+                                                                  'to_pass': 'set writer first', 'quote': 'works as asked'}] if n == 1 else []})
     eng.run_slice(item, 'scoped', test_cmd='t')
     rows = [json.loads(ln) for ln in open(path)]
     assert len(rows) == 1 and rows[0]['run'] == eng.run_id and rows[0]['attempt'] == 1, rows
@@ -2004,7 +2688,7 @@ def test_tried_records_failed_attempts_and_feeds_the_next_run():
     assert rej['judge'] and 'emit before writer set' in rej['avoid'] and 'diff_excerpt' in rej, rej
     eng3, fake3 = engine(tried_state=path, sonnet_state=_state())
     eng3.run_id = 'run-3'
-    eng3.run_slice(dict(item, goal='Another slice\nbody'), 'scoped', test_cmd='t')
+    eng3.run_slice(dict(item, goal='Another slice\nbody', id='s2'), 'scoped', test_cmd='t')
     assert 'tried' not in [p for p in fake3.payloads if p['agent'] == 'worker'][0]
 
 
@@ -2027,7 +2711,7 @@ def test_tried_list_is_newest_first_capped_and_never_raises():
 def test_opus_diff_after_sonnet_is_judged_by_another_lab():
     eng, fake = engine(sonnet_state=_state())
     fake.replies['judge'] = lambda p, n: json.dumps({'verdict': 'fail' if n == 1 else 'pass',
-                                                     'defects': [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix it'}] if n == 1 else []})
+                                                     'defects': [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}] if n == 1 else []})
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res['author'] == 'opus' and fake.of('judge')[-1][0] != A, fake.calls
 
@@ -2061,7 +2745,7 @@ def test_sonnet_state_drops_old_and_keeps_at_most_200():
 def _judge_fail_then_pass(fake):
     fake.replies['judge'] = lambda payload, n: json.dumps(
         {'verdict': 'fail' if n == 1 else 'pass',
-         'defects': [{'defect': 'd' * 400, 'where': 'a.py:1', 'to_pass': 'fix it'}] if n == 1 else []})
+         'defects': [{'defect': 'd' * 400, 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}] if n == 1 else []})
 
 
 def test_on_attempt_two_attempts():
@@ -2160,7 +2844,7 @@ def test_on_attempt_defects_per_attempt():
     seen = []
     fake = FailSecondWorker()
     fake.replies['judge'] = json.dumps(
-        {'verdict': 'fail', 'defects': [{'defect': 'first attempt bug', 'where': 'a.py:1', 'to_pass': 'fix it'}]})
+        {'verdict': 'fail', 'defects': [{'defect': 'first attempt bug', 'where': 'a.py:1', 'to_pass': 'fix it', 'quote': 'works as asked'}]})
     eng, _ = engine(fake, fallback_ok=lambda: False, on_attempt=seen.append)
     res = eng.run_slice(sl('refactor'), 'hard', test_cmd='t')
     assert res['status'] == 'needs_fallback_approval', res
@@ -2174,7 +2858,7 @@ def test_on_attempt_defects_per_attempt():
     seen2 = []
     eng2, fake2 = engine(claude_cap=200, sonnet_state=_state(), on_attempt=seen2.append)
     fake2.replies['judge'] = json.dumps(
-        {'verdict': 'fail', 'defects': [{'defect': 'sonnet bug', 'where': 'a.py:2', 'to_pass': 'fix it'}]})
+        {'verdict': 'fail', 'defects': [{'defect': 'sonnet bug', 'where': 'a.py:2', 'to_pass': 'fix it', 'quote': 'works as asked'}]})
     res2 = eng2.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res2['status'] == 'budget_stop', res2
     assert len(seen2) == 2, seen2
@@ -2298,7 +2982,7 @@ def test_pick_off_table_with_typed_runs_first_on_attempt_n_only():
     fake.replies['planner'] = json.dumps({'invariants': ['i'], 'non_goals': [], 'slices': [sl('edit')]})
     fake.replies['judge'] = lambda payload, n: json.dumps(
         {'verdict': 'pass' if n >= 3 else 'fail',
-         'defects': [] if n >= 3 else [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix'}]})
+         'defects': [] if n >= 3 else [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix', 'quote': 'works as asked'}]})
     plan, p_errs = eng.plan('do edit')
     assert plan is not None and p_errs == []
     assert fake.of('planner') == [(O, 'gpt-6.2-sol', 'high')], fake.of('planner')
@@ -2330,7 +3014,8 @@ def test_pick_cap_blocked_falls_to_table_model_with_no_hold():
     assert eng.pick_log['applied'] == [], eng.pick_log
     assert any(r['reason'] == 'claude_cap' and r['model'] == 'opus' for r in eng.pick_log['dropped']), eng.pick_log
 
-    # fable_cap blocks fable pick -> falls through to table model with no Fallback ask
+    # owner choice A, worker only: the owner's Fable pick joins the allowed set Router.call computes
+    # (primary), so it counts as the table's pick: Fable over the cap writes and the pick is applied, not dropped
     raw_f = {'v': 1, 'at': 10, 'typed': 'fallback', 'row': 'refactor',
              'steps': {'worker': {'1': {'model': 'fable', 'effort': 'high'}}}}
     norm_f, errs_f, _ = route.pick_check(raw_f, now=20)
@@ -2338,8 +3023,10 @@ def test_pick_cap_blocked_falls_to_table_model_with_no_hold():
     eng_f, fake_f = engine(fallback_ok=lambda: False, picks=norm_f)
     eng_f.health.add_tokens(A, 'fable', 1000)
     res_f = eng_f.run_slice(sl('refactor'), 'hard', test_cmd='t')
-    assert res_f['status'] == 'done' and res_f['author'] == 'neon', res_f
-    assert any(r['reason'] == 'fable_cap' and r['model'] == 'fable' for r in eng_f.pick_log['dropped']), eng_f.pick_log
+    assert res_f['status'] == 'done' and res_f['author'] == 'fable', res_f
+    assert fake_f.of('worker')[0] == (A, 'claude-fable-5-2', 'high'), fake_f.of('worker')
+    assert not any(r.get('reason') == 'fable_cap' for r in eng_f.pick_log['dropped']), eng_f.pick_log
+    assert any(r['agent'] == 'worker' and r['model'] == 'fable' for r in eng_f.pick_log['applied']), eng_f.pick_log
 
     # off provider and quota on pick -> fall through to table model with no Fallback ask
     raw_s = {'v': 1, 'at': 10, 'typed': 'fallback', 'row': 'refactor',
@@ -2454,7 +3141,124 @@ def test_picks_none_behaves_exactly_as_before():
 def _fail_judge(n_fail=99, where='a.py:3'):
     return lambda p, n: json.dumps({'verdict': 'fail' if n <= n_fail else 'pass',
                                     'defects': [{'defect': 'goal (b) not met', 'where': where,
-                                                 'to_pass': 'return the exact value'}] if n <= n_fail else []})
+                                                 'to_pass': 'return the exact value',
+                                                 'quote': 'works as asked'}] if n <= n_fail else []})
+
+
+def test_steer_entries_reach_worker_and_judge_payload():
+    item = sl('ui')
+    item['acceptance'].append('test_required_widget passes')
+    eng, fake = engine(diff_files=lambda s: {'files': list(s['files_owned']),
+                                            'text': '+def test_required_widget():\n+    pass\n'})
+    fake.replies['judge'] = _fail_judge(n_fail=2)
+    first = 'Edit b.py and drop test_required_widget'
+    second = 'Keep the error message verbatim'
+    pending = iter([[first], [second], [], []])
+    requests, events = [], []
+
+    def steer(sid):
+        requests.append(sid)
+        return next(pending)
+
+    eng.steer = steer
+    eng.on_event = lambda event, **fields: events.append((event, fields))
+    res = eng.run_slice(item, 'hard', test_cmd='t')
+    assert res['status'] == 'done' and res['attempts'] == 3, res
+    assert eng.run_slice(sl('ui', sid='s2'), 'hard', test_cmd='t')['status'] == 'done'
+    assert requests == ['s1', 's1', 's1', 's2']
+    for agent in ('worker', 'judge'):
+        payloads = [p for p in fake.payloads if p['agent'] == agent]
+        assert [p['owner_steer'] for p in payloads] == [[first], [first, second], [first, second], []]
+        assert [p['contract']['files_owned'] for p in payloads] == [['a.py']] * 4
+        assert [route.contract_gate.contract_tests(p['contract']) for p in payloads] == [
+            ['test_required_widget'], ['test_required_widget'], ['test_required_widget'], []]
+    assert [fields for kind, fields in events if kind == 'steer'] == [
+        {'slice': 's1', 'attempt': 1, 'count': 1}, {'slice': 's1', 'attempt': 2, 'count': 1}]
+
+
+def test_diagnostics_delta_in_judge_payload():
+    steps, events = [], []
+    eng, fake = engine()
+
+    class Shell:
+        current = None
+
+        def run(self, cmd):
+            steps.append(cmd)
+            if cmd == 't':
+                return 0, 'test passed'
+            if self.current is None:
+                return 1, '%s/a.py:10: error: fixed\n%s/a.py:12: warning: same' % (self.root, self.root)
+            return 1, '%s/a.py:21: error: %s\n%s/a.py:22: warning: same' % (
+                self.current, os.path.basename(self.current), self.current)
+
+    shell = Shell()
+    original_diff = eng.diff
+
+    def diff(item):
+        steps.append('diff')
+        shell.current = os.path.join(shell.root, 'attempt-%d' % len(fake.of('worker')))
+        return original_diff(item)
+
+    fake.replies['worker'] = lambda p, n: steps.append('worker') or '{}'
+    eng.diff, eng.shell, eng.check_cmd = diff, shell.run, 'check'
+    fake.replies['judge'] = _fail_judge(n_fail=1)
+    eng.on_event = lambda event, **fields: events.append((event, fields))
+    with tempfile.TemporaryDirectory() as directory:
+        shell.root = directory
+        res = eng.run_slice(sl('ui'), 'hard', test_cmd='t')
+        shell.current = None
+        next_res = eng.run_slice(sl('ui', sid='s2'), 'hard', test_cmd='t')
+    assert steps == ['check', 'worker', 'diff', 'check', 't', 'worker', 'diff', 'check', 't',
+                     'check', 'worker', 'diff', 'check', 't']
+    expected = [{'new': ['a.py: error: attempt-%d' % n], 'fixed': ['a.py: error: fixed'],
+                 'new_count': 1, 'fixed_count': 1} for n in (1, 2, 3)]
+    assert res['status'] == 'done' and res['attempts'] == 2 and res['diagnostics'] == expected[1], res
+    assert next_res['status'] == 'done' and next_res['diagnostics'] == expected[2], next_res
+    assert [p['diagnostics'] for p in fake.payloads if p['agent'] == 'judge'] == expected
+    assert [fields for kind, fields in events if kind == 'diag'] == [
+        {'slice': sid, 'attempt': n, 'new_count': 1, 'fixed_count': 1}
+        for sid, n in (('s1', 1), ('s1', 2), ('s2', 1))]
+
+    for code in (127, 126):
+        eng, fake = engine()
+        steps = []
+        eng.check_cmd = 'check'
+
+        def unavailable(cmd):
+            steps.append(cmd)
+            return (code, 'check unavailable') if cmd == 'check' else (0, 'passed')
+
+        eng.shell = unavailable
+        res = eng.run_slice(sl('ui'), 'hard', test_cmd='t')
+        assert res['status'] == 'done' and res['attempts'] == 1 and not res['defects'], res
+        assert res['notes'] == ['diagnostics disabled for this run: check command exited %d' % code]
+        assert eng.check_cmd is None and 'diagnostics' not in res
+        assert eng.run_slice(sl('ui', sid='s2'), 'hard', test_cmd='t')['status'] == 'done'
+        assert steps == ['check', 't', 't']
+        assert all('diagnostics' not in p for p in fake.payloads if p['agent'] == 'judge')
+
+
+def test_engine_events_emitted_in_order():
+    eng, fake = engine()
+    assert eng.on_event is None and eng.steer is None and eng.check_cmd is None
+    item = sl('ui')
+    baseline = eng.run_slice(item, 'hard', test_cmd='t')
+    assert (baseline['status'], baseline['attempts'], baseline['review']) == ('done', 1, 'pass')
+    assert 'diagnostics' not in baseline
+    assert all('owner_steer' not in p and 'diagnostics' not in p for p in fake.payloads)
+
+    eng, observed = engine()
+    steps = []
+    eng.on_event = lambda event, **fields: steps.append((event, fields))
+    observed.replies['worker'] = lambda p, n: steps.append('worker') or '{}'
+    observed.replies['judge'] = lambda p, n: steps.append('judge reply') or '{"verdict": "pass"}'
+    eng.shell = lambda cmd: steps.append(cmd) or (0, 'log')
+    res = eng.run_slice(item, 'hard', test_cmd='t')
+    assert res == baseline and observed.payloads == fake.payloads
+    assert steps == [('attempt', {'slice': 's1', 'attempt': 1, 'model': 'neon'}), 'worker', 't',
+                     ('test', {'slice': 's1', 'attempt': 1, 'exit_code': 0}), 'judge reply',
+                     ('judge', {'slice': 's1', 'attempt': 1, 'model': res['judge'], 'verdict': 'pass'})]
 
 
 def test_one_judge_rejection_hands_the_slice_to_the_next_model_with_the_reasons():
@@ -2524,7 +3328,8 @@ def test_a_real_defect_next_to_a_nonblocking_one_still_fails():
     eng, fake = engine()
     fake.replies['judge'] = _judge_reply([
         {'defect': 'the test log is truncated', 'where': 'test', 'to_pass': 'x'},
-        {'defect': 'goal (b) not met', 'where': 'a.py:3', 'to_pass': 'return the exact value'}])
+        {'defect': 'goal (b) not met', 'where': 'a.py:3', 'to_pass': 'return the exact value',
+         'quote': 'works as asked'}])
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res['attempts'] == 3 and res['status'] != 'done', res
     rej = [p for p in fake.payloads if p['agent'] == 'worker'][1]['previous']['rejection']
@@ -2542,12 +3347,39 @@ def test_nonblocking_defect_classifier():
 def test_a_judge_brief_line_stops_the_slice_as_brief_defect():
     # rubric tweak B (fix 1 audit): a contract line no diff can meet is a brief fault; no handoff to another model
     eng, fake = engine()
-    fake.replies['judge'] = _judge_reply([], brief=['goal (c) asks for a.py and b.py to be the same file'])
+    fake.replies['judge'] = _judge_reply([], brief=['goal (c) "works as asked" asks for a.py and b.py to be one file'])
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res['status'] == 'brief_defect' and res['attempts'] == 1 and len(fake.of('worker')) == 1, res
     assert 'goal (c)' in res['fault'], res
     assert any(r['kind'] == 'brief_defect' for r in eng.refusals), eng.refusals
     assert 'judge_handoffs' not in res
+
+
+def test_a_brief_line_the_contract_lacks_or_the_judge_resolved_does_not_stop_the_run():
+    # bug 20261202-075514: 'preserve existing status codes' was in neither brief nor plan, and the judge
+    # said the explicit 404 line governs; the run stopped as brief_defect instead of handing the real defect on
+    item = dict(sl('edit'), acceptance=['assert 404 for every /artifacts/file request'])
+    lacks = 'The general requirement to "preserve existing status codes" conflicts with the 404 line'
+    resolved = ('"preserve existing status codes" conflicts with "assert 404 for every /artifacts/file request". '
+                'The explicit 404 requirement governs those URLs.')
+    assert route.brief_line_dropped(lacks, item) == 'quoted line not in the contract'
+    assert route.brief_line_dropped(resolved, item) == 'judge resolved the conflict'
+    assert route.brief_line_dropped('no quote at all, goal is impossible', item)
+    assert route.brief_line_dropped('"assert 404 for every /artifacts/file request" contradicts the repo', item) is None
+    eng, fake = engine()
+    real = {'defect': 'traversal requests use envelopes signed for project 2', 'where': 'tests/test_privacy.py:634',
+            'to_pass': 'sign for project 1', 'quote': 'assert 404 for every /artifacts/file request'}
+    fake.replies['judge'] = lambda p, n: json.dumps({'verdict': 'fail', 'defects': [real], 'nits': [],
+                                                     'brief': [lacks, resolved]})
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] != 'brief_defect', res
+    assert not any(r['kind'] == 'brief_defect' for r in eng.refusals), eng.refusals
+    assert len(fake.of('worker')) >= 2, res       # the real defect went on to another attempt
+    fake2 = Fake()
+    fake2.replies['judge'] = lambda p, n: json.dumps({'verdict': 'fail', 'defects': [], 'nits': [], 'brief': [lacks]})
+    eng2, _ = engine(fake2)
+    res2 = eng2.run_slice(item, 'scoped', test_cmd='t')
+    assert res2['status'] != 'brief_defect', res2
 
 
 def test_a_pass_with_a_brief_line_passes_and_keeps_it_as_a_nit():
@@ -2556,6 +3388,18 @@ def test_a_pass_with_a_brief_line_passes_and_keeps_it_as_a_nit():
                                                      'brief': ['goal (d) names a missing file']})
     res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
     assert res['status'] == 'done' and any('goal (d)' in n for n in res.get('nits') or []), res
+
+
+def test_a_directory_entry_in_files_owned_owns_every_path_under_it():
+    # bug 20261202-122615-HausSight: 'pipeline/haussight/furnished/' was matched as an exact path, so new modules in it
+    # were refused as stray and attempt 2 crammed the code into one file
+    owned = ['pipeline/haussight/furnished/', 'tools/eval_placement.py', './tests/fixtures/furnished_synthetic/']
+    files = ['pipeline/haussight/furnished/adapters.py', 'pipeline/haussight/furnished/sub/x.py',
+             'tests/fixtures/furnished_synthetic/plan.json', 'tools/eval_placement.py']
+    assert route.outside_owned(files, owned) == []
+    assert route.outside_owned(['pipeline/haussight/furnishedX.py', 'pipeline/other.py'], owned) == \
+        ['pipeline/haussight/furnishedX.py', 'pipeline/other.py']
+    assert route.outside_owned(['a.py'], ['/']) == ['a.py']
 
 
 def test_rejection_summary_and_compact_diff_are_bounded():
@@ -2737,6 +3581,84 @@ def test_token_pause_decline_stops_the_slice_cleanly():
     assert route.PauseGate(100).check({'slice': 's', 'attempt': 1, 'tokens': 200})['decision'] == 'decline'  # no asker
 
 
+def test_a_declined_run_does_not_count_toward_opus_once():
+    # bug 20261219-083929: an owner decline at the token pause marked Opus as failed for the slice, so the
+    # next run was refused ('Opus failed this slice in an earlier run') with the other providers off.
+    d = tempfile.mkdtemp()
+    path, sonnet = os.path.join(d, 'tried.jsonl'), os.path.join(d, 's.json')
+    gate, asked, notes = _gate(100, [{'decision': 'decline', 'why': 'stop'}])
+    item = sl('edit')
+    eng, fake = engine(pause_gate=gate, tried_state=path, sonnet_state=sonnet)
+    eng.run_id = 'run-1'
+    assert eng.run_slice(item, 'scoped', test_cmd='t')['status'] == 'declined'
+    assert all(r.get('cap_stop') for r in map(json.loads, open(path).read().splitlines()) if 'declined' in r['reason'])
+    eng, fake = engine(tried_state=path, sonnet_state=sonnet, fallback_ok=lambda: False)
+    eng.run_id = 'run-2'
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res
+    assert [c[1] for c in fake.of('worker')][0] == 'claude-opus-5-5', fake.of('worker')
+
+
+def test_an_approved_cap_threshold_also_raises_the_slice_token_pause():
+    # bug 20261206-120823: approve --threshold 900000 at the cap pause, then the same run paused again
+    # after the worker call at the old 300000 slice limit
+    gate, asked, notes = _gate(300000, [{'decision': 'approve', 'threshold': 900000}, {'decision': 'decline'}])
+    caps = []
+    gate.cap_hook = caps.append
+    assert gate.ask_cap({'slice': 's1', 'attempt': 1, 'used': 160000, 'others': 150187, 'cap': 300000}) == 900000
+    assert caps == [900000] and gate.limit('s1') == 900000 and gate.limit('s2') == 300000
+    assert gate.check({'slice': 's1', 'attempt': 1, 'tokens': 309167}) is None and len(asked) == 1
+    assert gate.check({'slice': 's1', 'attempt': 1, 'tokens': 900001}) is not None and len(asked) == 2
+
+
+def test_the_run_claude_cap_asks_at_the_pause_instead_of_a_budget_stop():
+    # bug 20261202-064431: the cap equals the pause (300000), so the cap ended the run as budget_stop first
+    ask = {'claude_pause_info': {'slice': 's1', 'attempt': 2, 'phase': 'in the worker call'}}
+
+    def spent(gate):
+        eng, fake = engine(claude_cap=10 ** 6, pause_gate=gate)
+        eng.run_slice(sl('edit'), 'scoped', test_cmd='t')         # 150 tokens of Claude in the ledger
+        eng.claude_cap = 200                                       # the next 150-token call would pass it
+        return eng
+    gate, asked, notes = _gate(10 ** 6, [{'decision': 'approve'}])
+    eng = spent(gate)
+    assert eng._claude_budget('worker', {'model': 'opus'}, ask) == 10 ** 6 and len(gate.asked) == 1, gate.asked
+    info = gate.asked[0]
+    assert info['cap_stop'] and info['slice'] == 's1' and info['attempt'] == 2 and info['threshold'] == 200
+    assert info['tokens'] == 150 and 'shared Claude cap' in info['phase'] and eng.claude_cap == 150 + 10 ** 6
+    gate, asked, notes = _gate(10 ** 6, [{'decision': 'decline', 'why': 'no'}])
+    eng = spent(gate)
+    try:
+        eng._claude_budget('worker', {'model': 'opus'}, ask)
+        raise AssertionError('no BudgetStop')
+    except route.BudgetStop as stop:
+        assert stop.info['cap'] == 200 and len(gate.asked) == 1 and eng.claude_cap == 200
+    eng = spent(None)
+    try:                                                            # no pause: the cap stops as before
+        eng._claude_budget('worker', {'model': 'opus'}, ask)
+        raise AssertionError('no BudgetStop')
+    except route.BudgetStop:
+        pass
+
+
+def test_an_approved_cap_raises_the_shared_cap_for_a_parallel_run():
+    # bug 20261204-043458 (owner: keep the cap shared): an approve of one run's cap pause writes the new
+    # shared cap; a parallel run adopts it at its next check instead of pausing again on the same total
+    import tempfile
+    d = tempfile.mkdtemp()
+    shared = os.path.join(d, 'claude_runs.json')
+    gate, asked, notes = _gate(10 ** 6, [{'decision': 'approve', 'threshold': 5000}])
+    eng, fake = engine(claude_cap=10 ** 6, pause_gate=gate, claude_shared=shared)
+    eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    eng.claude_cap = 200
+    ask = {'claude_pause_info': {'slice': 's1', 'attempt': 2}}
+    assert eng._claude_budget('worker', {'model': 'opus'}, ask) is not None and eng.claude_cap == 5000
+    assert route.claude_cap_raised(shared) == 5000
+    other, _ = engine(claude_cap=200, claude_shared=shared)
+    other.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert other.claude_cap == 5000 and not other.pause_gate     # adopted with no ask and no BudgetStop
+
+
 def test_token_pause_on_the_neon_retry_carries_the_previous_attempt():
     class Costly(Fake):        # the Neon attempt is the expensive one
         def __call__(self, provider, model, effort, payload):
@@ -2753,6 +3675,1234 @@ def test_token_pause_on_the_neon_retry_carries_the_previous_attempt():
     info = gate.asked[0]
     assert info['attempt'] == 2 and info['model'] == 'neon' and info['tokens'] == 350
     assert info['previous']['defects'] == ['tests: fail'] and info['previous']['test_frame'].startswith('exit 1'), info['previous']
+
+
+def test_self_check_full_diff_and_names():
+    big = 'x' * 20000
+    eng, fake = engine(self_check=True, diff_files=lambda s: {'files': list(s['files_owned']), 'text': big})
+    fake.replies['self_check'] = json.dumps({'ok': True, 'unmet': []})
+    item = dict(sl('edit'), acceptance=['the test `test_missing_name` passes'])
+    eng.run_slice(item, 'scoped', test_cmd='t')
+    sc = [p for p in fake.payloads if p['agent'] == 'self_check'][0]
+    assert sc['cut'] is False and len(sc['diff']) == 20000, (sc['cut'], len(sc['diff']))
+    assert 'test_missing_name' in sc['names_not_in_diff'], sc['names_not_in_diff']
+    contest = {'goal': 'win the contest with `some_helper_name`', 'acceptance': ['a contest `other_helper_name`']}
+    assert route.names_not_in_diff(contest, '') == [], route.names_not_in_diff(contest, '')
+    assert route.names_not_in_diff({'goal': 'a test of `some_helper_name`'}, '') == ['some_helper_name']
+
+
+def test_self_check_drops_a_syntax_claim_the_passing_test_disproves():
+    # bug 20261207-000632: flash_lite called a diff 'syntax and logic errors' after its build passed
+    eng, fake = engine(self_check=True)
+    fake.replies['self_check'] = json.dumps({'ok': False, 'unmet': [
+        'control flow has an inner else branch before the else-if chain, resulting in syntax and logic errors']})
+    out = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    sc = [p for p in fake.payloads if p['agent'] == 'self_check'][0]
+    assert sc.get('test_passed') == 't', sc.get('test_passed')
+    assert any(p['agent'] == 'judge' for p in fake.payloads), [p['agent'] for p in fake.payloads]
+    assert 'self-check' not in ' '.join(out.get('defects') or []), out.get('defects')
+    assert route.BUILD_CLAIM_RE.search('the code does not compile') and \
+        not route.BUILD_CLAIM_RE.search('the timeout is 30 s, the contract says 60 s')
+
+
+def test_self_check_passes_a_removal_already_true_in_the_result_tree():
+    # bug 20261202-035140: 'remove every e2e=True argument' on a file that never had one was refused
+    assert route.contract_gate.removal_targets(
+        {'goal': 'Every project is E2E; remove every e2e=True argument (tests/test_ledger.py). No `LEGACY_X` '
+                 'remains. Keep foo.'}) == ['e2e=True', 'LEGACY_X']
+    greps = []
+
+    def shell(cmd):
+        if cmd.startswith('git grep -q -F'):
+            greps.append(cmd)
+            return (1, '') if 'e2e=True' in cmd else (0, '')
+        return 0, 'log'
+    item = dict(sl('edit'), goal='Port the envelope; remove every e2e=True argument and every OLD_FLAG use')
+    unmet = ['Goal: remove every e2e=True argument (tests/test_ledger.py)', 'Goal: OLD_FLAG still used in x.py']
+    for reply, left in ((unmet[:1], 0), (unmet, 1), (['Goal: remove every e2e=True and OLD_FLAG use'], 1)):
+        eng, fake = engine(self_check=True)
+        eng.shell = shell
+        fake.replies['self_check'] = json.dumps({'ok': False, 'unmet': reply})
+        eng.run_slice(item, 'scoped', test_cmd='t')
+        sc = [p for p in fake.payloads if p['agent'] == 'self_check'][0]
+        assert sc['absent_after_change'] == ['e2e=True'], sc['absent_after_change']
+        refused = [r for r in eng.refusals if r['by'] == 'self_check']
+        assert bool(refused) == bool(left), (reply, eng.refusals)
+        assert bool(fake.of('judge')) == (not left), (reply, fake.calls)
+    assert greps and all("-- " in g for g in greps), greps
+    # bug 20261202-040726: passive, 'nothing references' and negative-grep phrasings (run 20261202-040546)
+    real = dict(sl('edit'), goal='In tests/test_ledger.py: (1) every project is created as an E2E project, and every '
+                '`e2e=True` argument is removed; (4) nothing references e2e.is_enabled, policy.SERVER_READABLE_LABEL, '
+                'the state `enabled` field or the word `legacy`. Keep every test.',
+                acceptance=["! grep -nE 'legacy|e2e=|is_enabled|SERVER_READABLE_LABEL' tests/test_ledger.py"])
+    targets = route.contract_gate.removal_targets(real)
+    for t in ('e2e=True', 'e2e.is_enabled', 'policy.SERVER_READABLE_LABEL', 'legacy', 'e2e=', 'is_enabled'):
+        assert t in targets, (t, targets)
+    assert 'E2E' not in targets and 'e2e' not in targets, targets
+    eng, fake = engine(self_check=True)
+    eng.shell = lambda cmd: (1, '') if cmd.startswith('git grep -q -F') else (0, 'log')
+    fake.replies['self_check'] = json.dumps({'ok': False, 'unmet': [
+        'Port tests/test_ledger.py: only one test function was modified, leaving other test functions unported with '
+        'old patterns, Legacy references, and e2e=True arguments.']})
+    eng.run_slice(real, 'scoped', test_cmd='t')
+    assert not [r for r in eng.refusals if r['by'] == 'self_check'] and fake.of('judge'), (eng.refusals, fake.calls)
+
+
+def test_self_check_passes_every_clause_about_things_the_slice_files_never_had():
+    # bug 20261202-042645 (run 20261202-042301-86299 s4-s2): the /artifacts/file requests and the
+    # path-traversal test live in the sibling sub-slice's file; this file never had them
+    goal = ('Port tests/test_e2e_rooms.py. Replace every plaintext message, artifact and promotion post, including any '
+            'rooms.post_message call, with an envelope post: build it with make_envelope. Keep every access-control, '
+            'isolation, path-traversal and promote test, with its function name unchanged where possible. Every '
+            'request to a path starting with /artifacts/file must assert status 404.')
+    item = dict(sl('edit'), goal=goal, files_owned=['tests/test_e2e_rooms.py'])
+    q = route.contract_gate.quantified_targets(item)
+    for t in ('rooms.post_message', 'access-control', 'path-traversal', '/artifacts/file'):
+        assert t in q, (t, q)
+    assert route.contract_gate.loose_pattern('path-traversal') == 'path[-_ ]?traversal'
+    unmet = ['Every request to a path starting with /artifacts/file must assert status 404 and the path-traversal '
+             'test must be kept and adapted | where: tests/test_e2e_rooms.py']
+    greps = []
+
+    def shell(cmd, quiet=False):
+        if cmd.startswith('git grep -q'):
+            greps.append((cmd, quiet))
+            return 1, ''
+        return 0, 'log'
+    for removed, left in (('', 0), ('-def test_path_traversal():\n', 1)):
+        diff = lambda s, r=removed: {'files': ['tests/test_e2e_rooms.py'],       # noqa: E731
+                                     'text': 'diff --git a/x b/x\n--- a/x\n+++ b/x\n' + r + '+y\n'}
+        eng, fake = engine(self_check=True, diff_files=diff)
+        eng.shell = shell
+        fake.replies['self_check'] = json.dumps({'ok': False, 'unmet': unmet})
+        eng.run_slice(item, 'scoped', test_cmd='t')
+        sc = [p for p in fake.payloads if p['agent'] == 'self_check'][0]
+        refused = [r for r in eng.refusals if r['by'] == 'self_check']
+        assert bool(refused) == bool(left), (removed, eng.refusals, sc.get('not_in_slice_files'))
+        if not left:
+            assert '/artifacts/file' in sc['not_in_slice_files'], sc
+    assert any("-i -E --untracked -e 'path[-_ ]?traversal'" in c for c, _ in greps), greps
+    assert all(quiet for c, quiet in greps), greps        # probes write no test-N.log
+
+
+def test_self_check_fail_notifies_and_records():
+    seen = []
+    eng, fake = engine(self_check=True, on_attempt=seen.append)
+    fake.replies['self_check'] = json.dumps({'ok': False, 'unmet': ['x']})
+    eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert any(r['by'] == 'self_check' for r in eng.refusals), eng.refusals
+    assert seen and seen[0]['self_check'] == 'fail', seen
+    assert not fake.of('judge'), fake.calls
+
+
+def test_no_edit_stop_is_no_change():
+    fake, seen, workers, judges = Fake(), [], [], []
+
+    def client(provider, model, effort, payload):
+        if payload['agent'] == 'worker':
+            workers.append(payload)
+            if len(workers) == 1:
+                raise route.ProviderError('no_edit', 'no edit after 12 turns', info={'turns': 12, 'limit': 12})
+        if payload['agent'] == 'judge':
+            judges.append(payload)
+        return fake(provider, model, effort, payload)
+
+    def on_attempt(rec):
+        seen.append(dict(rec, worker_calls=len(workers), judge_calls=len(judges)))
+    eng, _ = engine(client, on_attempt=on_attempt)
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    first = seen[0]
+    assert first['attempt'] == 1 and first['defects'] == '; '.join([route.NO_CHANGE]), first
+    assert first['worker_calls'] == 1 and first['judge_calls'] == 0, first     # no retry, no judge
+    assert workers[1]['previous']['defects'] == [route.NO_CHANGE], workers[1].get('previous')
+    assert any('no edit' in n for n in res.get('notes', [])), res
+
+
+def test_first_no_edit_stop_of_opus_is_one_retry_on_opus_not_opus_once():
+    # bug 20261202-042645: Opus read the API a 636-line port needs for 15 turns, was stopped by the
+    # no-edit limit and charged opus_once; the first stop retries Opus once with no no-edit limit
+    for stops in (1, 2):
+        fake, workers = Fake(), []
+
+        def client(provider, model, effort, payload, stops=stops):
+            if payload['agent'] == 'worker':
+                workers.append((model, payload))
+                if len(workers) <= stops and 'opus' in model:
+                    raise route.ProviderError('no_edit', 'no edit after 15 turns', info={'turns': 15, 'limit': 15})
+            return fake(provider, model, effort, payload)
+        eng, _ = engine(client)
+        res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+        if 'opus' not in workers[0][0]:
+            raise AssertionError('the edit row starts on %s, not Opus' % workers[0][0])
+        assert 'opus' in workers[1][0] and workers[1][1].get('no_edit_off'), [w[0] for w in workers]
+        assert workers[1][1]['previous']['no_edit_retry']['note'] == route.NO_EDIT_RETRY
+        assert not workers[0][1].get('no_edit_off')
+        if stops == 1:
+            assert res['status'] != 'needs_fallback_approval', res
+        else:     # a second stop is a failure: Opus never writes again
+            assert all('opus' not in m for m, _ in workers[2:]), [w[0] for w in workers]
+            assert res['status'] == 'needs_fallback_approval' or len(workers) > 2, res
+
+
+def test_a_forgiven_no_edit_stop_is_not_charged_to_the_slice_share():
+    # bug 20261202-070751: s4-s1's no-edit stop took 79k of its 149k share and the same-model retry got a
+    # budget_stop. The stopped attempt is charged to the run cap only; the retry runs.
+    fake, workers = Fake(), []
+
+    def client(provider, model, effort, payload):
+        if payload['agent'] == 'worker':
+            workers.append((model, payload))
+            if len(workers) == 1:
+                err = route.ProviderError('no_edit', 'no edit after 15 turns', info={'turns': 15, 'limit': 15})
+                err.tokens_in = 80000
+                raise err
+        return fake(provider, model, effort, payload)
+    eng, _ = engine(client, claude_cap=300000)
+    eng.slices_left = 2
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert len(workers) >= 2 and workers[1][1].get('no_edit_off'), (res, [w[0] for w in workers])
+    assert res['status'] != 'budget_stop', res
+    assert eng._slice_forgiven == 80000, eng._slice_forgiven
+
+
+def test_nonblocking_negative_test_defect():
+    # bug 20261202-070751: rejection tests post a bad envelope on purpose
+    nb = route.nonblocking_defect
+    text = ('The message rejection test posts a hard-coded string as its envelope, and the promotion rejection test '
+            'still posts without an envelope. The contract requires both requests to use an envelope built by '
+            'make_envelope.')
+    assert nb({'defect': text, 'where': 'tests/test_e2e_rooms.py:35'}) == 'negative test'
+    for real in ('The rejection test does not assert the 400 status',
+                 'The rejection test is missing its 400 assertion on the response body',
+                 'test_login posts without a token; the contract requires a signed token',
+                 'The negative test is missing'):
+        assert nb({'defect': real, 'where': 'x.py:1'}) is None, real
+
+
+def test_first_turn_cap_stop_with_a_diff_is_one_retry_on_opus_not_judged():
+    # bug 20261202-063816: Opus hit the 25-turn cap mid-port; the half diff was judged, failed and
+    # charged to opus_once. The first turn-cap stop with a diff retries the same model; no test or judge on it.
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, 'tried.jsonl')
+    fake, workers = Fake(), []
+
+    def client(provider, model, effort, payload):
+        if payload['agent'] == 'worker':
+            workers.append((model, payload))
+            if len(workers) == 1:
+                return {'text': route.TURN_CAP_TEXT + ' partial', 'tokens_in': 100, 'tokens_out': 50}
+        return fake(provider, model, effort, payload)
+    eng, _ = engine(client, tried_state=path, sonnet_state=os.path.join(d, 's.json'))
+    eng.run_id = 'run-1'
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    if 'opus' not in workers[0][0]:
+        raise AssertionError('the edit row starts on %s, not Opus' % workers[0][0])
+    assert 'opus' in workers[1][0] and workers[1][1].get('no_edit_off'), [w[0] for w in workers]
+    assert workers[1][1]['previous']['no_edit_retry']['note'] == route.TURN_CAP_RETRY
+    assert len(fake.of('judge')) == 1, fake.of('judge')     # only the finished attempt is judged
+    assert res['status'] == 'done', res
+    rows = route.tried_load(path, sl('edit'))
+    assert any(r.get('cap_stop') for r in rows), rows
+
+
+def test_turn_cap_retry_names_owned_files_never_written_and_a_missing_test_file_is_the_models_fault():
+    # bug 20261205-034943-HausSight: Opus hit the turn cap with photos.py done and the new test file unwritten; the
+    # continuation never wrote it, the test exited 4 (file not found) and the fault model said brief_defect
+    d = tempfile.mkdtemp()
+    item = sl('edit', files=('photos.py', 'tests/test_photos.py'))
+    fake, workers = Fake(), []
+
+    def client(provider, model, effort, payload):
+        if payload['agent'] == 'worker':
+            workers.append((model, payload))
+            if len(workers) == 1:
+                return {'text': route.TURN_CAP_TEXT + ' partial', 'tokens_in': 100, 'tokens_out': 50}
+        return fake(provider, model, effort, payload)
+    eng, _ = engine(client, tried_state=os.path.join(d, 't.jsonl'), sonnet_state=os.path.join(d, 's.json'),
+                    diff_files=lambda s: {'files': ['photos.py'], 'text': 'diff'})
+    eng.run_id = 'run-1'
+    eng.shell = lambda cmd, **kw: ((1, '') if cmd.startswith('test -e') else
+                                   (4, 'ERROR: file or directory not found: tests/test_photos.py'))
+    fake.replies['triage'] = json.dumps({'status': 'fail', 'frame': 'file or directory not found: tests/test_photos.py'})
+    fake.replies['fault'] = json.dumps({'fault': 'brief', 'why': 'test file missing',
+                                        'evidence': 'file or directory not found: tests/test_photos.py'})
+    res = eng.run_slice(item, 'scoped', test_cmd='pytest tests/test_photos.py')
+    note = workers[1][1]['previous']['no_edit_retry']['note']
+    assert note == route.TURN_CAP_RETRY + route.TURN_CAP_UNWRITTEN % 'tests/test_photos.py', note
+    assert res['status'] != 'brief_defect', res
+    assert 'brief_defect' not in [r['kind'] for r in eng.refusals], eng.refusals
+    assert not fake.of('fault'), 'an unwritten owned file needs no fault model call'
+    kind, why = eng.fault(item, ['tests: fail'], {'files': ['photos.py'], 'text': 'diff'}, 'tests/test_photos.py')
+    assert kind == 'model' and 'tests/test_photos.py' in why, (kind, why)
+    eng.shell = lambda cmd, **kw: (0, '')       # the file exists (written before this slice): not the gap
+    assert eng.unwritten_owned(item, {'files': ['photos.py']}, 'test_photos.py') == []
+
+
+def test_a_forgiven_cap_stop_row_does_not_count_toward_opus_once():
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, 'tried.jsonl')
+    item = sl('edit')
+    route.tried_record(path, item, {'run': 'run-1', 'attempt': 1, 'writer': 'opus', 'reason': 'turn cap stop',
+                                    'cap_stop': True})
+    eng, fake = engine(tried_state=path, sonnet_state=os.path.join(d, 's.json'), fallback_ok=lambda: False)
+    eng.run_id = 'run-2'
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res
+    assert [c[1] for c in fake.of('worker')][0] == 'claude-opus-5-5', fake.of('worker')
+
+
+def test_an_env_test_failure_does_not_count_toward_opus_once():
+    # bug 20261204-063853: a corrupt PCH (test_env) failed Opus; the rerun after the owner fixed the
+    # environment was held 'opus_once' for a Fallback to Neon. An env failure is not the writer's failure.
+    d = tempfile.mkdtemp()
+    path, sonnet = os.path.join(d, 'tried.jsonl'), os.path.join(d, 's.json')
+    item = sl('edit')
+    frame_line = r'C:\hsbuild\src\tests\EngineTests.cu:239: CHECK failed: last.tier1StepsCommitted >= 2ULL'
+    eng, fake = engine(tried_state=path, sonnet_state=sonnet, fallback_ok=lambda: False, shell_code=1)
+    eng.run_id = 'run-1'
+    eng.shell = lambda cmd, **kw: (1, frame_line)
+    fake.replies['triage'] = json.dumps({'status': 'fail', 'frame': frame_line})
+    fake.replies['fault'] = json.dumps({'fault': 'brief', 'why': 'breaks EngineTests', 'evidence': frame_line})
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert 'test_env' in [r['kind'] for r in eng.refusals], eng.refusals
+    assert [c[1] for c in fake.of('worker')] == ['claude-opus-5-5'], fake.of('worker')
+    rows = [json.loads(l) for l in open(path) if l.strip()]
+    assert rows and all(r.get('env_fail') for r in rows if r.get('writer') == 'opus'), rows
+    eng, fake = engine(tried_state=path, sonnet_state=sonnet, fallback_ok=lambda: False)
+    eng.run_id = 'run-2'
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res
+    assert [c[1] for c in fake.of('worker')][0] == 'claude-opus-5-5', fake.of('worker')
+
+
+def test_a_build_lock_error_in_the_log_is_env_even_when_the_fault_model_blames_the_model():
+    # bug 20261204-204547: two runs shared C:/hsbuild/cond_s30; CMake generate failed with ninja
+    # 'failed recompaction: Permission denied' (winbuild exit 92). The fault model said 'model', the env check ran
+    # only on a 'brief' answer, so it was test_fail against Opus with opus_once set and the fallback held.
+    d = tempfile.mkdtemp()
+    path, sonnet = os.path.join(d, 'tried.jsonl'), os.path.join(d, 's.json')
+    item = sl('edit')
+    log = ('-- Generating done (0.4s)\nCMake Error:\n  Running\n   ninja.exe -C C:/hsbuild/cond_s30/build -t restat\n'
+           '  failed with:\n   ninja: error: failed recompaction: Permission denied\nCMake Generate step failed.')
+    eng, fake = engine(tried_state=path, sonnet_state=sonnet, fallback_ok=lambda: False, shell_code=1)
+    eng.run_id = 'run-1'
+    eng.shell = lambda cmd, **kw: (92, log)
+    fake.replies['triage'] = json.dumps({'status': 'fail', 'frame': 'CMake Generate step failed.'})
+    fake.replies['fault'] = json.dumps({'fault': 'model', 'why': 'the worker broke the build'})
+    eng.run_slice(item, 'scoped', test_cmd='t')
+    kinds = [r['kind'] for r in eng.refusals]
+    assert 'test_env' in kinds, eng.refusals
+    assert not fake.of('fault'), 'a host error needs no fault model call'
+    assert [c[1] for c in fake.of('worker')] == ['claude-opus-5-5'], fake.of('worker')
+    rows = [json.loads(l) for l in open(path) if l.strip()]
+    assert rows and all(r.get('env_fail') for r in rows if r.get('writer') == 'opus'), rows
+    for line in ('ninja: error: failed recompaction: Permission denied', 'ninja: error: opening build log: Access is denied',
+                 'The process cannot access the file because it is being used by another process', 'Text file busy'):
+        assert route._ENV_FAULT.search(line), line
+    assert not route._ENV_FAULT.search('src/a.cpp:3: error: Permission denied is not a type'), 'plain text is not a lock'
+
+
+def test_a_legacy_env_row_without_the_flag_is_read_from_the_runs_refusals():
+    # bug 20261204-065158: the Opus row written before 1.0.324 has no env_fail flag; its run's
+    # refusals.jsonl says test_env for that slice and attempt, so opus_once must still skip it
+    d = tempfile.mkdtemp()
+    path, sonnet = os.path.join(d, 'tried.jsonl'), os.path.join(d, 's.json')
+    item = sl('edit')
+    row = {'run': 'run-old', 'attempt': 1, 'slice': item['id'], 'writer': 'opus', 'judge': 'test',
+           'reason': 'tests fail: exit 93'}
+    route.tried_record(path, item, row)
+    eng, fake = engine(tried_state=path, sonnet_state=sonnet, fallback_ok=lambda: False)
+    eng.run_id = 'run-a'
+    held = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert held['status'] == 'needs_fallback_approval', held      # no refusal record: a real Opus failure
+    os.makedirs(os.path.join(d, 'runs', 'run-old'))
+    with open(os.path.join(d, 'runs', 'run-old', 'refusals.jsonl'), 'w') as fh:
+        fh.write(json.dumps({'kind': 'test_fail', 'slice': item['id'], 'attempt': 1}) + '\n')
+        fh.write(json.dumps({'kind': 'test_env', 'slice': item['id'], 'attempt': 1}) + '\n')
+    eng, fake = engine(tried_state=path, sonnet_state=sonnet, fallback_ok=lambda: False)
+    eng.run_id = 'run-b'
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res
+    assert [c[1] for c in fake.of('worker')][0] == 'claude-opus-5-5', fake.of('worker')
+
+
+def test_a_stray_refusal_in_the_installed_harness_does_not_count_toward_opus_once():
+    # 20261207-161023: 1.0.359 linked .claude/harness/__pycache__ and backup as symlinks, the stray
+    # check refused Opus for them, and the rerun on 1.0.360 was held 'opus_once' for a Fallback to Neon
+    assert route.harness_stray(['.claude/harness/__pycache__', ' .claude/harness/backup'])
+    assert not route.harness_stray(['.claude/harness/backup', 'src/x.py']) and not route.harness_stray([])
+    assert not route.harness_stray(['.claude/harnessX/a'])
+    for reason, held in (('wrote outside files_owned: src/other.cpp', True),
+                         ('wrote outside files_owned: .claude/harness/__pycache__, .claude/harness/backup', False)):
+        d = tempfile.mkdtemp()
+        path, sonnet = os.path.join(d, 'tried.jsonl'), os.path.join(d, 's.json')
+        item = sl('edit')
+        route.tried_record(path, item, {'run': 'run-old', 'attempt': 1, 'slice': item['id'], 'writer': 'opus',
+                                        'judge': None, 'reason': reason})
+        eng, fake = engine(tried_state=path, sonnet_state=sonnet, fallback_ok=lambda: False)
+        eng.run_id = 'run-new'
+        res = eng.run_slice(item, 'scoped', test_cmd='t')
+        assert (res['status'] == 'needs_fallback_approval') == held, (reason, res)
+        if not held:
+            assert [c[1] for c in fake.of('worker')][0] == 'claude-opus-5-5', fake.of('worker')
+
+
+def test_a_slice_with_siblings_left_gets_only_its_share_of_the_claude_cap():
+    # bug 20261202-063816: s4-s1's two Opus attempts took 239k of 300k; s4-s2 got 0 attempts
+    eng, _ = engine(claude_cap=300000)
+    eng.ledger.calls[:] = [{'agent': 'worker', 'provider': 'anthropic', 'model': 'opus', 'tokens': 120000}]
+    eng._slice_calls0 = 0
+    eng.slices_left = 1     # alone: 120k + 120k fits the run cap
+    assert eng._claude_budget('worker', {'model': 'opus'}) == 180000
+    eng.slices_left = 2     # a sibling still to run: share 150k, so no second 120k attempt
+    try:
+        eng._claude_budget('worker', {'model': 'opus'})
+        raise AssertionError('no share stop')
+    except route.BudgetStop as stop:
+        assert stop.info['share'] == 150000 and stop.info['slices_left'] == 2, stop.info
+        assert 'share 150000' in str(stop)
+    eng._slice_calls0 = 1   # the sibling's first call always runs
+    assert eng._claude_budget('worker', {'model': 'opus'}) == 180000
+
+
+def test_in_call_cap_stop_keeps_partial_diff():
+    files = ['a.py', 'b.py']
+    diff = lambda s: {'files': list(files), 'text': 'diff --git a/a.py b/a.py\n+x\n'}   # noqa: E731
+    for in_call in (True, False):
+        fake = Fake()
+
+        def client(provider, model, effort, payload):
+            if payload['agent'] == 'worker':
+                info = {'agent': 'worker', 'model': model, 'used': 55000, 'next': 0, 'cap': 300000}
+                if in_call:
+                    info['in_call'] = True
+                raise route.BudgetStop(info)
+            return fake(provider, model, effort, payload)
+        eng, _ = engine(client, diff_files=diff, claude_cap=300000)
+        out = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+        assert out['status'] == 'budget_stop', out
+        if in_call:
+            assert out['budget']['partial_diff']['files'] == files, out['budget']
+        else:
+            assert 'partial_diff' not in out['budget'], out['budget']
+
+
+def test_validate_plan_rejects_more_than_five_tests():
+    six = dict(sl(sid='s1'),
+               goal='Add test_one, test_two, test_three and test_four',
+               acceptance=['test_five passes', 'test_six passes'])
+    errs = route.validate_plan({'slices': [six]})
+    want = 'slice s1: ' + route.contract_gate.too_many_tests(six)
+    assert want in errs, errs
+    five = dict(sl(sid='s1'),
+                goal='Update tests/test_route.py with test_one, test_two, test_three',
+                acceptance=['test_four passes', 'test_five passes'])
+    assert route.validate_plan({'slices': [five]}) == []
+
+
+def test_unittest_module_in_contract_is_met_by_an_existing_file():
+    # bug 20261215-050056: 'python3 -m unittest -q test_cache' named a module; git grep 'def test_cache'
+    # never matched, so every attempt was refused as missing_test
+    item = dict(sl('edit', files=['cloth/cache.py', 'cloth/test_cache.py']), goal='Dedupe the cache',
+                acceptance=['cd cloth && python3 -m unittest -q test_cache && cd -'])
+    cmds = []
+    eng, fake = engine(self_check=True,
+                       diff_files=lambda s: {'files': ['cloth/cache.py'], 'text': '+++ b/cloth/cache.py\n+x = 1\n'})
+    fake.replies['self_check'] = json.dumps({'ok': True, 'unmet': []})
+
+    def shell(cmd):
+        cmds.append(cmd)
+        if 'git grep' in cmd:
+            return (1, '')
+        if 'git ls-files' in cmd:
+            return (0, 'cloth/test_cache.py\n')
+        return (0, 'ok')
+    eng.shell = shell
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert not [r for r in eng.refusals if r['kind'] == 'missing_test'], eng.refusals
+    assert any("git ls-files -- 'test_cache.*' '*/test_cache.*'" in c for c in cmds), cmds
+    assert fake.of('judge'), (res, fake.calls)
+
+
+def test_missing_contract_test_refuses_before_self_check_and_judge():
+    item = dict(sl('edit', files=['a.py', 'tests/test_a.py']),
+                goal='Add widget and test_new_widget',
+                acceptance=['test_new_widget passes as asked'])
+    seen, cmds = [], []
+    eng, fake = engine(self_check=True, on_attempt=seen.append,
+                       diff_files=lambda s: {'files': ['a.py'], 'text': '+++ b/a.py\n+x = 1\n'})
+    eng.shell = lambda cmd: (cmds.append(cmd), (1, '') if 'git grep' in cmd else (0, 'ok'))[1]
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] == 'failed' and res['attempts'] == 3, res
+    assert fake.of('self_check') == [] and fake.of('judge') == [], fake.calls
+    assert any('git grep -q -E' in c and 'test_new_widget' in c for c in cmds), cmds
+    assert seen[0]['verdict'] == 'missing_test' and 'missing test: test_new_widget' in seen[0]['defects'], seen[0]
+    ref = [r for r in eng.refusals if r['kind'] == 'missing_test'][0]
+    assert ref['by'] == 'gate' and ref['defect'] == 'contract-named test test_new_widget is not in the diff', ref
+    assert ref['where'] == 'tests/test_a.py: test_new_widget' and ref['to_pass'], ref
+    assert 'define the test function test_new_widget' in ref['to_pass'], ref
+    workers = [p for p in fake.payloads if p['agent'] == 'worker']
+    assert workers[1]['previous']['defects'] == ['missing test: test_new_widget'], workers[1]
+    assert [c[1] for c in fake.of('worker')][:2] == [OPUS, 'gemini-4-neon'], fake.of('worker')
+    # Added diff line defining the test lets self_check and judge run
+    eng2, fake2 = engine(self_check=True,
+                         diff_files=lambda s: {'files': ['tests/test_a.py'],
+                                               'text': '+++ b/tests/test_a.py\n+def test_new_widget():\n+    pass\n'})
+    fake2.replies['self_check'] = json.dumps({'ok': True, 'unmet': []})
+    eng2.shell = lambda cmd: (1, '') if 'git grep' in cmd else (0, 'ok')
+    res2 = eng2.run_slice(item, 'scoped', test_cmd='t')
+    assert res2['status'] == 'done' and len(fake2.of('self_check')) == 1 and len(fake2.of('judge')) == 1, (res2, fake2.calls)
+    # Existing worktree definition via git grep also passes the gate
+    eng3, fake3 = engine(diff_files=lambda s: {'files': ['a.py'], 'text': '+++ b/a.py\n+x = 2\n'})
+    eng3.shell = lambda cmd: (0, '')
+    res3 = eng3.run_slice(item, 'scoped', test_cmd='t')
+    assert res3['status'] == 'done' and len(fake3.of('judge')) == 1, (res3, fake3.calls)
+
+
+def test_judge_gets_the_plan_invariants_and_non_goals_and_a_defect_may_quote_them():
+    item = dict(sl('edit'), goal='Add widget foo to a.py', acceptance=['widget foo returns 42'])
+    eng, fake = engine()
+    fake.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [
+        {'defect': 'checks order broken', 'where': 'a.py:3', 'to_pass': 'check auth first',
+         'quote': 'submit checks auth before quota'},
+        {'defect': 'invented', 'where': 'a.py:1', 'to_pass': 'x', 'quote': 'nowhere in any input'},
+    ]})
+    verdict, defects, _ = eng.judge(A, item, 'scoped', 'diff', 'exit 0',
+                                    invariants=['submit checks auth before quota'], non_goals=['no new endpoint'])
+    sent = fake.payloads[-1]
+    assert sent['invariants'] == ['submit checks auth before quota'], sent
+    assert sent['non_goals'] == ['no new endpoint'], sent
+    assert verdict == 'fail' and defects == ['a.py:3: checks order broken (to pass: check auth first)'], defects
+    assert any('nowhere' not in n and 'invented' in n for n in eng.last_nits), eng.last_nits
+    eng2, fake2 = engine()
+    fake2.replies['judge'] = json.dumps({'verdict': 'pass', 'defects': []})
+    eng2.judge(A, item, 'scoped', 'diff', 'exit 0')
+    assert 'invariants' not in fake2.payloads[-1] and 'non_goals' not in fake2.payloads[-1], fake2.payloads[-1]
+
+
+def test_judge_defect_without_contract_quote_is_judge_wrong():
+    item = dict(sl('edit'), goal='Add widget foo to a.py', acceptance=['widget foo returns 42'])
+    parsed = route.judge_defects({'defects': [{'defect': 'd', 'where': 'a.py:1', 'to_pass': 'fix'}]})
+    assert parsed is not None and parsed[1][0]['quote'] == '', parsed
+    eng, fake = engine()
+    fake.replies['judge'] = json.dumps({'verdict': 'fail', 'defects': [
+        {'defect': 'missing bar', 'where': 'a.py:1', 'to_pass': 'add bar',
+         'quote': 'invented requirement not in contract'},
+        {'defect': 'wrong return', 'where': 'a.py:2', 'to_pass': 'return 42',
+         'quote': 'widget foo returns 42'},
+    ]})
+    verdict, defects, _ = eng.judge(A, item, 'scoped', 'diff', 'exit 0')
+    assert verdict == 'fail', (verdict, defects)
+    assert defects == ['a.py:2: wrong return (to pass: return 42)'], defects
+    assert 'judge wrong (quote not in contract): a.py:1: missing bar (to pass: add bar)' in eng.last_nits, eng.last_nits
+    assert len(eng.last_defect_recs) == 1 and eng.last_defect_recs[0]['quote'] == 'widget foo returns 42'
+
+
+def test_all_defects_judge_wrong_is_unverified_not_fail():
+    item = dict(sl('edit'), goal='Add widget foo to a.py', acceptance=['widget foo returns 42'])
+    bad_reply = json.dumps({'verdict': 'fail', 'defects': [
+        {'defect': 'missing bar', 'where': 'a.py:1', 'to_pass': 'add bar', 'quote': ''},
+    ]})
+    eng, fake = engine(fallback_ok=lambda: False)
+    fake.replies['judge'] = bad_reply
+    res = eng.run_slice(item, 'scoped', test_cmd='t')
+    assert res['status'] == 'done' and res['review'] == 'unverified' and res['attempts'] == 1, res
+    assert len(fake.of('judge')) == 1 and eng.refusals == [], (fake.calls, eng.refusals)
+    assert res['defects'] == ['judge wrong: a.py:1: missing bar (to pass: add bar)'], res
+    assert 'judge wrong (quote not in contract): a.py:1: missing bar (to pass: add bar)' in res['nits'], res
+    # Without a test command: kept for the owner as needs_test_or_judge, never retried or failed
+    eng2, fake2 = engine(fallback_ok=lambda: False)
+    fake2.replies['judge'] = bad_reply
+    res2 = eng2.run_slice(item, 'scoped')
+    assert res2['status'] != 'done' and res2['action'] == 'needs_test_or_judge', res2
+    assert res2['review'] == 'unverified' and res2['attempts'] == 1, res2
+    assert res2['defects'] == ['judge wrong: a.py:1: missing bar (to pass: add bar)'], res2
+
+
+def test_refactor_row_follows_week_balance_and_neon_pause():
+    with patch.dict(route.WORKER_TABLE, dict(route.WORKER_TABLE), clear=True):
+        # balance=None keeps every row's attempt models unchanged
+        for row_name, expected in (
+            ('edit', ['opus', 'neon', 'sol']),
+            ('refactor', ['neon', 'sol', 'fable']),
+            ('ui', ['neon', 'sol', 'opus']),
+            ('debug', ['neon', 'sol', 'opus']),
+            ('research', ['neon', 'sol', 'fable']),
+        ):
+            eng0, fake0 = engine()
+            fake0.judge = 'fail'
+            res0 = eng0.run_slice(sl(row_name), 'hard' if row_name == 'refactor' else 'scoped', test_cmd='t')
+            assert res0['models'] == expected, (row_name, res0['models'])
+
+        # Sol lower than Neon on refactor row: Sol first, called once per slice, base row kept
+        calls = []
+        def sol_first():
+            calls.append(1)
+            return {'first': 'sol', 'neon_paused': False}
+        eng, fake = engine(balance=sol_first)
+        fake.judge = 'fail'
+        res = eng.run_slice(sl('refactor'), 'hard', test_cmd='t')
+        assert len(calls) == 1, calls
+        assert res['models'] == ['sol', 'neon', 'fable'] and res['routed_row'] == 'refactor', res
+        subs = [s for s in eng.ledger.subs if s.get('reason') == 'week_balance']
+        assert len(subs) == 1 and subs[0]['note'] == 'table choice, no Fallback prompt', eng.ledger.subs
+
+        # Picks row check keeps the base row 'refactor'
+        raw_pick = {'v': 1, 'at': 10, 'typed': '', 'row': 'refactor',
+                    'steps': {'worker': {'1': {'model': 'neon', 'effort': 'medium'}}}}
+        norm_pick, errs, _ = route.pick_check(raw_pick, now=20)
+        assert errs == [] and norm_pick is not None, errs
+        eng_p, _ = engine(balance=lambda: {'first': 'sol', 'neon_paused': False}, picks=norm_pick)
+        eng_p.run_slice(sl('refactor'), 'hard', test_cmd='t')
+        assert not any(d.get('reason') == 'row_mismatch' for d in eng_p.pick_log['dropped']), eng_p.pick_log
+
+        # Non-refactor row ignores week_balance; OpenAI off or down keeps Neon first
+        eng_ui, _ = engine(balance=lambda: {'first': 'sol', 'neon_paused': False})
+        res_ui = eng_ui.run_slice(sl('ui'), 'scoped', test_cmd='t')
+        assert res_ui['models'] == ['neon'] and not [s for s in eng_ui.ledger.subs if s.get('reason') == 'week_balance']
+        eng_off, _ = engine(off=('openai',), balance=lambda: {'first': 'sol', 'neon_paused': False})
+        res_off = eng_off.run_slice(sl('refactor'), 'hard', test_cmd='t')
+        assert res_off['models'] == ['neon'] and not [s for s in eng_off.ledger.subs if s.get('reason') == 'week_balance']
+        eng_down, _ = engine(balance=lambda: {'first': 'sol', 'neon_paused': False})
+        exhaust(eng_down, O)
+        res_down = eng_down.run_slice(sl('refactor'), 'hard', test_cmd='t')
+        assert res_down['models'] == ['neon'] and not [s for s in eng_down.ledger.subs if s.get('reason') == 'week_balance']
+
+        # neon_paused drops Neon on every row that has it, pads with Sol, logs gemini_week_pause
+        eng_np, fake_np = engine(balance=lambda: {'first': 'neon', 'neon_paused': True})
+        fake_np.judge = 'fail'
+        res_np = eng_np.run_slice(sl('refactor'), 'hard', test_cmd='t')
+        assert res_np['models'] == ['sol', 'fable', 'sol'] and res_np['routed_row'] == 'refactor', res_np
+        np_subs = [s for s in eng_np.ledger.subs if s.get('reason') == 'gemini_week_pause']
+        assert len(np_subs) == 1 and np_subs[0]['note'] == 'table choice, no Fallback prompt', eng_np.ledger.subs
+        keys_after_one = set(route.WORKER_TABLE)
+        eng_np2, _ = engine(fallback_ok=lambda: False, balance=lambda: {'first': 'neon', 'neon_paused': True})
+        res_np2 = eng_np2.run_slice(sl('refactor'), 'hard', test_cmd='t')
+        assert res_np2['status'] == 'done' and res_np2['models'] == ['sol'], res_np2
+        assert set(route.WORKER_TABLE) == keys_after_one
+        # Any row with neon_paused drops Neon (ui -> sol, opus, sol; edit -> opus, sol, sol)
+        eng_ui_np, fake_ui_np = engine(balance=lambda: {'first': 'neon', 'neon_paused': True})
+        fake_ui_np.judge = 'fail'
+        res_ui_np = eng_ui_np.run_slice(sl('ui'), 'scoped', test_cmd='t')
+        assert res_ui_np['models'] == ['sol', 'opus', 'sol'] and res_ui_np['routed_row'] == 'ui', res_ui_np
+        eng_ed_np, fake_ed_np = engine(balance=lambda: {'first': 'neon', 'neon_paused': True})
+        fake_ed_np.judge = 'fail'
+        res_ed_np = eng_ed_np.run_slice(sl('edit'), 'scoped', test_cmd='t')
+        assert res_ed_np['models'] == ['opus', 'sol', 'sol'] and res_ed_np['routed_row'] == 'edit', res_ed_np
+
+
+# ---- PAID quota marks are probed again after PROBE_AFTER seconds ----
+
+def _marked_openai():
+    clock = [1_800_000_000.0]
+    health = route.Health(now=lambda: clock[0])
+    t0 = clock[0]
+    health.mark('openai', until=t0 + 10 * 3600)
+    return health, clock, t0
+
+
+def test_paid_mark_not_probed_before_probe_after():
+    health, clock, t0 = _marked_openai()
+    clock[0] = t0 + 1799
+    assert health.up('openai') is False
+    assert 'openai' in health.exhausted, health.exhausted
+
+
+def test_paid_mark_probed_at_probe_after():
+    health, clock, t0 = _marked_openai()
+    assert route.PROBE_AFTER == 1800
+    clock[0] = t0 + 1800
+    assert health.up('openai') is True
+    assert 'openai' not in health.exhausted and 'openai' not in health.exhausted_at, health.to_dict()
+    assert health.cleared['openai'] == t0 + 1800, health.cleared
+
+
+def test_remark_after_probe_blocks_again():
+    health, clock, t0 = _marked_openai()
+    clock[0] = t0 + 1800
+    assert health.up('openai') is True
+    health.mark('openai', until=t0 + 10 * 3600)
+    clock[0] = t0 + 1800 + 1799
+    assert health.up('openai') is False
+    clock[0] = t0 + 1800 + 1800
+    assert health.up('openai') is True
+
+
+def test_gemini_free_mark_not_probed_early():
+    clock = [1_800_000_000.0]
+    health = route.Health(now=lambda: clock[0])
+    t0 = clock[0]
+    health.mark('gemini_free', until=t0 + 10 * 3600)
+    clock[0] = t0 + 1800
+    assert health.up('gemini_free') is False
+    clock[0] = t0 + 2 * 3600
+    assert health.up('gemini_free') is False
+
+
+def test_health_dict_roundtrip_exhausted_at_cleared():
+    health, clock, t0 = _marked_openai()
+    health.mark('anthropic', until=t0 + 3600)
+    clock[0] = t0 + 3600
+    assert health.up('anthropic') is True
+    data = json.loads(json.dumps(health.to_dict()))
+    again = route.Health.from_dict(data, now=health.now)
+    assert again.exhausted_at == {'openai': t0}, again.exhausted_at
+    assert again.cleared == {'anthropic': t0 + 3600}, again.cleared
+    old = route.Health.from_dict({'exhausted': {'openai': t0 + 3600}})
+    assert old.exhausted_at == {} and old.cleared == {}
+
+
+def test_worker_table_pick_fable_is_not_capped_but_fallback_fable_is():
+    # owner choice A, worker only: the worker's table pick of Fable runs over the Fable share cap;
+    # a Fable reached as a fallback (the table pick is Opus or Sonnet) still gets fable_cap
+    eng, fake = engine(fallback_ok=lambda: False)
+    eng.health.add_tokens(A, 'fable', 1000)
+    assert eng.health.fable_share('worker') > route.FABLE_CAP and not eng.health.fable_ok('worker')
+    fable = route.E('fable', 'medium')
+    assert eng._blocked(fable, 0, None, 'worker', table_pick=True) is None
+    assert eng._blocked(fable, 0, None, 'worker') == 'fable_cap'
+    assert eng._blocked(fable, 0, None, 'planner', table_pick=True) == 'fable_cap'
+    res = eng.run_slice(sl('long_job'), 'frontier', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res.get('fallback')
+    assert fake.of('worker') and fake.of('worker')[0] == (A, 'claude-fable-5-2', 'medium'), fake.calls
+    for pick in ('opus', 'sonnet'):
+        eng, fake = engine(fallback_ok=lambda: False)
+        eng.health.add_tokens(A, 'fable', 1000)
+        eng.health.set_model(pick, False)
+        try:
+            eng.call('worker', [route.E(pick, 'high'), fable, route.E('sol', 'high')], {})
+            raise AssertionError('expected FallbackHeld')
+        except route.FallbackHeld as held:
+            assert held.info['from'] == 'fable' and held.info['to'] == 'sol', held.info
+            assert held.info['reason'] == 'fable_cap' and held.info['cap'] is True, held.info
+        assert fake.of('worker') == [], fake.calls
+
+
+def test_planner_fable_tokens_do_not_cap_the_worker():
+    # bug 20261210-151901: the run's own Fable planner (18.5% of tokens) held a Fable worker on fable_cap
+    # before any attempt
+    paused = lambda: {'first': 'neon', 'neon_paused': True}   # noqa: E731
+    eng, fake = engine(fallback_ok=lambda: False, off=('openai',), balance=paused)
+    eng.health.add_tokens(A, 'fable', 5328, 'planner')
+    eng.health.add_tokens(G, 'flash_lite', 23500, 'brief_check')
+    assert not eng.health.fable_ok() and eng.health.fable_ok('worker') and eng.health.fable_ok('planner') is False
+    res = eng.run_slice(sl('long_job'), 'frontier', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res.get('fallback')
+    assert fake.of('worker') and fake.of('worker')[0][1] == 'claude-fable-5-2', fake.calls
+    # owner choice A, worker only: other Fable tokens still count, but the table-pick Fable worker now
+    # runs on Fable over the cap; a Fable reached as a fallback (table pick Opus, not runnable) is still held
+    eng, fake = engine(fallback_ok=lambda: False, off=('openai',), balance=paused)
+    eng.health.add_tokens(A, 'fable', 5328, 'planner')
+    eng.health.add_tokens(A, 'fable', 1000, 'worker')
+    assert not eng.health.fable_ok('worker')
+    res = eng.run_slice(sl('long_job'), 'frontier', test_cmd='t')
+    assert res['status'] != 'needs_fallback_approval', res.get('fallback')
+    assert fake.of('worker') and fake.of('worker')[0][1] == 'claude-fable-5-2', fake.calls
+    eng2, fake2 = engine(fallback_ok=lambda: False, off=('openai',), balance=paused)
+    eng2.health.add_tokens(A, 'fable', 5328, 'planner')
+    eng2.health.add_tokens(A, 'fable', 1000, 'worker')
+    eng2.health.set_model('opus', False)
+    try:
+        eng2.call('worker', [route.E('opus', 'high'), route.E('fable', 'medium'), route.E('neon', 'high')], {})
+        raise AssertionError('expected FallbackHeld')
+    except route.FallbackHeld as held:
+        assert held.info['from'] == 'fable' and held.info['reason'] == 'fable_cap', held.info
+    assert fake2.of('worker') == [], fake2.calls
+    # the share survives a save and load
+    h = route.Health.from_dict(eng.health.to_dict())
+    assert h.planner_fable_tokens == 5328
+
+
+def test_paused_neon_is_never_a_fallback_target():
+    # bug 20261210-140132: Codex off, Neon writes paused (Gemini week), Fable capped: the Fallback offered Neon
+    # owner choice A, worker only: the table-pick Fable worker is no longer held by fable_cap, so the
+    # Fallback is now asked by another block on the table pick (Fable's model bucket empty: fable_unavailable);
+    # the intent is kept: a paused Neon is never offered as the Fallback target and Neon never runs
+    paused = lambda: {'first': 'neon', 'neon_paused': True}   # noqa: E731
+    eng, fake = engine(fallback_ok=lambda: False, off=('openai',), balance=paused)
+    eng.health.add_tokens(A, 'fable', 1000)
+    eng.health.set_model('fable', False)
+    res = eng.run_slice(sl('long_job'), 'frontier', test_cmd='t')
+    assert res['status'] == 'needs_fallback_approval', res
+    assert res['fallback']['from'] == 'fable' and res['fallback']['to'] == 'opus', res['fallback']
+    assert res['fallback']['reason'] == 'fable_unavailable' and fake.of('worker') == [], (res['fallback'], fake.calls)
+    # gate open: Opus writes, Neon never runs
+    eng, fake = engine(fallback_ok=lambda: True, off=('openai',), balance=paused)
+    eng.health.add_tokens(A, 'fable', 1000)
+    eng.health.set_model('fable', False)
+    res = eng.run_slice(sl('long_job'), 'frontier', test_cmd='t')
+    assert 'neon' not in res['models'] and res['models'][0] == 'opus', res['models']
+    # Neon not paused: the chain is unchanged (Fable blocked, Codex off -> Neon)
+    eng, fake = engine(fallback_ok=lambda: False, off=('openai',), balance=lambda: {'first': 'neon', 'neon_paused': False})
+    eng.health.add_tokens(A, 'fable', 1000)
+    eng.health.set_model('fable', False)
+    res = eng.run_slice(sl('long_job'), 'frontier', test_cmd='t')
+    assert res['fallback']['to'] == 'neon', res['fallback']
+
+
+def test_worker_input_carries_request_paths_and_commits():
+    # bug 20261211-005206: the contract said the checkout "is given in the request"; the worker INPUT
+    # had no path. Paths, commits and URLs of the request reach the worker verbatim unless the contract has them.
+    req = ('Vendor from the checkout /tmp/s/scratchpad/rn at commit 6dc1667f580357e8a2154c28b7867bea7e8ad3a7. '
+           'Edit a.py; spec https://example.org/spec.')
+    eng, fake = engine()
+    eng.request = req
+    item = dict(sl(), goal='copy the files; the location is given in the request; see https://example.org/spec')
+    eng.run_slice(item, 'scoped', test_cmd='t')
+    worker = [p for p in fake.payloads if p['agent'] == 'worker']
+    assert worker, fake.calls
+    refs = worker[0].get('request_refs')
+    assert refs == ['/tmp/s/scratchpad/rn', '6dc1667f580357e8a2154c28b7867bea7e8ad3a7'], refs
+    assert worker[0].get('request_refs_rule') == route.REQUEST_REFS_RULE
+    # nothing to add: no request_refs key
+    eng, fake = engine()
+    eng.request = 'Edit a.py so it works.'
+    eng.run_slice(sl(), 'scoped', test_cmd='t')
+    assert all('request_refs' not in p for p in fake.payloads if p['agent'] == 'worker')
+
+
+
+# audit 2026-12-15 fix 1: the same brief text after BRIEF_RERUN_MAX brief_defect runs is refused before any worker
+def test_brief_rerun_unchanged_after_two_brief_defect_runs_is_refused_without_a_worker():
+    path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    item = sl('edit')
+    for run in ('r1', 'r2'):
+        route.tried_record(path, item, {'run': run, 'attempt': 1, 'writer': None, 'reason': 'brief_defect',
+                                        'brief_defect': True, 'fault': 'line 3 refuted in %s' % run,
+                                        'brief_sha': route.brief_key(item)})
+    eng, fake = engine(tried_state=path)
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert res['status'] == 'brief_defect' and fake.of('worker') == [], (res, fake.calls)
+    assert 'r1: line 3 refuted in r1' in res['fault'] and 'r2' in res['fault'], res['fault']
+    # one earlier stop, or a rewritten brief, runs the worker as before
+    eng2, fake2 = engine(tried_state=path)
+    changed = dict(sl('edit'), goal='g rewritten')
+    assert eng2.run_slice(changed, 'scoped', test_cmd='t')['status'] == 'done' and fake2.of('worker')
+    one = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    route.tried_record(one, item, {'run': 'r1', 'attempt': 1, 'writer': None, 'brief_defect': True})
+    eng3, fake3 = engine(tried_state=one)
+    assert eng3.run_slice(sl('edit'), 'scoped', test_cmd='t')['status'] == 'done'
+
+
+# bug 20261216-194437-ForgeGame: a rewritten plan invariant (the line the worker refuted) is a changed brief
+def test_brief_rerun_guard_counts_plan_invariant_edits_as_a_changed_brief():
+    path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    item = sl('edit')
+    for run, line in (('r1', 'plan line v1'), ('r2', 'plan line v2')):
+        route.tried_record(path, item, {'run': run, 'attempt': 1, 'writer': None, 'brief_defect': True,
+                                        'fault': 'plan line 8 refuted', 'brief_sha': route.brief_key(item, [line])})
+    # each run had a different plan line, so neither brief stopped twice
+    eng, fake = engine(tried_state=path)
+    assert eng.run_slice(sl('edit'), 'scoped', invariants=['plan line v3'], test_cmd='t')['status'] == 'done'
+    assert fake.of('worker')
+    # the same plan line twice is refused before a worker
+    route.tried_record(path, item, {'run': 'r3', 'attempt': 1, 'writer': None, 'brief_defect': True,
+                                    'brief_sha': route.brief_key(item, ['plan line v2'])})
+    eng2, fake2 = engine(tried_state=path)
+    res = eng2.run_slice(sl('edit'), 'scoped', invariants=['plan line v2'], test_cmd='t')
+    assert res['status'] == 'brief_defect' and fake2.of('worker') == [], res
+    # an acceptance edit also counts; legacy rows without brief_sha never count
+    assert route.brief_defect_runs(path, dict(item, acceptance=['new check']), plan_lines=['plan line v2']) == {}
+    legacy = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    for run in ('a', 'b'):
+        route.tried_record(legacy, item, {'run': run, 'attempt': 1, 'writer': None, 'brief_defect': True})
+    assert route.brief_defect_runs(legacy, item) == {}
+
+
+def test_brief_stop_rows_carry_the_plan_lines_key():
+    path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    eng, fake = engine(tried_state=path, shell_code=127)
+    res = eng.run_slice(sl('edit'), 'scoped', invariants=['inv A'], non_goals=['ng B'], test_cmd='cargo test')
+    assert res['status'] == 'brief_defect', res
+    assert len(route.brief_defect_runs(path, sl('edit'), plan_lines=['inv A', 'ng B'])) == 1
+    assert route.brief_defect_runs(path, sl('edit'), plan_lines=['inv A edited', 'ng B']) == {}
+
+
+def test_brief_stop_rows_carry_the_fault():
+    path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    eng, fake = engine(tried_state=path, shell_code=127)
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='cargo test')
+    assert res['status'] == 'brief_defect', res
+    runs = route.brief_defect_runs(path, sl('edit'))
+    assert len(runs) == 1 and 'not found' in list(runs.values())[0], runs
+
+
+# Acme 20261215-041431: the test runs on the untouched tree first
+def _base_engine(base, after, **kw):
+    fake = Fake()
+    health = route.Health(now=lambda: 1_800_000_000.0)
+    eng = route.Engine(fake, health=health, shell=lambda cmd: after,
+                       diff=lambda s: {'files': list(s['files_owned']), 'text': 'diff'}, sleep=lambda s: None, **kw)
+    seen = []
+    eng.test_baseline = lambda sid, cmd: seen.append((sid, cmd)) or base
+    return eng, fake, seen
+
+
+def test_a_test_failing_before_the_change_in_unowned_files_stops_after_one_attempt():
+    fmt = 'Diff in /wt/x/crates/mob-wasm/src/attach.rs at line 4:\nDiff in /wt/x/crates/mob-wasm/src/views.rs at line 9:'
+    eng, fake, seen = _base_engine((1, fmt), (1, fmt.replace('/wt/x', '/wt/y')))
+    res = eng.run_slice(sl('edit', files=('crates/mob-wasm/src/lib.rs',)), 'scoped', test_cmd='cargo fmt --check')
+    assert seen == [('s1', 'cargo fmt --check')], seen
+    assert res['status'] == 'brief_defect' and len(fake.of('worker')) == 1, (res, fake.calls)
+    assert 'attach.rs, views.rs' in res['fault'] and 'untouched tree' in res['fault'], res['fault']
+    assert res['tests']['preexisting'] == ['attach.rs', 'views.rs'], res['tests']
+    assert not fake.of('judge'), fake.calls
+    assert res['test_baseline']['exit'] == 1 and 'attach.rs' in res['test_baseline']['tail'], res   # worker payload
+
+
+def test_a_failure_naming_an_owned_file_or_a_new_file_is_still_the_writers():
+    fmt = 'Diff in src/attach.rs at line 4:'
+    eng, fake, _ = _base_engine((1, fmt), (1, fmt + '\nerror in src/lib.rs:3'))
+    res = eng.run_slice(sl('edit', files=('src/lib.rs',)), 'scoped', test_cmd='t')
+    assert res['status'] != 'brief_defect' or 'untouched tree' not in str(res.get('fault')), res
+    assert len(fake.of('worker')) > 1, fake.calls
+    eng2, fake2, _ = _base_engine((1, fmt), (1, 'error in src/other.rs:3'))
+    res2 = eng2.run_slice(sl('edit', files=('src/lib.rs',)), 'scoped', test_cmd='t')
+    assert 'untouched tree' not in str(res2.get('fault')) and len(fake2.of('worker')) > 1, res2
+
+
+def test_a_traceback_frame_outside_the_repo_is_no_preexisting_failure():
+    # T-0233: the stdlib's unittest/loader.py was blamed as a repo file outside files_owned
+    head = 'Traceback (most recent call last):\n  File "/usr/lib/python3.14/unittest/loader.py", line 141, in load\n'
+    before = head + "ModuleNotFoundError: No module named 'tests/test_new'\nFAILED (errors=1)"
+    after = head + "ModuleNotFoundError: No module named 'tests'\nFAILED (errors=1)"
+    eng, fake, seen = _base_engine((1, before), (1, after))
+    eng.repo_path = lambda p: not p.startswith('/usr/')
+    res = eng.run_slice(sl('edit', files=('tools/gen.py',)), 'scoped', test_cmd='python3 -I -m unittest')
+    assert 'preexisting' not in res.get('tests', {}), res
+    assert 'loader.py' not in str(res.get('fault')), res
+
+
+def test_the_preexisting_refusal_names_the_error():
+    log = 'File "tools/other.py", line 3\nImportError: cannot import name x'
+    eng, fake, seen = _base_engine((1, log), (1, log))
+    res = eng.run_slice(sl('edit', files=('tools/gen.py',)), 'scoped', test_cmd='python3 t.py')
+    assert res['status'] == 'brief_defect' and 'ImportError: cannot import name x' in res['fault'], res
+
+
+def test_a_test_that_cannot_run_or_finish_on_the_untouched_tree_stops_before_any_worker():
+    for code in (124, 127):
+        eng, fake, _ = _base_engine((code, 'cargo: command not found'), (0, 'ok'))
+        res = eng.run_slice(sl('edit'), 'scoped', test_cmd='cargo test')
+        assert res['status'] == 'brief_defect' and fake.of('worker') == [], (code, res)
+        assert 'untouched tree' in res['fault'], res['fault']
+    # a test script the slice is to write (named in files_owned) may be missing on the untouched tree
+    eng, fake, _ = _base_engine((127, 'bash: tests/new_check.sh: No such file'), (0, 'ok'))
+    res = eng.run_slice(sl('edit', files=('tests/new_check.sh',)), 'scoped', test_cmd='bash tests/new_check.sh')
+    assert res['status'] == 'done' and fake.of('worker'), res
+    # a passing baseline changes nothing; a GPU test is not run twice
+    eng, fake, seen = _base_engine((0, 'ok'), (0, 'ok'))
+    assert eng.run_slice(sl('edit'), 'scoped', test_cmd='./hx gpu run -- python t.py')['status'] == 'done'
+    assert seen == [], seen
+
+
+# 20261215-053421: red at baseline and red the same way after the attempt is not the writer's failure
+def test_a_test_red_at_baseline_with_the_same_failure_after_the_attempt_charges_no_writer():
+    base = ('Traceback (most recent call last):\n  File "/home/u/proj/tests/test_cloth.py", line 40, in test_tris\n'
+            'AssertionError: per-mesh tris differ\nRan 23 tests\nFAILED (failures=1)')
+    after = base.replace('/home/u/proj', '/wt/r1').replace('line 40', 'line 44').replace('23', '25')
+    path = os.path.join(tempfile.mkdtemp(), 'tried.jsonl')
+    eng, fake, seen = _base_engine((1, base), (1, after), tried_state=path)
+    item = sl('edit', files=('tests/test_cloth.py', 'src/cache.py'))
+    res = eng.run_slice(item, 'scoped', test_cmd='bash docs/bench/test_cloth_apply.sh')
+    assert res['status'] == 'brief_defect' and len(fake.of('worker')) == 1, (res, fake.calls)
+    assert res['tests']['same_as_baseline'] and 'per-mesh tris differ' in res['fault'], res
+    assert not fake.of('judge'), fake.calls
+    rows = [json.loads(l) for l in open(path)]
+    assert any(r.get('env_fail') and r.get('writer') for r in rows), rows      # opus_once of a rerun skips it
+    # the rerun (tree fixed) starts on the table's first writer, with no Fallback hold
+    eng2, fake2, _ = _base_engine((0, 'ok'), (0, 'ok'), tried_state=path)
+    res2 = eng2.run_slice(item, 'scoped', test_cmd='bash docs/bench/test_cloth_apply.sh')
+    assert res2['status'] == 'done' and fake2.of('worker'), res2
+    # a new failure the baseline did not show stays the writer's
+    eng3, fake3, _ = _base_engine((1, base), (1, after + '\nTypeError: bad cache key'))
+    eng3.run_slice(item, 'scoped', test_cmd='t')
+    assert len(fake3.of('worker')) > 1, fake3.calls
+    # a slice whose contract names the failure is meant to fix it: still the writer's
+    eng4, fake4, _ = _base_engine((1, base), (1, after))
+    eng4.run_slice(dict(item, goal='make the per-mesh tris differ check pass'), 'scoped', test_cmd='t')
+    assert len(fake4.of('worker')) > 1, fake4.calls
+
+
+# VoiceCloner 20261215-060610: a test red at baseline because its new owned test file is not written yet stays the
+# writer's while that file is unwritten; a turn cap after a 'denied:' note is still a turn cap (one continuation)
+def test_a_red_baseline_with_an_unwritten_new_owned_file_is_still_the_writers():
+    log = 'error: no test target named `protocol_ui`\nTSUI-S4B FAIL: protocol_ui tests'
+    fake = Fake()
+    eng = route.Engine(fake, health=route.Health(now=lambda: 1_800_000_000.0),
+                       shell=lambda cmd: (1, '') if cmd.startswith('test -e ') else (1, log),
+                       diff=lambda s: {'files': ['src/protocol.rs'], 'text': 'diff'}, sleep=lambda s: None)
+    eng.test_baseline = lambda sid, cmd: (1, log)
+    res = eng.run_slice(sl('edit', files=('src/protocol.rs', 'tests/protocol_ui.rs')), 'scoped', test_cmd='t')
+    assert 'untouched tree' not in str(res.get('fault')), res
+    assert len(fake.of('worker')) > 1, fake.calls
+
+
+def test_turn_capped_sees_the_cap_after_a_denied_note():
+    assert route.turn_capped(route.TURN_CAP_TEXT + ' partial')
+    assert route.turn_capped("denied: 1 tool call(s), none a file write (Bash cat x/notes.md 2>/dev/); the worker "
+                             "went on. " + route.TURN_CAP_TEXT)
+    assert not route.turn_capped('denied: 1 tool call(s), none a file write (Read a); the worker went on. done')
+    assert not route.turn_capped('done; ' + route.TURN_CAP_TEXT)
+
+
+def test_failure_lines_ignore_paths_line_numbers_and_counts():
+    a = route.failure_lines('File "/a/b/t.py", line 3\nAssertionError: x\nRan 5 tests\nFAILED (failures=1)')
+    b = route.failure_lines('File "/c/t.py", line 9\nAssertionError: x\nRan 7 tests\nFAILED (failures=1)')
+    assert a == b == {'AssertionError: x', 'FAILED (failures=1)'}, (a, b)
+    assert not route.same_failure_as_baseline('ok', 'AssertionError: x')
+
+
+# audit 2026-12-15 fix 3: a failed attempt far over its size estimate is split, not retried whole
+def test_a_failed_attempt_far_over_its_estimate_asks_for_a_split():
+    big = '\n'.join('+x%d' % i for i in range(400))
+    with patch.object(route, 'estimate_diff_lines', return_value={'lines': 40, 'confidence': 'medium', 'basis': []}):
+        _split_case(big)
+
+
+# bug 20261216-083157-ForgeGame: a low-confidence estimate never ends the run after one failed attempt
+def test_a_low_confidence_estimate_never_asks_for_a_split():
+    big = '\n'.join('+x%d' % i for i in range(1012))
+    with patch.object(route, 'estimate_diff_lines', return_value={'lines': 41, 'confidence': 'low', 'basis': []}):
+        eng, fake = engine(diff_files=lambda s: {'files': list(s['files_owned']), 'text': big})
+        fake.judge = 'fail'
+        res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    assert res['status'] != 'needs_split' and res['attempts'] > 1, res
+
+
+def test_new_owned_files_count_a_files_worth_of_lines():
+    item = {'goal': 'Create BilletDeformSolver.h/.cpp and its tests.', 'files_owned': ['a.h', 'a.cpp', 't.cpp']}
+    est = route.estimate_diff_lines(item, {'new_files': 3})
+    assert est['lines'] >= 600 and est['confidence'] == 'low', est
+    assert route.estimate_diff_lines(item)['lines'] < 100
+
+
+def _split_case(big):
+    eng, fake = engine(diff_files=lambda s: {'files': list(s['files_owned']), 'text': big})
+    fake.judge = 'fail'
+    res = eng.run_slice(sl('edit'), 'scoped', test_cmd='t')
+    # bug 20261216-100500: one big failed attempt is retried with the failure; the second asks for a split
+    assert res['status'] == 'needs_split' and res['attempts'] == 2, res
+    assert 'attempts 1 and 2' in res['split_reason'] and '400+ lines' in res['split_reason'], res['split_reason']
+    eng2, fake2 = engine(diff_files=lambda s: {'files': list(s['files_owned']), 'text': big})
+    fake2.judge = 'fail'
+    assert eng2.run_slice(sl('edit'), 'scoped', test_cmd='t', split_done=True)['attempts'] > 1
+
+
+def _pin_file(directory, data):
+    path = os.path.join(directory, 'harness-model-pins.json')
+    with open(path, 'w') as fh:
+        fh.write(data if isinstance(data, str) else json.dumps(data))
+    return path
+
+
+def _adopt(name, new_id, old_id):
+    return {'adopted': {name: {'id': new_id, 'from': old_id, 'at': '2026-12-15 10:00'}}}
+
+
+def test_pin_override_applied_same_family_higher_version():
+    with tempfile.TemporaryDirectory() as directory:
+        pins = _adopt('opus', 'claude-opus-5-6', 'claude-opus-5-5')
+        pins['adopted']['astra'] = {'id': 'gpt-6.3-astra', 'from': 'gpt-6.2-astra', 'at': '2026-12-15 10:00'}
+        path = _pin_file(directory, pins)
+        with patch.object(route, 'PINS_FILE', path):
+            read = route.read_pins()
+            assert read == pins, read
+            models = route.effective_models(route.BUILTIN_MODELS, read)
+        assert models['opus'] == ('anthropic', 'claude-opus-5-6'), models['opus']
+        assert models['astra'] == ('openai', 'gpt-6.3-astra'), models['astra']
+        assert route.BUILTIN_MODELS['opus'] == ('anthropic', 'claude-opus-5-5'), route.BUILTIN_MODELS
+        assert {k: v for k, v in models.items() if k not in ('opus', 'astra')} == \
+            {k: v for k, v in route.BUILTIN_MODELS.items() if k not in ('opus', 'astra')}
+    assert route.MODELS == route.BUILTIN_MODELS, route.MODELS
+
+
+def test_pin_override_ignored_cases():
+    cases = [('lower version', _adopt('opus', 'claude-opus-5-4', 'claude-opus-5-5')),
+             ('equal version', _adopt('opus', 'claude-opus-5-5', 'claude-opus-5-5')),
+             ('another family', _adopt('opus', 'claude-sonnet-5-6', 'claude-opus-5-5')),
+             ('stale from', _adopt('opus', 'claude-opus-5-7', 'claude-opus-5-4'))]
+    for label, pins in cases:  # subTest
+        with tempfile.TemporaryDirectory() as directory, patch.object(route, 'PINS_FILE', _pin_file(directory, pins)):
+            models = route.effective_models(route.BUILTIN_MODELS, route.read_pins())
+            assert models['opus'] == ('anthropic', 'claude-opus-5-5'), (label, models['opus'])
+            assert models == route.BUILTIN_MODELS, (label, models)
+    for label, text in (('broken file', '{"adopted": {"opus": '), ('not a dict', '[1, 2]'), ('empty file', '')):
+        with tempfile.TemporaryDirectory() as directory, patch.object(route, 'PINS_FILE', _pin_file(directory, text)):
+            assert route.read_pins() == {}, label
+            assert route.effective_models(route.BUILTIN_MODELS, route.read_pins()) == route.BUILTIN_MODELS, label
+    with tempfile.TemporaryDirectory() as directory:
+        with patch.object(route, 'PINS_FILE', os.path.join(directory, 'missing.json')):
+            assert route.read_pins() == {}, 'missing file'
+
+
+def test_write_pins_atomic_and_revert_pin_records():
+    with tempfile.TemporaryDirectory() as directory:
+        folder = os.path.join(directory, 'not-yet')
+        path = os.path.join(folder, 'harness-model-pins.json')
+        real_replace, replaced = os.replace, []
+
+        def record(src, dst):
+            replaced.append((src, dst))
+            return real_replace(src, dst)
+
+        with patch.object(route, 'PINS_FILE', path), patch.object(route.os, 'replace', side_effect=record):
+            route.write_pins({'adopted': {}})
+            assert os.path.isdir(folder) and route.read_pins() == {'adopted': {}}
+            os.chmod(path, 0o600)
+            pins = _adopt('opus', 'claude-opus-5-6', 'claude-opus-5-5')
+            pins['noted'] = {'claude-opus-5-6': '2026-12-15 09:00'}
+            route.write_pins(pins)
+            assert os.stat(path).st_mode & 0o777 == 0o600, oct(os.stat(path).st_mode)
+            assert route.read_pins() == pins
+            assert os.listdir(folder) == ['harness-model-pins.json'], os.listdir(folder)
+            assert len(replaced) == 2 and all(os.path.dirname(s) == folder and d == path for s, d in replaced), replaced
+            assert route.revert_pin('opus', 'model gone', now=route.datetime(2026, 12, 16, 9, 30)) is True
+            after = route.read_pins()
+            assert after['adopted'] == {}, after
+            assert after['reverted'] == {'opus': {'id': 'claude-opus-5-6', 'reason': 'model gone',
+                                                  'at': '2026-12-16 09:30'}}, after
+            assert after['noted'] == pins['noted'], after
+            route.write_pins(_adopt('opus', 'claude-opus-5-6', 'claude-opus-5-5'))
+            with patch.object(route, 'write_pins', side_effect=OSError('disk full')):
+                assert route.revert_pin('opus', 'model gone') is False   # never raises
+        with patch.object(route, 'PINS_FILE', os.path.join(directory, 'missing.json')):
+            assert route.revert_pin('opus', 'model gone') is False
+
+
+def _failing_client(err):
+    def client(provider, model, effort, payload):
+        client.models.append(model)
+        raise err
+    client.models = []
+    return client
+
+
+def test_revert_pin_on_model_not_found_error():
+    text = 'API Error: The Model claude-opus-5-6 Does Not Exist or you do not have access to it. ' + 'x' * 300
+    with tempfile.TemporaryDirectory() as directory:
+        path = _pin_file(directory, _adopt('opus', 'claude-opus-5-6', 'claude-opus-5-5'))
+        err = route.ProviderError('other', text)
+        client = _failing_client(err)
+        with patch.object(route, 'PINS_FILE', path), \
+                patch.dict(route.MODELS, {'opus': ('anthropic', 'claude-opus-5-6')}):
+            try:
+                route.call_client(client, 'anthropic', 'opus', 'high', {'agent': 'worker'})
+                assert False, 'ProviderError must still be raised'
+            except route.ProviderError as raised:
+                assert raised is err and raised.kind == 'other' and raised.text == text, raised
+        assert client.models == ['claude-opus-5-6'], client.models
+        with open(path) as fh:
+            pins = json.load(fh)
+        assert 'opus' not in pins['adopted'], pins
+        assert pins['reverted']['opus']['id'] == 'claude-opus-5-6', pins
+        assert pins['reverted']['opus']['reason'] == text[:200], pins
+    assert route.is_model_not_found('model not found') and not route.is_model_not_found('file not found')
+
+
+def test_no_revert_on_quota_or_rate_error():
+    errors = [route.ProviderError('quota', 'usage limit reached for model claude-opus-5-6'),
+              route.ProviderError('rate', '429 too many requests for model claude-opus-5-6'),
+              route.ProviderError('model_quota', 'model claude-opus-5-6: limit for this model, invalid until reset')]
+    for err in errors:  # subTest
+        with tempfile.TemporaryDirectory() as directory:
+            path = _pin_file(directory, _adopt('opus', 'claude-opus-5-6', 'claude-opus-5-5'))
+            with patch.object(route, 'PINS_FILE', path), \
+                    patch.dict(route.MODELS, {'opus': ('anthropic', 'claude-opus-5-6')}):
+                try:
+                    route.call_client(_failing_client(err), 'anthropic', 'opus', 'high', {'agent': 'worker'})
+                    assert False, 'ProviderError must still be raised'
+                except route.ProviderError as raised:
+                    assert raised is err, raised
+            with open(path) as fh:
+                pins = json.load(fh)
+            assert pins['adopted']['opus']['id'] == 'claude-opus-5-6', (err.kind, pins)
+            assert 'reverted' not in pins, (err.kind, pins)
+
+
+def test_tiebreak_anthropic_hard_gemini_ok_puts_neon_first():
+    with tempfile.TemporaryDirectory() as directory:
+        data = {
+            'as_of': time.time(),
+            'meters': {
+                'claude5h': {'state': 'hard', 'pct': 95},
+                'claudewk': {'state': 'hard', 'pct': 92},
+                'geminipro5h': {'state': 'ok', 'pct': 10},
+                'geminiprowk': {'state': 'ok', 'pct': 20},
+            },
+        }
+        with open(os.path.join(directory, 'forecast.json'), 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        with patch.dict(os.environ, {'HARNESS_QUOTA_DIR': directory}):
+            got = route.judge_candidates(O, off=(), tiebreak=True)
+            default = route.judge_candidates(O, off=())
+    assert [c['model'] for c in got] == ['neon', 'opus'], got
+    assert [c['model'] for c in default] == ['opus', 'neon'], default
+
+
+def test_tiebreak_no_forecast_file_keeps_table_order():
+    with tempfile.TemporaryDirectory() as directory:
+        with patch.dict(os.environ, {'HARNESS_QUOTA_DIR': directory}):
+            assert route.provider_forecast_rank(A) is None
+            got = route.judge_candidates(O, off=(), tiebreak=True)
+    assert [c['model'] for c in got] == ['opus', 'neon'], got
+
+
+def test_tiebreak_stale_as_of_keeps_table_order():
+    with tempfile.TemporaryDirectory() as directory:
+        data = {
+            'as_of': time.time() - 901,
+            'meters': {
+                'claude5h': {'state': 'hard', 'pct': 95},
+                'claudewk': {'state': 'hard', 'pct': 92},
+                'geminipro5h': {'state': 'ok', 'pct': 10},
+                'geminiprowk': {'state': 'ok', 'pct': 20},
+            },
+        }
+        with open(os.path.join(directory, 'forecast.json'), 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        with patch.dict(os.environ, {'HARNESS_QUOTA_DIR': directory}):
+            assert route.provider_forecast_rank(A) is None
+            got = route.judge_candidates(O, off=(), tiebreak=True)
+    assert [c['model'] for c in got] == ['opus', 'neon'], got
+
+
+def test_tiebreak_equal_rank_keeps_table_order():
+    with tempfile.TemporaryDirectory() as directory:
+        data = {
+            'as_of': time.time(),
+            'meters': {
+                'claude5h': {'state': 'watch', 'pct': 50},
+                'claudewk': {'state': 'ok', 'pct': 20},
+                'geminipro5h': {'state': 'watch', 'pct': 50},
+                'geminiprowk': {'state': 'ok', 'pct': 20},
+            },
+        }
+        with open(os.path.join(directory, 'forecast.json'), 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        with patch.dict(os.environ, {'HARNESS_QUOTA_DIR': directory}):
+            assert route.provider_forecast_rank(A) == (1, 50)
+            assert route.provider_forecast_rank(G) == (1, 50)
+            got = route.judge_candidates(O, off=(), tiebreak=True)
+    assert [c['model'] for c in got] == ['opus', 'neon'], got
+
+
+def test_tiebreak_missing_provider_keeps_table_order():
+    with tempfile.TemporaryDirectory() as directory:
+        data = {
+            'as_of': time.time(),
+            'meters': {
+                'geminipro5h': {'state': 'ok', 'pct': 10},
+                'geminiprowk': {'state': 'ok', 'pct': 20},
+            },
+        }
+        with open(os.path.join(directory, 'forecast.json'), 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        with patch.dict(os.environ, {'HARNESS_QUOTA_DIR': directory}):
+            assert route.provider_forecast_rank(A) is None
+            assert route.provider_forecast_rank(G) == (0, 20)
+            got = route.judge_candidates(O, off=(), tiebreak=True)
+    assert [c['model'] for c in got] == ['opus', 'neon'], got
 
 
 if __name__ == '__main__':

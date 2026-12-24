@@ -20,10 +20,10 @@ function applyHarnessVersion(v){
 }
 window.TitleQuotes?.start(q=>{titleQuote=q;applyTitle();});
 window.addEventListener('resize',()=>applyTitle());
-const CAMPBELL={background:'#0c0c0c',foreground:'#cccccc',cursor:'#ffffff',selectionBackground:'#ffffff55',
-  black:'#0c0c0c',red:'#c50f1f',green:'#13a10e',yellow:'#c19c00',blue:'#0037da',magenta:'#881798',cyan:'#3a96dd',white:'#cccccc',
-  brightBlack:'#767676',brightRed:'#e74856',brightGreen:'#16c60c',brightYellow:'#f9f1a5',brightBlue:'#3b78ff',
-  brightMagenta:'#b4009e',brightCyan:'#61d6d6',brightWhite:'#f2f2f2'};
+const CAMPBELL={background:'#07090d',foreground:'#e6edf3',cursor:'#ffffff',selectionBackground:'#3a6ea5',
+  black:'#7a8594',red:'#ff6b6b',green:'#4ade80',yellow:'#f5c542',blue:'#5aa2ff',magenta:'#d28cff',cyan:'#4dd8e6',white:'#d5dbe3',
+  brightBlack:'#9aa5b4',brightRed:'#ff8f8f',brightGreen:'#7ef0a0',brightYellow:'#ffe27a',brightBlue:'#8cc0ff',
+  brightMagenta:'#e5b3ff',brightCyan:'#8eeaf2',brightWhite:'#ffffff'};
 // cursor: Windows Terminal's default is a blinking bar, also when unfocused (xterm defaults: block, outline).
 const term = new Terminal({fontFamily:FONT_FAMILY,fontSize:FONT_SIZE,cursorStyle:'bar',cursorInactiveStyle:'bar',cursorBlink:true,theme:CAMPBELL,scrollback:2000,allowProposedApi:false});
 term.open(document.getElementById('terminal'));
@@ -67,7 +67,7 @@ function bootState(text){if(!bootEl)return;if(text==null){bootEl.classList.add('
 const CTX_CEILING=120000;
 // gemini_plan ages by the agy cache file: the backend re-reads it only once it is 300 s old (GEMINI_PLAN_STALE), agy takes up to 90 s
 // and the page polls every 60 s, so its limit must stay above 450 s or the Gemini Pro meters blank once every refresh cycle.
-const MAX_AGE_MS={gemini:300000,gemini_plan:600000,claude:900000,codex:60000,status:60000,system:60000,comfy:60000};
+const MAX_AGE_MS={gemini:300000,gemini_plan:600000,claude:900000,codex:60000,colab:60000,status:60000,system:60000,comfy:60000};
 function meterText(value){
   return typeof value==='number'&&Number.isFinite(value)?String(value):'--';
 }
@@ -252,7 +252,7 @@ function resetText(sec){
   const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);
   return 'Resets in '+(d?`${d}d ${h}h`:h?`${h}h ${m}m`:`${m}m`);
 }
-function allowanceModel(claude,codex,now,gemini,plan){
+function allowanceModel(claude,codex,now,gemini,plan,colab){
   const num=v=>typeof v==='number'&&Number.isFinite(v)?v:null;
   const tone=p=>p==null?'blue':p>=90?'red':p>=75||false?'amber':'blue';
   const out=[];
@@ -271,6 +271,8 @@ function allowanceModel(claude,codex,now,gemini,plan){
   for(const m of (gemini&&gemini.models)||[]){if(!m.limit)continue;
     const used=num(m.used),pct=m.limited?100:(used==null?null:Math.min(100,Math.round(100*used/m.limit)));
     out.push({group:'Gemini',label:/lite/i.test(m.model)?'Lite':/flash/i.test(m.model)?'Flash':m.model.replace(/^gemini-/,''),pct,tone:tone(pct),reset:`${meterText(used)}/${meterText(m.limit)} · ${resetText(Math.max(60,gemini.reset-now))}`,resetAt:Number.isFinite(gemini.reset)?gemini.reset:null});}
+  if(colab?.available)out.push({group:'Colab',label:`CU ${colab.balance}`,pct:colab.pct,tone:colab.tone,
+    reset:`${colab.rate}/h · ${colab.running} running`});
   return out;
 }
 function alertAdd(list,alert,now,cap=50){
@@ -660,6 +662,12 @@ const diffFeed=addPollFeed('codexdiff','Codex diff',3000,async(s,epoch)=>{
 function newestDiff(){selectedDiffJob='';diffFile='';diffFeed.epoch++;diffFeed.poll();}
 node('button','newest',diffFeed.body).onclick=newestDiff;
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&feedShown('codexdiff'))newestDiff();});
+// Machine-wide GPU and CPU queue. The one card renderer is mc_queue.js (HX.queuePane, set by its mount).
+addPollFeed('jobqueue','Queue',3000,async(s,epoch)=>{
+  const m=await feedRequest('jobqueue');if(!feedShown('jobqueue')||epoch!==s.epoch)return;
+  const pane=window.HX?.queuePane;if(!pane)throw new Error('Queue module not loaded');
+  pane.render(s.body,m);
+});
 const queueFeed=addPollFeed('codexqueue','Codex queue',3000,async(s,epoch)=>{
   const m=await feedRequest('codexqueue');if(!feedShown('codexqueue')||epoch!==s.epoch)return;
   if(!s.board){
@@ -722,11 +730,15 @@ const treeFeed=addPollFeed('agenttree','Agents',2000,async(s,epoch)=>{
 });
 // <scout-feed>
 function scoutRows(proposals){
-  return (Array.isArray(proposals)?proposals:[]).filter(p=>p&&p.status==='kept'&&!p.owner?.decision);
+  // Highest score first; equal scores keep incoming order; unscored rows (score null/undefined) last. filter() copies, so the input is not mutated.
+  const rows=(Array.isArray(proposals)?proposals:[]).filter(p=>p&&p.status==='kept'&&!p.owner?.decision);
+  return rows.map((p,i)=>({p,i,s:p.score==null?null:Number(p.score)}))
+    .sort((a,b)=>a.s===null&&b.s===null?a.i-b.i:a.s===null?1:b.s===null?-1:(b.s-a.s)||(a.i-b.i)).map(r=>r.p);
 }
 function scoutLabel(p){
   const ps=(Array.isArray(p.paths)?p.paths:[]).filter(Boolean).join(' + ');
-  return [p.title,p.kind,ps].filter(Boolean).join(' · ');
+  const prefix=p.score==null?'':'['+p.score+' '+(p.category||'-')+'] ';
+  return prefix+[p.title,p.kind,ps].filter(Boolean).join(' · ');
 }
 function scoutProposal(p){return p?{...p,revision:p.revision??p.rev}:p;}
 function scoutText(value){return typeof value==='string'?value:JSON.stringify(value??'',null,2);}
@@ -852,6 +864,19 @@ function paintScout(){
     make('div','Proposer not installed');syncEmptyLayout();return;
   }
   const worker=m.worker||{},rows=scoutRows((m.proposals||[]).filter(p=>p.state!=='paused'&&p.state!=='dismissed')),all=m.proposals||[];
+  // Status banner: running or not, which project, what it is doing now (owner 2026-12-19).
+  const banner=make('div');banner.className='scout-banner';
+  const bState=worker.stopping?'stopping':worker.pausing?'pausing':worker.running?'running':(worker.last?.state==='paused'?'paused':'stopped');
+  banner.dataset.state=bState;
+  make('span','●',banner).className='scout-dot';
+  make('b',bState==='running'?'RUNNING':bState.toUpperCase(),banner);
+  const bRoot=scoutPick&&scoutRoots().some(r=>r.path===scoutPick)?scoutRoots().find(r=>r.path===scoutPick):scoutRoots().find(r=>r.session===v.session);
+  const bProj=make('span','Project: '+(bRoot?.name||v.session||'none'),banner);if(bRoot?.path)bProj.title=bRoot.path;
+  make('span','Mode: '+(SCOUT_MODES[scoutMode()]||scoutMode()),banner);
+  const bDrive=m.proposer?.drive;if(bDrive)make('span','Drive: '+bDrive,banner);
+  const bDoing=(worker.last?.state||'').replace(/_/g,' ');
+  make('span','Doing: '+(bDoing||(worker.running?'scouting':'nothing'))+(worker.last?.detail?' · '+worker.last.detail:''),banner);
+  if(m.cursor?.path)make('span','File: '+m.cursor.path+(m.cursor.exhausted?' (pass complete)':''),banner);
   const head=make('div');head.className='scout-header';
   const pick=make('select',undefined,head);pick.title='Project folder the Proposer runs in';pick.disabled=v.inflight;
   const current=make('option','Selected session'+(names[session]?' ('+names[session]+')':''),pick);current.value='';
@@ -878,6 +903,16 @@ function paintScout(){
   pause.disabled=v.inflight||!worker.running||!!worker.pausing;
   const stop=button(worker.stopping?'Stopping…':'Stop',()=>act('scoutstop'),head);
   stop.disabled=v.inflight||!!worker.stopping||(!worker.running&&worker.last?.state!=='paused');
+  // Auto/Manual drive toggle and 7-day stats from the scoutqueue reply's proposer block (null when unreadable).
+  const proposer=m.proposer&&typeof m.proposer==='object'?m.proposer:null,drive=proposer?.drive;
+  const driveBtn=button(drive==='auto'?'Auto':drive==='manual'?'Manual':'Auto/Manual',
+    ()=>act('proposerdrive',{value:drive==='auto'?'manual':'auto'}),head);
+  driveBtn.title='Proposer drive (click to switch Auto/Manual)';
+  driveBtn.disabled=v.inflight||(drive!=='auto'&&drive!=='manual');
+  if(proposer?.stats){
+    const st=proposer.stats,pr=typeof st.precision==='number'?Math.round(st.precision*100):'–';
+    make('span',`last 7 days: ${st.passes??0} passes, ${st.kept??0} kept, ${pr}% precision`,head);
+  }
   function pausedButtons(g,id,parent){
     make('div',`${g.stage}: ${g.reason} · ${g.ticket?.id||''} ${g.ticket?.state||g.ticket?.status||''}${g.ticket?.error?' · Reporting error: '+g.ticket.error:''}`,parent);
     const resume=button('Resume',()=>{if(g.ticket?.state==='closed'||confirm('The incident is not closed. Retry this step anyway?'))act('scoutresume',{proposal:id});},parent);
@@ -908,7 +943,18 @@ function paintScout(){
   }
   if(tab==='waiting'){
     const list=make('div');list.className='scout-list';
-    for(const p of rows){const b=button(scoutLabel(p),()=>act('scoutdetail',{proposal:p.id},true),list);if(p.id===v.open)b.classList.add('active');}
+    for(const p of rows){
+      const row=make('div',undefined,list);row.className='scout-row';
+      const b=button('',()=>act('scoutdetail',{proposal:p.id},true),row);
+      // Card: kind badge, title, monospace path; the plain label stays as the tooltip and aria-label.
+      b.title=scoutLabel(p);b.setAttribute('aria-label',scoutLabel(p));
+      if(p.kind)make('span',String(p.kind),b).className='scout-badge';
+      make('span',(p.score==null?'':'['+p.score+' '+(p.category||'-')+'] ')+(p.title||''),b).className='scout-title';
+      const ps=(Array.isArray(p.paths)?p.paths:[]).filter(Boolean).join(' + ');
+      if(ps)make('span',ps,b).className='scout-path';
+      if(p.id===v.open)b.classList.add('active');
+      button('Dismiss',()=>act('scoutdismiss',{proposal:p.id}),row);
+    }
     if(!rows.length)make('div','No proposals waiting',list);
   }else if(tab==='progress'||tab==='finished'||tab==='reviewdrop'||tab==='paused'){
     const list=make('div');list.className='scout-list';
@@ -1124,7 +1170,7 @@ function termSize(){
   if(!terminalShown())return {};
   const area=document.getElementById('terminal'),cell=cellSize(term.options.fontSize);
   if(!area.clientWidth||!area.clientHeight)return {};
-  return {cols:Math.max(2,Math.min(1000,Math.floor((area.clientWidth-20)/cell.w))),rows:Math.max(2,Math.min(500,Math.floor((area.clientHeight-16)/cell.h)))};
+  return {cols:Math.max(2,Math.min(1000,Math.floor((area.clientWidth-20)/cell.w))),rows:Math.max(2,Math.min(500,Math.floor((area.clientHeight-16)/cell.h)+(window.HX?.footRows||0)))};
 }
 // `why` goes to the backend's redraw log (state/console_redraw.log) so a flicker can be traced to its trigger.
 function openSession(why){return send('open',{...termSize(),why});}
@@ -1218,7 +1264,10 @@ function emptyPanes(){
   if(!alertCount(alertList))out.add('alerts');
   const v=scoutView||{},m=v.snapshot||{};
   const proposals=Array.isArray(m.proposals)?m.proposals:[];
-  if(!proposals.length&&!v.inflight&&!m.worker?.running)out.add('scout');
+  // Collapse only a loaded Proposer that has never run in this view: no proposals, no worker state (running or a
+  // last step), nothing in flight. A pass that cycles running/idle, or any state, keeps the pane open; before this
+  // it flipped between the chip and the full pane (drive manual is the owner's setting, so drive is no gate).
+  if(v.snapshot&&!proposals.length&&!v.inflight&&!m.worker?.running&&!m.worker?.last&&!m.worker?.pausing&&!m.worker?.stopping)out.add('scout');
   return out;
 }
 function sameEmptySet(a,b){
@@ -1382,6 +1431,7 @@ function renderSystem(m){
   if(!logAI){const first=logSources.find(x=>x.log);if(first)logAI=first.name;}
   if(paneOn)tailClaim();else if(logOpen)setLogs(false);
 }
+let forecastMap={},forecastAt=0;
 let limitsData=null;
 function windowName(min){return min===300?'5-hour limit':min===10080?'Weekly limit':min%1440===0?`${min/1440}-day limit`:min%60===0?`${min/60}-hour limit`:`${min}-minute limit`;}
 function until(sec){
@@ -1395,7 +1445,7 @@ const meterStore=new MeterStore(),pollRequests=new Map();
 function applyMeterChanges(names){
   if(!names||!names.length)return;
   const set=new Set(names);
-  if(set.has('claude')||set.has('codex')||set.has('gemini')||set.has('gemini_plan')){
+  if(set.has('claude')||set.has('codex')||set.has('gemini')||set.has('gemini_plan')||set.has('colab')){
     claudeData=meterStore.get('claude');limitsData=meterStore.get('codex');
     geminiData=meterStore.get('gemini');geminiPlan=meterStore.get('gemini_plan');
     renderAllowance();teleUsage();
@@ -1423,11 +1473,11 @@ function renderClaude(){teleUsage();renderAllowance();}
 function renderAllowance(){
   const box=document.getElementById('allow-bars'),asof=document.getElementById('allow-asof'),now=Date.now()/1000;
   const plan=document.getElementById('claude-plan');if(plan)plan.textContent=claudeData&&claudeData.plan||'';
-  const rows=allowanceModel(claudeData,limitsData,now,geminiData,geminiPlan);
+  const rows=allowanceModel(claudeData,limitsData,now,geminiData,geminiPlan,meterStore.get('colab'));
   box.replaceChildren();
   if(!rows.length)box.innerHTML='<div class="muted">No usage data yet (Claude /usage capture, Codex session log, Gemini request log).</div>';
   // Pairs: each group is one card of paired 5h / weekly bars.
-  for(const group of ['Claude','Codex','Gemini Pro','Gemini']){
+  for(const group of ['Claude','Codex','Gemini Pro','Gemini','Colab']){
     const items=rows.filter(r=>r.group===group);if(!items.length)continue;
     const card=document.createElement('div');card.className='allow-card';
     const head=document.createElement('div');head.className='allow-head';head.textContent=group;card.appendChild(head);
@@ -1706,7 +1756,7 @@ async function connect(g){
   stopReattach();generation=g;online=true;pane=null;logStarted=false;comfyStarted=false;show();
   await send('hello');
   sendNotifyPrefs();
-  pollMeter('limits',['claude','codex','gemini','gemini_plan']).catch(()=>{});
+  pollMeter('limits',['claude','codex','gemini','gemini_plan','colab']).catch(()=>{});
   pollMeter('system',['system']).catch(()=>{});
   for(const id of shownFeeds()){const feed=feeds.get(id);if(feed)feed.onShow();}
   if(paneOn){tailClaim(true);return;}
@@ -1722,7 +1772,11 @@ window.HX={
   permissionRequest:feedRequest,generation:()=>generation,
   paneMode,showFeed,hideFeed,feedShown,feeds,terminalEl:document.getElementById('terminal'),terminalShown,tailOwner:()=>paneOn?feedSet.tailOwner():null,
   fit,fitLogs,send,feedRequest,open,session:()=>session,sessions:()=>hxSessions,statusBy,names,online:()=>online,
-  allowance:()=>{expireMeters(Date.now());return allowanceModel(claudeData,limitsData,Date.now()/1000,geminiData,geminiPlan);},fleet:()=>{expireMeters(Date.now());return fleetRows(fleetSessions,Date.now()/1000);},
+  forecast:()=>Date.now()-forecastAt>300000?{}:forecastMap,
+  allowance:()=>{expireMeters(Date.now());return allowanceModel(claudeData,limitsData,Date.now()/1000,geminiData,geminiPlan,meterStore.get('colab'));},fleet:()=>{expireMeters(Date.now());return fleetRows(fleetSessions,Date.now()/1000);},
+  colab:()=>{expireMeters(Date.now());return meterStore.get('colab');},
+  colabRequest:()=>feedRequest('colab'),
+  colabAct:(kind,job)=>feedRequest('colab'+kind,{job}),
   alerts:()=>alertList.slice(),alertCount:()=>alertCount(alertList),recordAlert,lastDecision:()=>ld.data,
   get commands(){return commandCatalog;},typeCommand,openSettings,setHelp,setLogs,openLog,
   tmuxWindows:()=>hxStatus,bootState,spendGuard:()=>spendBanner,
@@ -1730,17 +1784,40 @@ window.HX={
   conn:()=>connModel({online,session,name:names[session]||'',text:connMsg}),
   menu:()=>menuModel(commandCatalog,{type:typeCommand,terminal:()=>selectFeed(null),route:()=>{const v=window.HX&&window.HX.routeView;if(v&&typeof v.open==='function')v.open();},logs:()=>setLogs(logOpen),palette:openPalette,settings:openSettings}),
   logState:()=>({name:logAI,job:logJob,open:logOpen})};
+window.HX.term=term;
+// mc_boot.js is a deferred module, so its boot promise exists by DOMContentLoaded. mc_footer sets footRows on mount.
+document.addEventListener('DOMContentLoaded',()=>{window.__mcBoot?.then(()=>{if(window.HX.footRows)fit();});});
 // <status-gone>
 const goneSessions = new Set();
 function markSessionGone(name){if(name)goneSessions.add(name);}
 function clearSessionGone(name){goneSessions.delete(name);}
 function shouldPollStatus(name){return Boolean(name)&&!goneSessions.has(name);}
 // </status-gone>
+// <ui-view>
+// 'ui' frame {type:'ui', view} -> actions. Layout views use the #layouts data-l names; route/colab close the other first, office closes both.
+const UI_VIEW_LAYOUTS={terminal:'focus',ops:'ops',voice:'voice',night:'night'};
+function uiFrameToActions(m){
+  if(!m||typeof m!=='object'||m.type!=='ui'||typeof m.view!=='string')return [];
+  const v=m.view;
+  if(Object.prototype.hasOwnProperty.call(UI_VIEW_LAYOUTS,v))return [{kind:'layout',name:UI_VIEW_LAYOUTS[v]}];
+  if(v==='route')return [{kind:'colab',op:'close'},{kind:'route',op:'open'}];
+  if(v==='office')return [{kind:'colab',op:'close'},{kind:'route',op:'close'},{kind:'office',op:'open'}];
+  if(v==='colab')return [{kind:'route',op:'close'},{kind:'colab',op:'open'}];
+  return [];
+}
+function applyUiActions(actions,HX){
+  if(!HX)return;
+  for(const a of actions){
+    if(a.kind==='layout'){const p=HX.panes;if(p&&typeof p.setLayout==='function')p.setLayout(a.name);}
+    else{const v=a.kind==='route'?HX.routeView:a.kind==='office'?HX.officeView:a.kind==='colab'?HX.colabView:null;if(v&&typeof v[a.op]==='function')v[a.op]();}
+  }
+}
+// </ui-view>
 const statusRequests = new Map();
 (async()=>{
   await listen('bridge-status',({payload:m})=>{
     if(m.online)connect(m.generation).catch(e=>show(String(e)));
-    else{stopReattach();online=false;pane=null;logStarted=false;coreScene?.setSelected(false);voiceLoading?.then(v=>v?.stop());failMeters(['claude','codex','gemini','gemini_plan','system','comfy','status']);show();}
+    else{stopReattach();online=false;pane=null;logStarted=false;coreScene?.setSelected(false);voiceLoading?.then(v=>v?.stop());failMeters(['claude','codex','gemini','gemini_plan','colab','system','comfy','status']);show();}
   });
   await listen('backend-frame',({payload:m})=>{
     if(m.generation===generation){
@@ -1754,7 +1831,8 @@ const statusRequests = new Map();
 
     if(m.generation!==generation)return;
     if(m.type==='reload'){location.reload();return;}
-    if(m.type==='restart'){stopReattach();online=false;pane=null;coreScene?.setSelected(false);voiceLoading?.then(v=>v?.stop());failMeters(['claude','codex','gemini','gemini_plan','system','comfy','status']);show('backend restarting');return;}
+    if(m.type==='ui'){applyUiActions(uiFrameToActions(m),window.HX);return;}
+    if(m.type==='restart'){stopReattach();online=false;pane=null;coreScene?.setSelected(false);voiceLoading?.then(v=>v?.stop());failMeters(['claude','codex','gemini','gemini_plan','colab','system','comfy','status']);show('backend restarting');return;}
     if(m.type==='updating'){if(m.active)bootState('Updating console');else if(booted)bootState(null);return;}
     receiveFeed(m);
     if(m.type==='voice_ready'&&voiceWanted)voiceLoading?.then(v=>{if(voiceWanted)v?.start(m.port,m.token);});
@@ -1788,6 +1866,8 @@ const statusRequests = new Map();
       claudeData=meterStore.receive('claude',m.claude||null,nowMs);
       geminiData=meterStore.receive('gemini',m.gemini||null,nowMs);
       geminiPlan=meterStore.receive('gemini_plan',m.gemini_plan||null,nowMs);
+      meterStore.receive('colab',m.colab,nowMs);
+      forecastMap=m.forecast&&typeof m.forecast==='object'?m.forecast:{};forecastAt=nowMs;
       renderLimits();renderClaude();
     }else if(m.type==='git'){renderGit(m);
     }else if(m.type==='system'){if(m.id!=null)pollRequests.delete(m.id);renderSystem(meterStore.receive('system',m,Date.now()));
@@ -1837,7 +1917,7 @@ const statusRequests = new Map();
   const info=await launchInfo;preferred=info.session;
   if(info.generation!==null)await connect(info.generation);
   setInterval(()=>{expireMeters(Date.now());if(online){pollMeter('inventory',['status']).catch(()=>{});pollMeter('system',['system']).catch(()=>{});}},5000);
-  setInterval(()=>{expireMeters(Date.now());if(online)pollMeter('limits',['claude','codex','gemini','gemini_plan']).catch(()=>{});},60000);
+  setInterval(()=>{expireMeters(Date.now());if(online)pollMeter('limits',['claude','codex','gemini','gemini_plan','colab']).catch(()=>{});},60000);
   setInterval(()=>{if(online&&shouldPollStatus(session)){const id=++request,target=session;statusRequests.set(id,target);if(statusRequests.size>64)statusRequests.delete(statusRequests.keys().next().value);send('status',{id}).catch(()=>statusRequests.delete(id));}},2000);
 })().catch(e=>show(String(e)));
 

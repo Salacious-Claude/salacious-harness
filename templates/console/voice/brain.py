@@ -4,11 +4,12 @@ Standard library only. The chat backend is an injected callable
 chat(messages, model) -> iterable of text tokens; the default talks to Ollama.
 """
 import json
+import os
 import re
 import time
 import urllib.request
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+OLLAMA_URL = os.environ.get("JARVIS_OLLAMA_URL") or "http://127.0.0.1:11434/api/chat"
 MODEL = "hf.co/empero-ai/Qwen3.8-4B-Distill-GGUF:Q4_K_M"  # owner 2026-11-22: 4B distill, CPU mode
 KEEP_ALIVE = "30m"
 OPTIONS = {"num_gpu": 0}  # CPU mode: no layers on the GPU (VRAM stays free for ComfyUI/llama-qwen)

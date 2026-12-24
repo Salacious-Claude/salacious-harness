@@ -52,4 +52,34 @@ body.route-on main{display:none}
 .rt-pick-set,.rt-pick-clear{padding:5px 12px;cursor:pointer;color:var(--ink);background:var(--glass);border:1px solid var(--edge);border-radius:7px;font:600 12px var(--sans)}
 .rt-pick-set:hover:not(:disabled),.rt-pick-clear:hover:not(:disabled){border-color:var(--ink)}
 .rt-pick-set:disabled,.rt-pick-clear:disabled{opacity:.45;cursor:not-allowed}
-.rt-pick-slot:has(+ .rt-view-slot .rt-back){display:none}
+.rt-time{font:11px var(--mono);color:var(--dim)}
+.rt-run .rt-time{margin-left:6px}
+div.rt-time{margin:0 0 8px}
+
+/* Phase 6: run list reads as a table: pill statuses, tabular metrics, crisp rows. */
+.rt-run{align-items:center;padding:8px 12px;border-radius:10px;font-variant-numeric:tabular-nums;transition:border-color .15s var(--ease),background .15s var(--ease)}
+.rt-run:hover{background:var(--glass-hi)}
+.rt-run.rt-live-row{border-left:3px solid var(--accent)}
+.rt-status{border-radius:999px;padding:2px 9px;font:600 10px var(--mono);letter-spacing:.08em;text-transform:uppercase;background:color-mix(in srgb,currentColor 10%,transparent)}
+.rt-counts,.rt-id{font-variant-numeric:tabular-nums}
+.rt-details{border-radius:12px}
+.rt-back{border-radius:999px}
+@media (prefers-reduced-motion:reduce){.rt-run{transition:none}}
+
+/* Phase 6b: filter toolbar, collapsible Next Run, slide-over run detail. */
+.rt-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 8px}
+.rt-filter-q{flex:1 1 140px;min-width:0;box-sizing:border-box;padding:5px 10px;color:var(--ink);background:var(--glass);border:1px solid var(--edge);border-radius:999px;font:12px var(--sans)}
+.rt-filter-q:focus{outline:none;border-color:var(--accent)}
+.rt-chip{padding:3px 10px;cursor:pointer;color:var(--dim);background:transparent;border:1px solid var(--edge);border-radius:999px;font:600 11px var(--sans)}
+.rt-chip:hover{color:var(--ink);border-color:var(--ink)}
+.rt-chip.on{color:var(--accent);border-color:var(--accent);background:var(--glass-hi)}
+.rt-next-toggle{display:flex;align-items:center;gap:6px;width:100%;box-sizing:border-box;margin:0 0 6px;padding:5px 10px;cursor:pointer;color:var(--dim);background:var(--glass);border:1px solid var(--edge);border-radius:8px;font:600 11px var(--sans);text-align:left}
+.rt-next-toggle::before{content:'\25BE';display:inline-block;transition:transform .15s}
+.rt-next-toggle.closed::before{transform:rotate(-90deg)}
+.rt-next-toggle:hover{color:var(--ink)}
+.rt-pick-slot.rt-collapsed{display:none}
+.rt-pick-slot .rt-pick-head{display:none}
+.rt-detail-slot:has(.rt-back){position:fixed;top:0;right:0;bottom:0;width:min(560px,92vw);z-index:30;box-sizing:border-box;padding:12px 14px;overflow:auto;background:var(--glass-hi);border-left:1px solid var(--edge);box-shadow:-12px 0 32px rgba(0,0,0,.35);animation:rt-slide .18s ease-out}
+.rt-detail-slot:has(.rt-back) .rt-back{position:sticky;top:0}
+@keyframes rt-slide{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
+@media (prefers-reduced-motion:reduce){.rt-detail-slot:has(.rt-back){animation:none}.rt-next-toggle::before{transition:none}}

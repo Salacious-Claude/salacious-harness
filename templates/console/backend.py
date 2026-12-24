@@ -5,6 +5,7 @@ Events: inventory, snapshot, output, panes, opened, ack, error, limits, system, 
 Queue overflow fails the connection; consumers must reconnect and resnapshot.
 """
 import importlib.util
+import inspect
 import heapq
 import py_compile
 import tempfile
@@ -16,6 +17,7 @@ import secrets
 import select
 import urllib.request
 import base64
+import functools
 import glob
 import json
 import math
@@ -427,9 +429,28 @@ def tmux_gone(stderr_text) -> bool:
     return any(marker in text for marker in _TMUX_GONE_MARKERS)
 
 
+_SESSION_API = None
+
+
+def _session_api():
+    """session_api.py, the one module that runs tmux: HARNESS_DIR/harness in the repo, HARNESS_DIR when installed."""
+    global _SESSION_API
+    if _SESSION_API is None:
+        import importlib.util
+        for d in (os.path.join(HARNESS_DIR, 'harness'), HARNESS_DIR):
+            path = os.path.join(d, 'session_api.py')
+            if os.path.isfile(path):
+                spec = importlib.util.spec_from_file_location('_backend_session_api', path)
+                _SESSION_API = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(_SESSION_API)
+                break
+        else:
+            raise FileNotFoundError('session_api.py not found')
+    return _SESSION_API
+
+
 def tmux(*args):
-    result = subprocess.run(['tmux', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            timeout=5)
+    result = _session_api().raw_bytes(*args, timeout=5)
     if result.returncode:
         message = 'tmux command failed: ' + args[0]
         if tmux_gone(getattr(result, 'stderr', None)):
@@ -1416,6 +1437,166 @@ def project_models(root, main_live=None, now=None, main_effort=None):
     return out
 
 
+# ---------------------------------------------------------------- model chip and provider switch controls
+# The owner changes a role's model/effort/fallback or a provider switch from the header. Every value is checked
+# against an allow-list here, then hx runs from an argument list (shell=False). The lists mirror
+# templates/harness/harness.py (MODEL_ROLES, EFFORTS, _claude_model) and templates/harness/providers.py (NAMES).
+SETTABLE_MODELS = ('inherit', 'haiku', 'sonnet', 'opus', 'fable', 'opusplan')
+SETTABLE_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max', 'none')
+PROVIDER_SWITCHES = ('codex', 'gemini', 'gemini_free')   # claude is the main model: no switch
+HX_SECONDS = 30.0
+
+
+def _allowed(value, allowed, what):
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError('unknown %s' % what)
+    return value
+
+
+def _on_off(on):
+    if on is not True and on is not False:
+        raise ValueError('on must be true or false')
+    return 'on' if on else 'off'
+
+
+def build_models_set_argv(role, model, effort):
+    """["./hx","models","set",role,"--model",model,"--effort",effort]; ValueError outside the allow-lists."""
+    _allowed(role, MODEL_ROLES, 'role')
+    _allowed(model, SETTABLE_MODELS, 'model')
+    _allowed(effort, SETTABLE_EFFORTS, 'effort')
+    if role == 'main' and model == 'inherit':
+        raise ValueError('main cannot inherit')
+    return ['./hx', 'models', 'set', role, '--model', model, '--effort', effort]
+
+
+def build_models_fallback_argv(role, on):
+    """["./hx","models","fallback","on"|"off",role]; ValueError for an unknown role or a non-bool ON."""
+    _allowed(role, MODEL_ROLES, 'role')
+    return ['./hx', 'models', 'fallback', _on_off(on), role]
+
+
+def build_provider_switch_argv(name, on):
+    """["./hx","provider","on"|"off",name]; ValueError for a name outside codex, gemini, gemini_free."""
+    _allowed(name, PROVIDER_SWITCHES, 'provider')
+    return ['./hx', 'provider', _on_off(on), name]
+
+
+def models_project_dir(project):
+    """The project directory PROJECT names (an absolute path, or a tmux session); ValueError when it is not one."""
+    if not isinstance(project, str) or not project or '\0' in project:
+        raise ValueError('unknown project')
+    root = os.path.abspath(project) if os.path.isabs(project) else session_project(project, fallback=False)
+    if not root or not os.path.isfile(os.path.join(root, '.claude', 'harness', 'config.json')):
+        raise ValueError('unknown project')
+    return root
+
+
+def run_hx(argv, cwd, run=None):
+    """Run a built hx ARGV in CWD: {"ok": True}, or {"ok": False, "error": text} on a failed start or exit."""
+    try:
+        done = (run or subprocess.run)(argv, cwd=cwd, shell=False, timeout=HX_SECONDS, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except subprocess.TimeoutExpired:
+        return dict(ok=False, error='hx timed out')
+    except OSError as exc:
+        return dict(ok=False, error=str(exc)[:300])
+    if done.returncode:
+        text = b''
+        for stream in (done.stderr, done.stdout):
+            text = text or (stream.strip() if isinstance(stream, bytes) else str(stream or '').strip().encode())
+        return dict(ok=False, error=text.decode('utf-8', 'replace')[-300:] or 'hx exited %d' % done.returncode)
+    return dict(ok=True)
+
+
+def _api_body(body):
+    if not isinstance(body, dict):
+        raise ValueError('body must be a JSON object')
+    return body
+
+
+def api_models_set(body, run=None):
+    """POST /api/models/set {project, role, model, effort}."""
+    try:
+        body = _api_body(body)
+        argv = build_models_set_argv(body.get('role'), body.get('model'), body.get('effort'))
+        cwd = models_project_dir(body.get('project'))
+    except ValueError as exc:
+        return dict(ok=False, error=str(exc))
+    MODELS_CACHE.pop(cwd, None)
+    return run_hx(argv, cwd, run)
+
+
+def api_models_fallback(body, run=None):
+    """POST /api/models/fallback {project, role, on}."""
+    try:
+        body = _api_body(body)
+        argv = build_models_fallback_argv(body.get('role'), body.get('on'))
+        cwd = models_project_dir(body.get('project'))
+    except ValueError as exc:
+        return dict(ok=False, error=str(exc))
+    return run_hx(argv, cwd, run)
+
+
+def api_provider_switch(body, run=None):
+    """POST /api/provider/switch {name, on}. The switch is machine-wide; hx runs from the console's project."""
+    try:
+        body = _api_body(body)
+        argv = build_provider_switch_argv(body.get('name'), body.get('on'))
+    except ValueError as exc:
+        return dict(ok=False, error=str(exc))
+    return run_hx(argv, PROJECT, run)
+
+
+def api_models_state(query, run=None):
+    """GET /api/models/state?project=P: the allow-lists and {role: fallback on} from config.json models.on_fallback."""
+    root = models_project_dir(_api_body(query).get('project'))
+    try:
+        with open(os.path.join(root, '.claude', 'harness', 'config.json')) as f:
+            on = (json.load(f).get('models') or {}).get('on_fallback') or []
+    except (OSError, ValueError, AttributeError):
+        on = []
+    on = on if isinstance(on, list) else []
+    return dict(roles=list(MODEL_ROLES), models=list(SETTABLE_MODELS), efforts=list(SETTABLE_EFFORTS),
+                fallback={role: role in on for role in MODEL_ROLES})
+
+
+def api_provider_switches(query=None, run=None):
+    """GET /api/providers/switches: {name: {"on": bool}}. Reads the machine-wide switch file only (a name in it is
+    off; a missing or broken file turns nothing off); writes nothing and starts no process."""
+    path = os.path.expanduser(os.environ.get('HARNESS_PROVIDERS_FILE') or '~/.claude/harness-providers-off.json')
+    try:
+        with open(path) as f:
+            off = json.load(f)
+    except (OSError, ValueError):
+        off = {}
+    off = off if isinstance(off, dict) else {}
+    return {name: dict(on=name not in off) for name in PROVIDER_SWITCHES}
+
+
+API_ROUTES = {
+    ('POST', '/api/models/set'): api_models_set,
+    ('POST', '/api/models/fallback'): api_models_fallback,
+    ('POST', '/api/provider/switch'): api_provider_switch,
+    ('GET', '/api/models/state'): api_models_state,
+    ('GET', '/api/providers/switches'): api_provider_switches,
+}
+
+
+def api_request(method, path, body=None, run=None):
+    """Answer one METHOD PATH request. A GET takes its arguments from the query string (or BODY), a POST from BODY.
+    ValueError for an unknown route or a bad GET argument."""
+    if not isinstance(method, str) or not isinstance(path, str):
+        raise ValueError('unknown api route')
+    parts = urllib.parse.urlsplit(path)
+    route = API_ROUTES.get((method, parts.path))
+    if route is None:
+        raise ValueError('unknown api route')
+    if method == 'GET':
+        query = {k: v[-1] for k, v in urllib.parse.parse_qs(parts.query).items()}
+        body = dict(body if isinstance(body, dict) else {}, **query)
+    return route(body, run)
+
+
 def route_model(root):
     """(author, mtime, effort) of the last slice of the newest ./hx route run report, else (None, None, None). Owner
     2026-11-21: the chips showed only Claude subagents, so route run workers (neon, sol, ...) never appeared. EFFORT:
@@ -1444,8 +1625,162 @@ def route_model(root):
     return None, None, None
 
 
+def _read_parked(project_path, now=None):
+    """Park state of a project from <project>/.claude/harness/state/parked, else None. Never raises.
+    words[0] = wake epoch seconds (0 = no wake time), words[1] == 'owner' marks an owner park. A missing,
+    unreadable, empty or garbage file is not parked; a timed (non-owner) park whose time has passed is not parked."""
+    try:
+        with open(os.path.join(project_path, '.claude', 'harness', 'state', 'parked')) as f:
+            words = f.read().split()
+        if not words:
+            return None
+        until = int(words[0])
+        owner = len(words) > 1 and words[1] == 'owner'
+        if until > 0 and not owner and until <= (time.time() if now is None else now):
+            return None
+        return dict(owner=owner, until=until)
+    except Exception:
+        return None
+
+
+def _announce_path():
+    """Put announce.py's directory on sys.path: HARNESS_DIR when installed, HARNESS_DIR/harness in the repo."""
+    for d in (os.path.join(HARNESS_DIR, 'harness'), HARNESS_DIR):
+        if os.path.isfile(os.path.join(d, 'announce.py')) and d not in sys.path:
+            sys.path.insert(0, d)
+
+
+def archived_reply():
+    try:
+        _announce_path()
+        import announce
+        names = announce.read_archived()
+        exists = os.path.isfile(os.path.join(announce.state_dir(), 'archived.json'))
+        return dict(names=names, exists=bool(exists))
+    except Exception:
+        return dict(names=[], exists=False)
+
+
+def archivedset_reply(m):
+    names = m.get('names') if isinstance(m, dict) else None
+    if not isinstance(names, list):
+        return dict(type='error', reason='names must be a list')
+    for n in names:
+        if not isinstance(n, str) or not n or '/' in n or '\n' in n:
+            return dict(type='error', reason='bad archived session name')
+    try:
+        _announce_path()
+        import announce
+        announce.write_archived(names)
+    except Exception as exc:
+        return dict(type='error', reason=('archive write failed: %s' % exc)[:300])
+    return dict(ok=True, names=names)
+
+
+def proposer_block():
+    """Scoutqueue 'proposer' key: drive plus 7-day stats; None when any part of the read fails."""
+    try:
+        _announce_path()
+        import proposer_daemon
+        import proposer_profile
+        drive = proposer_daemon.get_drive()
+        home = proposer_daemon.home_dir()
+        roots = list(proposer_daemon.load_projects(home))
+        raw = proposer_profile.stats(home, roots, days=7)
+        useful = sum(b['useful'] for b in raw['by_category'].values())
+        not_useful = sum(b['not_useful'] for b in raw['by_category'].values())
+        precision = (useful / (useful + not_useful)) if (useful + not_useful) else None
+        return dict(drive=drive, stats=dict(days=7, passes=raw['passes'], kept=raw['kept'], precision=precision))
+    except Exception:
+        return None
+
+
+def console_proposer_ensure():
+    """Start the proposer daemon for this project when enabled and the drive is 'auto'; never raises."""
+    try:
+        _announce_path()
+        import providers
+        import proposer_daemon
+        if not providers.proposer_enabled():
+            return
+        if proposer_daemon.get_drive() != 'auto':
+            return
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        proposer_daemon.ensure(root, harness_version())
+    except Exception as exc:
+        try:
+            print('console proposer ensure failed: %s' % ' '.join(str(exc).split())[:300], file=sys.stderr)
+        except Exception:
+            pass
+
+
+def proposerdrive_reply(m):
+    value = m.get('value') if isinstance(m, dict) else None
+    if not isinstance(value, str) or value not in ('auto', 'manual'):
+        return dict(type='error', reason="value must be 'auto' or 'manual'")
+    try:
+        _announce_path()
+        import proposer_daemon
+        proposer_daemon.set_drive(value)
+        drive = proposer_daemon.get_drive()
+    except Exception as exc:
+        return dict(type='error', reason=('proposer drive write failed: %s' % exc)[:300])
+    return dict(ok=True, drive=drive)
+
+
+def _live_route_run(path):
+    """Newest live route run id under <path>/.claude/harness/state/route/runs, else '' (read-only, never raises)."""
+    try:
+        names = [n for n in os.listdir(os.path.join(path, '.claude', 'harness', 'state', 'route', 'runs'))
+                 if re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9]+', n)]
+        names.sort(key=lambda n: (n[:15], int(n[16:])), reverse=True)  # same order as routeruns_reply
+        return next((n for n in names if _route_run_alive(n)), '')
+    except (OSError, ValueError):
+        return ''
+
+
+try:
+    _token_ledger_spec = importlib.util.spec_from_file_location(
+        '_console_token_ledger', os.path.join(os.path.dirname(__file__), 'token_ledger.py'))
+    _token_ledger_mod = importlib.util.module_from_spec(_token_ledger_spec)
+    _token_ledger_spec.loader.exec_module(_token_ledger_mod)
+    token_ledger = _token_ledger_mod
+except Exception:
+    token_ledger = None
+
+
+def _token_week_start(now=None):
+    """Epoch seconds for the start of the current Claude weekly window (resets_at - 7 days, else now - 7 days)."""
+    current = time.time() if now is None else now
+    fallback = current - 7 * 86400
+    try:
+        usage = claude_usage()
+        windows = usage.get('windows') if isinstance(usage, dict) else None
+        for w in windows or ():
+            if isinstance(w, dict) and w.get('name') == 'This week':
+                raw = w.get('resets_at')
+                resets_at = _parse_source_ts(raw)
+                if resets_at is None and isinstance(raw, str):
+                    try:
+                        resets_at = finite_or_none(float(raw.strip()))
+                    except ValueError:
+                        resets_at = None
+                if resets_at is not None and resets_at > current:
+                    return resets_at - 7 * 86400
+                break
+    except Exception:
+        pass
+    return fallback
+
+
 def inventory():
     global _status_socket
+    try:
+        _announce_path()
+        import announce
+        archived = set(announce.read_archived())
+    except Exception:
+        archived = set()
     try:
         lines = tmux('list-sessions', '-F', '#{session_id} #{q:session_name} #{q:session_path}').decode().splitlines()
     except ValueError:
@@ -1468,7 +1803,9 @@ def inventory():
         sid, name, path = shlex.split(line)
         result.append(dict(session=sid, name=name, path=path,
                            attention=attention.get(sid, ('', None))[0], attention_since=attention.get(sid, ('', None))[1],
-                           harness=os.path.isdir(os.path.join(path, '.claude', 'harness'))))
+                           harness=os.path.isdir(os.path.join(path, '.claude', 'harness')),
+                           parked=_read_parked(path), archived=name in archived,
+                           route_run=_live_route_run(path)))
     if result:
         record_open_sessions([row['name'] for row in result])  # never raises
     for row in result:
@@ -1478,6 +1815,31 @@ def inventory():
             row['ceiling'], row['cp_time'] = info['ceiling'], info['cp_time']
             row['models'] = project_models(row['path'], (row['status'] or {}).get('model'),
                                            main_effort=(row['status'] or {}).get('effort'))
+    try:
+        harness_rows = [row for row in result if row['harness']]
+        if harness_rows:
+            for row in harness_rows:
+                row['tokens'] = None
+            if token_ledger is not None:
+                ledger_res = token_ledger.query(
+                    list(dict.fromkeys(row['path'] for row in harness_rows)),
+                    _token_week_start())
+                if isinstance(ledger_res, dict) and isinstance(ledger_res.get('projects'), dict):
+                    complete = bool(ledger_res.get('complete'))
+                    projects = ledger_res['projects']
+                    for row in harness_rows:
+                        entry = projects.get(row['path'])
+                        if isinstance(entry, dict):
+                            row['tokens'] = {
+                                'lifetime': entry.get('lifetime'),
+                                'week': entry.get('week'),
+                                'week_new': entry.get('week_new'),
+                                'week_cached': entry.get('week_cached'),
+                                'share_pct': entry.get('share_pct'),
+                                'complete': complete,
+                            }
+    except Exception:
+        pass
     return result
 
 
@@ -1491,6 +1853,11 @@ class Control:
         self.ready = False
         self.buffer = []
         self.buffer_size = 0
+        # While a snapshot runs: the capture-pane answer queue, and whether its reply has been read. Output read
+        # before that reply is in the capture; output after it is held and sent after the snapshot.
+        self.capture_answer = None
+        self.capture_after = False
+        self.snap_lock = threading.Lock()  # one snapshot at a time: a second would reset the first one's hold
         self.layouts = {}
         self.state_lock = threading.RLock()
         self.pane = None
@@ -1500,8 +1867,7 @@ class Control:
         # Allowed pane ids for input/paste; the reader marks it dirty on pane/window notifications.
         self.pane_lock = threading.Lock()
         self.pane_ids, self.pane_stamp, self.pane_dirty = frozenset(), 0.0, True
-        self.proc = subprocess.Popen(['tmux', '-C', 'attach-session', '-t', session],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.proc = _session_api().control_attach(session)
         threading.Thread(target=self.reader, daemon=True).start()
 
     def invalidate_panes(self):
@@ -1543,20 +1909,29 @@ class Control:
             self.command('select-window -t ' + pane)
 
     def command(self, command, timeout=5):
-        answer = queue.Queue(1)
+        return self.commands([command], timeout)[0]
+
+    def commands(self, commands, timeout=5, first=None):
+        """Send commands as one tmux command line (' ; '): tmux runs them in one go, with no pane output parsed
+        between them, and answers each in its own block. first: the answer queue for the first command."""
+        answers = [first or queue.Queue(1)] + [queue.Queue(1) for _ in commands[1:]]
         with self.lock:
-            self.pending.put_nowait(answer)
-            self.proc.stdin.write(command.encode() + b'\n')
+            for answer in answers:
+                self.pending.put_nowait(answer)
+            self.proc.stdin.write(' ; '.join(commands).encode() + b'\n')
             self.proc.stdin.flush()
-        try:
-            failed, lines = answer.get(timeout=timeout)
-        except queue.Empty:
-            # The answer stays queued in self.pending: the reader still pops it for the late reply and
-            # discards it there (nobody reads this queue any more), so later commands keep their own replies.
-            raise ValueError('tmux control command timed out after %ss: %s' % (timeout, command.split(' ', 1)[0]))
-        if failed:
-            raise ValueError('tmux control command failed')
-        return b'\n'.join(lines)
+        out = []
+        for answer, command in zip(answers, commands):
+            try:
+                failed, lines = answer.get(timeout=timeout)
+            except queue.Empty:
+                # The answer stays queued in self.pending: the reader still pops it for the late reply and
+                # discards it there (nobody reads this queue any more), so later commands keep their own replies.
+                raise ValueError('tmux control command timed out after %ss: %s' % (timeout, command.split(' ', 1)[0]))
+            if failed:
+                raise ValueError('tmux control command failed')
+            out.append(b'\n'.join(lines))
+        return out
 
     def reader(self):
         try:
@@ -1577,6 +1952,9 @@ class Control:
                                 answer = self.pending.get_nowait()
                             except queue.Empty:
                                 continue  # a block nobody asked for (no command pending): ignore it
+                            if answer is self.capture_answer:
+                                with self.state_lock:
+                                    self.capture_after = True  # output from here on is newer than the capture
                             answer.put_nowait(reply)
                     continue
                 if line.startswith(PANE_EVENTS):
@@ -1590,7 +1968,9 @@ class Control:
                             self.clear_logged = now
                             redraw_log('%s %s app cleared the screen (%d bytes)' % (self.session, pane, len(data)))
                     with self.state_lock:
-                        if self.ready:
+                        if self.capture_answer is not None and not self.capture_after:
+                            pass  # parsed before the capture ran, so the snapshot holds it
+                        elif self.ready and self.capture_answer is None:
                             self.service.emit('output', self.session, pane, data=base64.b64encode(data).decode())
                         else:
                             self.buffer_size += len(data)
@@ -1639,20 +2019,41 @@ class Control:
             self.size = size
             self.claim(self.pane)
         self.service.emit('panes', self.session, self.pane, panes=rows)
-        # capture-pane -e leaves the last line's colour open (e.g. Claude Code's green "Update installed"); the
-        # app's next writes assume default attributes, so close it or typed input inherits that colour.
-        capture = self.command('capture-pane -e -p -J -S -2000 -t ' + self.pane) + b'\x1b[0m'
-        cursor = self.command('display-message -p -t ' + self.pane + ' "#{cursor_x} #{cursor_y} #{pane_width} #{pane_height}"')
-        x, y, cols, rows = map(int, cursor.split())
-        redraw_log('%s %s snapshot why=%s asked=%s was=%s pane=%dx%d %d bytes' % (
-            self.session, self.pane, why or '-', size, before, cols, rows, len(capture)))
+        # Capture and cursor go in one command line, so tmux parses no pane output between them (a cursor read
+        # after more output put the page's cursor rows away from the captured screen). Output read after the
+        # capture is held, then sent after the snapshot: before, it reached the page ahead of the snapshot's reset
+        # and was lost. Either way Claude Code's diff redraw (it rewrites only cells it thinks changed) left stale
+        # rows and letters on the page, e.g. an old AskUserQuestion dialog under the reply (030312).
+        mark = queue.Queue(1)
+        with self.snap_lock:
+            self.capture_screen(mark, why, size, before)
+
+    def capture_screen(self, mark, why, size, before):
         with self.state_lock:
-            self.service.emit('snapshot', self.session, self.pane,
-                              data=base64.b64encode(capture.replace(b'\n', b'\r\n')).decode(), x=x, y=y, cols=cols, rows=rows)
-            # M1 capture boundary is best effort; exact redraw fidelity is M2.
-            self.buffer.clear()
-            self.buffer_size = 0
-            self.ready = True
+            self.capture_answer, self.capture_after = mark, False
+            self.buffer, self.buffer_size = [], 0
+        try:
+            capture, cursor = self.commands([
+                'capture-pane -e -p -J -S -2000 -t ' + self.pane,
+                'display-message -p -t ' + self.pane + ' "#{cursor_x} #{cursor_y} #{pane_width} #{pane_height}"'],
+                first=mark)
+            # capture-pane -e leaves the last line's colour open (e.g. Claude Code's green "Update installed"); the
+            # app's next writes assume default attributes, so close it or typed input inherits that colour.
+            capture += b'\x1b[0m'
+            x, y, cols, rows = map(int, cursor.split())
+            redraw_log('%s %s snapshot why=%s asked=%s was=%s pane=%dx%d %d bytes' % (
+                self.session, self.pane, why or '-', size, before, cols, rows, len(capture)))
+            with self.state_lock:
+                self.service.emit('snapshot', self.session, self.pane,
+                                  data=base64.b64encode(capture.replace(b'\n', b'\r\n')).decode(),
+                                  x=x, y=y, cols=cols, rows=rows)
+                for pane, data in self.buffer:
+                    self.service.emit('output', self.session, pane, data=base64.b64encode(data).decode())
+                self.ready = True
+        finally:
+            with self.state_lock:
+                self.capture_answer, self.capture_after = None, False
+                self.buffer, self.buffer_size = [], 0
 
     def close(self):
         try:
@@ -1711,15 +2112,22 @@ def codex_limits(now=None):
     """Newest Codex plan limits recorded in the CLI's session logs (no network, no Codex call).
     Reused for CODEX_LIMITS_TTL seconds while the newest session log's mtime is unchanged."""
     home = os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex')
+    homes = [home]
+    if not os.environ.get('CODEX_HOME'):
+        # Owner bug 2026-12-18: the Windows Codex (desktop app, editor extension) logs to C:\Users\<u>\.codex,
+        # so its usage (100% week) never showed; the console showed the WSL CLI's older 41%. Read both homes;
+        # codex_limits_scan keeps the newest record by its timestamp.
+        homes += sorted(glob.glob(os.environ.get('HX_CODEX_WIN_GLOB', '/mnt/c/Users/*/.codex')))
     try:
         stamps = []
-        for path in glob.glob(os.path.join(home, 'sessions', '*', '*', '*', '*.jsonl')):
-            try:
-                stamps.append((os.path.getmtime(path), path))
-            except OSError:
-                continue
+        for h in homes:
+            for path in glob.glob(os.path.join(h, 'sessions', '*', '*', '*', '*.jsonl')):
+                try:
+                    stamps.append((os.path.getmtime(path), path))
+                except OSError:
+                    continue
         stamps.sort(reverse=True)
-        key = (home, stamps[0] if stamps else None)
+        key = (tuple(homes), stamps[0] if stamps else None)
         cache_now = cache_clock()
         with _CODEX_LIMITS_LOCK:
             cached = dict(_CODEX_LIMITS)
@@ -1902,6 +2310,7 @@ CLAUDE_QUOTA_STALE = 600.0  # seconds; older Claude quota caches are refreshed i
 # MAX_AGE_S['claude'] must exceed this plus the 60 s capture timeout, or the meters blank while a capture runs
 CLAUDE_QUOTA_RETRY = 120.0  # seconds; a cache with no usage rows (capture while logged out) is retried sooner
 _CLAUDE_REFRESH = dict(proc=None, last=0.0)
+_CLAUDE_LAST_GOOD = {}  # cache path -> (cache, panel_text) of the last capture that had usage rows
 
 
 def _spawn_detached(argv, env=None):
@@ -1933,6 +2342,20 @@ def claude_account_dir(environ=None, state=None, home=None):
     return max(logins)[1] if logins else ''
 
 
+def claude_capture_env(account, environ=None, home=None):
+    """Environment for the /usage capture of config dir `account`. The default dir (~/.claude) is passed by
+    leaving CLAUDE_CONFIG_DIR unset: with it set, even to ~/.claude, Claude Code reads its global config from
+    ~/.claude/.claude.json and not ~/.claude.json, so the captured session stopped at the first-run theme
+    picker and every capture saved an empty panel (Claude week shown black)."""
+    env = dict(os.environ if environ is None else environ)
+    default = os.path.join(home or os.path.expanduser('~'), '.claude')
+    if not account or os.path.realpath(account) == os.path.realpath(default):
+        env.pop('CLAUDE_CONFIG_DIR', None)
+    else:
+        env['CLAUDE_CONFIG_DIR'] = account
+    return env
+
+
 def claude_quota_refresh(path=None, spawn=None, now=None):
     """Start one background `meter.py quota` (a headless /usage capture, no model tokens) when the
     usage2 cache is older than CLAUDE_QUOTA_STALE; at most one at a time and one per window."""
@@ -1958,9 +2381,7 @@ def claude_quota_refresh(path=None, spawn=None, now=None):
     if not os.path.isfile(meter):
         return False
     try:
-        env, account = dict(os.environ), claude_account_dir()
-        if account:
-            env['CLAUDE_CONFIG_DIR'] = account
+        env = claude_capture_env(claude_account_dir())
         _CLAUDE_REFRESH.update(proc=(spawn or _spawn_detached)([sys.executable, meter, 'quota'], env), last=now)
     except OSError:
         _CLAUDE_REFRESH.update(proc=None, last=now)
@@ -1970,6 +2391,7 @@ def claude_quota_refresh(path=None, spawn=None, now=None):
 
 def claude_reset_epoch(text, as_of=None):
     """Epoch of a /usage 'Resets' text such as '2:39am (America/Los_Angeles)' or 'Nov 27, 3:59am (UTC)'.
+    Claude Code 2.1.347 appends a progress note ('8:50am (America/Los_Angeles) · 1h 14m of 5h'); it is ignored.
 
     A time with no date is the next such time after the panel was read (as_of); a date with no year is the
     nearest one after it. None when the text does not parse. The console header counts down to it."""
@@ -1978,7 +2400,7 @@ def claude_reset_epoch(text, as_of=None):
         from zoneinfo import ZoneInfo
     except ImportError:
         return None
-    m = re.match(r'\s*(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d{2}))? ?([ap]m)\s*\(([^)]+)\)\s*$', str(text or ''), re.I)
+    m = re.match(r'\s*(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d{2}))? ?([ap]m)\s*\(([^)]+)\)\s*(?:·.*)?$', str(text or ''), re.I)
     if not m:
         return None
     mon, day, hour, minute, ampm, zone = m.groups()
@@ -2010,20 +2432,111 @@ def claude_usage(now=None):
     except (OSError, ValueError, AttributeError):
         return None
     current = time.time() if now is None else now
+    if '% used' not in text:
+        # A failed capture saves an empty panel over the good one; keep showing the last good reading
+        # (its own as_of, so it still goes blank once older than MAX_AGE_S['claude']).
+        last = _CLAUDE_LAST_GOOD.get(path)
+        if last is None:
+            return None
+        cache, text = last
+    else:
+        _CLAUDE_LAST_GOOD[path] = (cache, text)
     source_ts = cache.get('ts')
     rows = {}
-    pattern = r'^ *(Current session|Current week \(([^)\n]+)\)) *\n[^\n]*?(\d+)% used *\n *Resets ([^\n]+)'
+    # 2026-12-22: Claude Code appended a promo note to two headings ('Current session · 2x', 'Current week
+    # (all models) · Up to 2x') and prints no Resets line for a session at 0%; both rows were dropped.
+    pattern = (r'^ *(Current session|Current week \(([^)\n]+)\))(?: *· *[^\n]*?)? *\n[^\n]*?(\d+)% used *\n'
+               r'(?: *Resets ([^\n]+))?')
     for match in re.finditer(pattern, text, re.M):
         label, scope, used, reset = match.groups()
+        reset = reset or ''
         name = 'Current session' if not scope else 'This week' if scope == 'all models' else scope
+        resets_at = claude_reset_epoch(reset, source_ts) if reset else None
+        # 2026-12-16: a panel read just before a reset kept showing 100% after it; past its reset the window is new
+        passed = resets_at is not None and resets_at <= current
         rows[name] = dict(name=name,
-                          used_percent=fresh_or_none(int(used), source_ts, MAX_AGE_S['claude'], current),
+                          used_percent=0 if passed else fresh_or_none(int(used), source_ts, MAX_AGE_S['claude'], current),
                           resets=reset.strip(),
-                          resets_at=claude_reset_epoch(reset, source_ts))
+                          resets_at=resets_at)
     if not rows:
         return None
     plan = re.search(r'Claude (Max|Pro|Team|Enterprise)\b', text)
     return dict(as_of=source_ts, plan=plan.group(1) if plan else None, windows=list(rows.values()))
+
+
+def _session_modules():
+    """(session_view, session_wait), imported on first use like quota_forecast below."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:  # backend.py loaded by path, not run as a script
+        sys.path.append(here)
+    import session_view
+    import session_wait
+    return session_view, session_wait
+
+
+_QUOTA_FC_LAST_RUN = None  # epoch seconds of the last completed quota_forecast_for run
+_QUOTA_FC_LAST = {}  # its forecast map
+
+
+def quota_forecast_for(fields, now):
+    """Forecast map {key: {state, eta_s, rate_per_h, pct, reset_at}} for the 'limits' reply fields, at most one
+    sample per 60 s; also runs the provider auto-off step. {} on any error, and the next call then retries."""
+    global _QUOTA_FC_LAST_RUN, _QUOTA_FC_LAST
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:  # backend.py loaded by path, not run as a script
+            sys.path.append(here)
+        import quota_forecast
+        import quota_autooff
+        if _QUOTA_FC_LAST_RUN is not None and now - _QUOTA_FC_LAST_RUN < 60:
+            return _QUOTA_FC_LAST
+        # Same rows as the quota chips: allowanceModel() in web/console.js, picked by METERS in web/mc_header.js.
+        meters = {key: dict(pct=None, reset_at=None) for key in (
+            'claude5h', 'claudewk', 'fablewk', 'codex5h', 'codexwk', 'geminipro5h', 'geminiprowk')}
+        seen = set()
+
+        def put(key, pct, reset_at):
+            if key is not None and key not in seen:  # the chips show the first matching row
+                seen.add(key)
+                meters[key] = dict(pct=pct, reset_at=reset_at)
+
+        def unless_stale(value, source_ts, max_age_s):
+            """A reading without a source time counts as fresh, as in the page."""
+            ts = _parse_source_ts(source_ts)
+            return finite_or_none(value) if ts is None else fresh_or_none(value, ts, max_age_s, now)
+
+        claude = fields.get('claude') or {}
+        for w in claude.get('windows') or []:
+            name = str(w.get('name') or '').lower()
+            key = ('claude5h' if 'session' in name else 'claudewk' if name == 'this week'
+                   else 'fablewk' if 'fable' in name else None)
+            put(key, unless_stale(w.get('used_percent'), claude.get('as_of'), MAX_AGE_S['claude']),
+                finite_or_none(w.get('resets_at')))
+        codex = fields.get('codex') or {}
+        for w in (codex.get('primary'), codex.get('secondary')):
+            if not w:
+                continue
+            pct = unless_stale(w.get('used_percent'), codex.get('as_of'), MAX_AGE_S['codex'])
+            reset_at = finite_or_none(w.get('resets_at'))
+            if pct is not None and reset_at is not None and reset_at <= now:
+                pct = 0  # a fresh reading whose window has since reset; a missing or stale one stays None
+            put({300: 'codex5h', 10080: 'codexwk'}.get(w.get('window_minutes')), pct, reset_at)
+        plan = fields.get('gemini_plan') or {}
+        for r in plan.get('rows') or []:
+            if str(r.get('group') or '').lower() != 'gemini models':
+                continue
+            put({'5h': 'geminipro5h', 'wk': 'geminiprowk'}.get(r.get('window')),
+                unless_stale(r.get('used'), plan.get('asof'), MAX_AGE_S['gemini']), _parse_source_ts(r.get('resets')))
+        data = quota_forecast.evaluate(meters, now)
+        forecast = data['meters']
+        _announce_path()
+        import providers
+        quota_autooff.step(data, now, providers)
+        _QUOTA_FC_LAST = forecast
+        _QUOTA_FC_LAST_RUN = now
+        return forecast
+    except Exception:
+        return {}
 
 
 class ComfyWatch(threading.Thread):
@@ -2388,9 +2901,44 @@ def _route_run_alive(name):
         return False
 
 
-def routeruns_reply():
+def _run_times(run_id, report_path, live, status):
+    """(started, ended) epoch seconds: started from the run id, ended from report.json's mtime once finished."""
+    try:
+        started = int(time.mktime(time.strptime('-'.join(run_id.split('-')[:2]), '%Y%m%d-%H%M%S')))
+    except (AttributeError, ValueError, OverflowError):
+        started = None
+    ended = None
+    if report_path and not live and status not in ('running', 'starting'):
+        try:
+            ended = int(os.path.getmtime(report_path))
+        except (OSError, ValueError, OverflowError):
+            ended = None
+    return started, ended
+
+
+def _route_project(session):
+    if not isinstance(session, str) or not session:
+        return PROJECT
+    try:
+        proj = session_project(session, fallback=False)
+    except Exception:
+        return PROJECT
+    if not isinstance(proj, (str, os.PathLike)) or not proj:
+        return PROJECT
+    try:
+        if os.path.isdir(proj) and (
+            os.path.isdir(os.path.join(proj, '.claude', 'harness', 'state', 'route'))
+            or os.path.isfile(os.path.join(proj, '.claude', 'harness', 'route_run.py'))
+        ):
+            return proj
+    except (TypeError, ValueError, OSError):
+        return PROJECT
+    return PROJECT
+
+
+def routeruns_reply(session=None):
     """Newest 30 route runs (read-only): one summary row per <runs>/<YYYYMMDD-HHMMSS-n>/report.json, nothing else is opened."""
-    runs_dir = os.path.join(PROJECT, '.claude', 'harness', 'state', 'route', 'runs')
+    runs_dir = os.path.join(_route_project(session), '.claude', 'harness', 'state', 'route', 'runs')
     try:
         names = [n for n in os.listdir(runs_dir)
                  if re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9]+', n) and os.path.isdir(os.path.join(runs_dir, n))]
@@ -2413,9 +2961,10 @@ def routeruns_reply():
             r = None
         if not isinstance(r, dict):
             live = bool(_route_run_alive(name))
+            started, ended = _run_times(name, None, live, 'starting' if live else 'unreadable')
             rows.append(dict(run=name, status='starting' if live else 'unreadable', live=live,
                              request=None, applied=None, lane=None, tag=None,
-                             slices=0, attempts=0, tokens=0, error=None))
+                             slices=0, attempts=0, tokens=0, error=None, started=started, ended=ended))
             continue
         status = S(r.get('status'), 300)
         if status == 'running':
@@ -2441,11 +2990,17 @@ def routeruns_reply():
             attempts=sum(I(s.get('attempts')) for s in slices if isinstance(s, dict)) if slices is not None else 0,
             tokens=sum(I(v) for v in tbp.values()) if isinstance(tbp, dict) else 0,
             error=error))
+        rows[-1]['started'], rows[-1]['ended'] = _run_times(
+            name, os.path.join(runs_dir, name, 'report.json'), live, status)
     return dict(runs=rows)
 
 
-def routerun_reply(run):
-    runs_dir = os.path.join(PROJECT, '.claude', 'harness', 'state', 'route', 'runs')
+ROUTERUN_EVENTS_WINDOW = 262144
+ROUTERUN_EVENTS_LIMIT = 200
+
+
+def routerun_reply(run, session=None):
+    runs_dir = os.path.join(_route_project(session), '.claude', 'harness', 'state', 'route', 'runs')
     if not isinstance(run, str) or not re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9]+', run):
         raise ValueError('invalid route run id')
     run_dir = os.path.join(runs_dir, run)
@@ -2491,7 +3046,8 @@ def routerun_reply(run):
             r = json.load(f)
     except (OSError, ValueError, RecursionError, MemoryError):
         r = None
-    if not isinstance(r, dict):
+    parsed = isinstance(r, dict)
+    if not parsed:
         live = bool(_route_run_alive(run))
         status = 'starting' if live else 'unreadable'
         r = {}
@@ -2509,6 +3065,60 @@ def routerun_reply(run):
                           if os.path.isfile(os.path.join(run_dir, name)))[:40]
     except OSError:
         evidence = []
+
+    events = []
+    try:
+        events_path = os.path.join(run_dir, 'events.jsonl')
+        if os.path.isfile(events_path):
+            window = max(0, int(ROUTERUN_EVENTS_WINDOW))
+            limit = max(0, int(ROUTERUN_EVENTS_LIMIT))
+            with open(events_path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                start = max(0, size - window)
+                if start > 0:
+                    f.seek(start - 1)
+                    at_boundary = f.read(1) == b'\n'
+                    data = f.read(window)
+                    if not at_boundary:
+                        data = data.partition(b'\n')[2]
+                else:
+                    f.seek(0)
+                    data = f.read(window)
+            for raw_line in data.split(b'\n'):
+                line = raw_line.decode('utf-8', 'replace')
+                if line.endswith('\r'):
+                    line = line[:-1]
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError, MemoryError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ev = {}
+                for k in [k for k in rec if isinstance(k, str)][:40]:
+                    value = rec[k]
+                    if k == 'ts':
+                        if isinstance(value, (int, float)) and not isinstance(value, bool):
+                            ev[k] = value
+                    elif isinstance(value, bool):
+                        ev[k] = B(value)
+                    elif isinstance(value, int):
+                        ev[k] = I(value)
+                    elif isinstance(value, str):
+                        ev[k] = S(value)
+                    elif isinstance(value, list):
+                        ev[k] = C(L(value))
+                    elif isinstance(value, dict):
+                        ev[k] = C(dict(list(D(value).items())[:40]))
+                    else:
+                        ev[k] = C(value)
+                events.append(ev)
+            events = events[-limit:] if limit else []
+    except Exception:
+        events = []
 
     raw_picks = r.get('picks')
     if isinstance(raw_picks, dict):
@@ -2549,7 +3159,9 @@ def routerun_reply(run):
                        verdict=S(v.get('verdict')), judge=S(v.get('judge')))
                   for v in L(rep.get('verdicts')) if isinstance(v, dict)],
         tokens_by_provider={k: v for k, v in D(rep.get('tokens_by_provider')).items() if I(v) is not None},
-        fallback=C(r.get('fallback')), picks=picks, evidence=evidence)
+        fallback=C(r.get('fallback')), picks=picks, evidence=evidence, events=events)
+    obj['started'], obj['ended'] = _run_times(
+        run, os.path.join(run_dir, 'report.json') if parsed else None, live, status)
 
     try:
         obj = cap_reply(obj, 48*1024, [])
@@ -2561,12 +3173,13 @@ def routerun_reply(run):
     return obj
 
 
-def _pick_cli(args, stdin=None):
-    script = os.path.join(PROJECT, '.claude', 'harness', 'route_run.py')
+def _pick_cli(args, stdin=None, *, project=None):
+    proj = PROJECT if project is None else project
+    script = os.path.join(proj, '.claude', 'harness', 'route_run.py')
     argv = [sys.executable, script, 'pick', *args]
     try:
         proc = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, timeout=10)
+                              text=True, timeout=10, cwd=proj)
     except subprocess.TimeoutExpired:
         return 124, 'route pick timed out'
     except OSError as exc:
@@ -2591,10 +3204,13 @@ def _valid_pick_row(row):
     return not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in row)
 
 
-def routepick_reply(row=None, run=_pick_cli):
+def routepick_reply(row=None, run=_pick_cli, session=None):
     if not _valid_pick_row(row):
         return _pick_err('invalid row')
-    runner = _pick_cli if run is _DEFAULT_PICK_CLI else run
+    if run is _DEFAULT_PICK_CLI:
+        runner = functools.partial(_pick_cli, project=_route_project(session)) if _pick_cli is _DEFAULT_PICK_CLI else _pick_cli
+    else:
+        runner = run
     code, out = runner(['options', '--row', row] if row else ['options'])
     if code != 0:
         return _pick_err(out or ('pick options failed (%s)' % code))
@@ -2616,7 +3232,7 @@ def routepick_reply(row=None, run=_pick_cli):
     return dict(options=options, pending=pending)
 
 
-def routepickset_reply(msg, run=_pick_cli):
+def routepickset_reply(msg, run=_pick_cli, session=None):
     if not isinstance(msg, dict):
         return _pick_err('invalid pick message')
     row = msg.get('row')
@@ -2635,7 +3251,10 @@ def routepickset_reply(msg, run=_pick_cli):
         return _pick_err('invalid pick payload')
     if len(body.encode('utf-8')) >= 4096:
         return _pick_err('pick payload too large')
-    runner = _pick_cli if run is _DEFAULT_PICK_CLI else run
+    if run is _DEFAULT_PICK_CLI:
+        runner = functools.partial(_pick_cli, project=_route_project(session)) if _pick_cli is _DEFAULT_PICK_CLI else _pick_cli
+    else:
+        runner = run
     code, out = runner(['set'], body)
     if code != 0:
         return _pick_err(out or ('pick set failed (%s)' % code))
@@ -2648,8 +3267,11 @@ def routepickset_reply(msg, run=_pick_cli):
     return dict(ok=True, pending=pending)
 
 
-def routepickclear_reply(run=_pick_cli):
-    runner = _pick_cli if run is _DEFAULT_PICK_CLI else run
+def routepickclear_reply(run=_pick_cli, session=None):
+    if run is _DEFAULT_PICK_CLI:
+        runner = functools.partial(_pick_cli, project=_route_project(session)) if _pick_cli is _DEFAULT_PICK_CLI else _pick_cli
+    else:
+        runner = run
     code, out = runner(['clear'])
     if code != 0:
         return _pick_err(out or ('pick clear failed (%s)' % code))
@@ -2661,6 +3283,113 @@ def routepickclear_reply(run=_pick_cli):
         if not isinstance(data, dict) or data.get('ok') is False:
             return _pick_err('pick clear failed')
     return dict(ok=True)
+
+
+def _colab_cli(args, *, project=None):
+    proj = PROJECT if project is None else project
+    script = os.path.join(proj, '.claude', 'harness', 'colab.py')
+    if not os.path.isfile(script):
+        return 2, ''
+    argv = [sys.executable, script, *args, '--json']
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, timeout=10, cwd=proj)
+    except subprocess.TimeoutExpired:
+        return 124, ''
+    except OSError:
+        return 1, ''
+    return proc.returncode, proc.stdout
+
+
+def _tickets_cli(args, *, project=None):
+    proj = PROJECT if project is None else project
+    script = os.path.join(proj, '.claude', 'harness', 'ticket_cli.py')
+    if not os.path.isfile(script):
+        return 2, ''
+    argv = [sys.executable, script, *args, '--json']
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, timeout=10, cwd=proj)
+    except subprocess.TimeoutExpired:
+        return 124, ''
+    except OSError:
+        return 1, ''
+    return proc.returncode, proc.stdout
+
+
+def _colab_json(args, *, project=None):
+    code, out = _colab_cli(args, project=project)
+    if code == 2:  # The CLI uses 2 for a missing binary or sign-in.
+        return dict(available=False)
+    try:
+        result = json.loads(out)
+    except (ValueError, TypeError):
+        result = None
+    if isinstance(result, dict):
+        if result.get('available') is False:
+            return dict(available=False)
+        if isinstance(result.get('error'), str):
+            return dict(type='error', reason=result['error'])
+        if code == 0:
+            return result
+    if code == 0 and args[0] == 'stop':  # The supervisor may return only an exit status.
+        return dict(ok=True)
+    return dict(type='error', reason='Colab command failed' if code else 'invalid Colab reply')
+
+
+def colab_limits(*, project=None):
+    status = _colab_json(['status'], project=project)
+    return status if status.get('available') is True else dict(available=False)
+
+
+_COLAB_ACTIONS = {'colabapprove': 'allow', 'colabdeny': 'deny', 'colabstop': 'stop', 'colabresume': 'resume'}
+
+
+def colab_reply(kind, message):
+    session = message.get('session')
+    project = session_project(session, fallback=False) if session else PROJECT
+    if project is None:
+        return dict(available=False)
+    if kind == 'colab':
+        status = colab_limits(project=project)
+        if not status['available']:
+            return status
+        jobs = _colab_json(['jobs'], project=project)
+        return dict(status, jobs=jobs['jobs']) if 'jobs' in jobs else jobs
+    command = _COLAB_ACTIONS[kind]
+    args = [command]
+    if command != 'resume':
+        job_id = message.get('job', message.get('job_id'))
+        if not isinstance(job_id, str) or not re.fullmatch(r'cj-[0-9a-f]{8}', job_id):
+            return dict(type='error', reason='invalid job id')
+        args.append(job_id)
+    result = _colab_json(args, project=project)
+    # Job IDs live in the job object so the frame can keep its request ID.
+    return dict(job=result) if 'id' in result else result
+
+
+def tickets_reply(kind, message):
+    if kind == 'ticket':
+        ticket_id = message.get('id')
+        if not isinstance(ticket_id, str) or not re.fullmatch(r'T-\d{4,}', ticket_id):
+            return dict(available=False, error='bad id')
+        args, field, shape = ['show', ticket_id], 'ticket', dict
+    else:
+        args, field, shape = ['list'], 'tickets', list
+        for key in ('status', 'project', 'kind'):
+            value = message.get(key)
+            if key == 'kind' and value in ('tickets', 'ticket'):  # The dispatch kind is not a filter.
+                continue
+            if isinstance(value, str) and value:
+                args += ['--' + key, value]
+    try:
+        code, out = _tickets_cli(args)
+        result = json.loads(out) if code == 0 else None
+    except ValueError:  # Invalid JSON or undecodable output.
+        result = None
+    if not isinstance(result, shape):
+        return dict(available=False)
+    return {'available': True, field: result}
 
 
 def valid_codex_id(job_id):
@@ -2819,6 +3548,44 @@ def codex_event_progress(job_id):
             if isinstance(item, dict):
                 last = str(item.get('text') or item.get('command') or item.get('type') or '')[:80]
     return done, last
+
+
+def _lease_status(name):
+    """Run <HARNESS_DIR>/<name> status --json; return (dict or None, error str or None)."""
+    path = os.path.join(HARNESS_DIR, name)
+    try:
+        if not os.path.isfile(path):
+            return None, '%s: missing' % name
+        proc = subprocess.run([sys.executable, path, 'status', '--json'], capture_output=True, text=True, timeout=5)
+        if proc.returncode != 0:
+            return None, '%s: exit %d' % (name, proc.returncode)
+        data = json.loads(proc.stdout)
+        if not isinstance(data, dict):
+            return None, '%s: bad json' % name
+        return data, None
+    except subprocess.TimeoutExpired:
+        return None, '%s: timeout' % name
+    except ValueError:
+        return None, '%s: bad json' % name
+    except Exception as e:
+        return None, ('%s: %s' % (name, e))[:200]
+
+
+def jobqueue_reply():
+    errors = []
+    gpu, err = _lease_status('gpu_lease.py')
+    if err:
+        errors.append(err)
+    cpu, err = _lease_status('cpu_lease.py')
+    if err:
+        errors.append(err)
+    for data, keys in ((gpu, ('last_watchdog_stop',)), (cpu, ('last_warning', 'last_forced_grant'))):
+        if data is None:
+            continue
+        for key in keys:
+            if isinstance(data.get(key), str):
+                data[key] = data[key][:300]
+    return {'gpu': gpu, 'cpu': cpu, 'errors': errors}
 
 
 def codexqueue_reply():
@@ -3333,19 +4100,120 @@ def redact_tail(stderr):
     return ': ' + line[:200]
 
 
+def import_target(raw, home, roots, source):
+    """Validate and canonicalize an external folder path for import mode."""
+    if not isinstance(raw, str):
+        raise ValueError('path must be a string')
+    if not raw:
+        raise ValueError('path is empty')
+    if '\x00' in raw:
+        raise ValueError('path contains NUL')
+    home_real = os.path.realpath(home)
+    drive = re.fullmatch(r'([A-Za-z]):(?:[\\/](.*))?', raw)
+    if drive:
+        tail = (drive.group(2) or '').replace('\\', '/')
+        candidate = '/mnt/' + drive.group(1).lower() + ('/' + tail if tail else '')
+    elif raw == '~' or raw.startswith('~/'):
+        candidate = home_real + raw[1:]
+    else:
+        candidate = raw
+    if not candidate.startswith('/'):
+        raise ValueError('relative path is not allowed')
+    path = os.path.realpath(candidate)
+    if path == '/':
+        raise ValueError('cannot import filesystem root')
+    if path == home_real:
+        raise ValueError('cannot import home directory')
+    parts = [p for p in path.split('/') if p]
+    if len(parts) >= 2 and parts[0] == 'mnt' and len(parts[1]) == 1 and parts[1].isascii() and parts[1].isalpha():
+        if len(parts) == 2:
+            raise ValueError('cannot import drive mount root')
+        top = parts[2].lower()
+        if top == 'windows' or top.startswith('program files') or top == 'programdata':
+            raise ValueError('cannot import Windows system directory')
+    if parts and parts[0] in ('proc', 'sys', 'dev', 'etc', 'usr'):
+        raise ValueError('cannot import system directory /%s' % parts[0])
+    for root in (roots or ()):
+        root_path = root['path'] if isinstance(root, dict) else root
+        if not root_path:
+            continue
+        root_real = os.path.realpath(root_path)
+        if os.path.commonpath([path, root_real]) == path:
+            raise ValueError('cannot import configured project root or its ancestor')
+    if source and path == os.path.realpath(source):
+        raise ValueError('cannot import harness source folder')
+    if not os.path.isdir(path):
+        raise ValueError('path is not an existing directory')
+    return path
+
+
 class NewProjects:
     """Memory-only jobs. Inject runners/readiness in tests; never execute a shell."""
+    NAME_RE = re.compile(r'[A-Za-z0-9_-]+')
+
     def __init__(self, home=None, runner=None, ready=None, clock=None, sleep=None,
-                 config_path=None, trust_writer=None, blocked=None):
+                 config_path=None, trust_writer=None, blocked=None, remember=None):
         self.home = os.path.realpath(home or os.path.expanduser('~'))
         self.runner = runner or subprocess.run
         self.ready = ready or claude_ready
         self.config_path = config_path or claude_config_path
         self.trust_writer = trust_writer or accept_folder_trust
         self.blocked = blocked or claude_screen_kind
+        self.remember = self._remember_import if remember is None else remember
         self.clock, self.sleep = clock or time.monotonic, sleep or time.sleep
         self.lock = threading.RLock()
         self.scans, self.jobs, self.keys, self.busy = {}, {}, {}, set()
+
+    def _remember_import(self, path):
+        cfg_path = os.path.join(HARNESS_DIR, 'config.json')
+        temporary = None
+        try:
+            with self.lock:
+                mode = None
+                try:
+                    with open(cfg_path, encoding='utf-8') as f:
+                        mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+                        config = json.load(f)
+                except FileNotFoundError:
+                    config = {}
+                if not isinstance(config, dict):
+                    return
+                console = config.get('console')
+                if console is None:
+                    console = {}
+                    config['console'] = console
+                if not isinstance(console, dict):
+                    return
+                imported = console.get('imported_projects')
+                if imported is None:
+                    imported = []
+                    console['imported_projects'] = imported
+                if not isinstance(imported, list):
+                    return
+                if path in imported:
+                    return
+                imported.append(path)
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                                 dir=os.path.dirname(cfg_path),
+                                                 prefix='.config-', suffix='.tmp',
+                                                 delete=False) as out:
+                    temporary = out.name
+                    if mode is not None:
+                        os.chmod(temporary, mode)
+                    json.dump(config, out, indent=2)
+                    out.write('\n')
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temporary, cfg_path)
+                temporary = None
+        except Exception:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
 
     def roots(self):
         configured = console_config().get('project_roots')
@@ -3362,7 +4230,7 @@ class NewProjects:
         return roots
 
     def child(self, name, root=None):
-        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
+        if not isinstance(name, str) or not self.NAME_RE.fullmatch(name):
             raise ValueError('invalid project name')
         root = root or self.home
         path = os.path.join(root, name)
@@ -3402,7 +4270,19 @@ class NewProjects:
             self.scans[scan] = mapping
             while len(self.scans) > 20:
                 del self.scans[next(iter(self.scans))]
-        return dict(scan_id=scan, roots=roots, folders=folders)
+        imported, imported_seen = [], set()
+        raw_imported = console_config().get('imported_projects')
+        if isinstance(raw_imported, list):
+            for item in raw_imported:
+                if not isinstance(item, str) or not item or not os.path.isdir(item):
+                    continue
+                path = os.path.realpath(item)
+                if path in imported_seen:
+                    continue
+                imported_seen.add(path)
+                name = re.sub(r'[^A-Za-z0-9_-]', '-', os.path.basename(path))
+                imported.append(dict(name=name, path=path, session=self.live(path)))
+        return dict(scan_id=scan, roots=roots, folders=folders, imported=imported)
 
     def status(self, jid):
         with self.lock:
@@ -3441,6 +4321,15 @@ class NewProjects:
                     raise ValueError('folder already exists')
                 # The tmux session is named after the folder, so ~/foo and ~/projects/foo cannot both run:
                 # reject before a clone or install is spent on a project that could not be launched.
+                if tmux_has_session(name):
+                    raise ValueError('a session named %s is already running' % name)
+            elif mode == 'import':
+                roots = [r['path'] for r in self.roots()]
+                source = os.path.realpath(os.path.dirname(project_installer()))
+                path = import_target(request.get('path'), self.home, roots, source)
+                name = request.get('name')
+                if not isinstance(name, str) or not self.NAME_RE.fullmatch(name):
+                    raise ValueError('invalid project name')
                 if tmux_has_session(name):
                     raise ValueError('a session named %s is already running' % name)
             else:
@@ -3504,10 +4393,29 @@ class NewProjects:
         try:
             # No global lock during clone or install (up to 10 minutes): busy guards this target path,
             # and launch_project() takes _project_launch_lock for the tmux part shared with restore.
-            self.child(name, os.path.dirname(path))
+            if mode != 'import':
+                self.child(name, os.path.dirname(path))
             if mode == 'open':
                 if os.stat(path).st_ino != job['_inode'] or not os.path.isfile(os.path.join(path, 'hx')) or not os.access(os.path.join(path, 'hx'), os.X_OK):
                     raise ValueError('folder changed; scan again')
+            elif mode == 'import':
+                probe = self.runner(
+                    ['git', '-C', path, 'rev-parse', '--is-inside-work-tree'],
+                    cwd=path, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'),
+                    capture_output=True, timeout=600, check=False,
+                )
+                if probe.returncode:
+                    current[:] = ['git init']
+                    self.step(job, 'git init', lambda: self.run(['git', 'init', '-q'], path))
+                hx = os.path.join(path, 'hx')
+                harness_cfg = os.path.join(path, '.claude', 'harness', 'config.json')
+                if os.path.isfile(hx) and os.access(hx, os.X_OK) and os.path.isfile(harness_cfg):
+                    current[:] = ['update']
+                    self.step(job, 'update', lambda: self.run(['./hx', 'update'], path))
+                else:
+                    current[:] = ['install']
+                    self.step(job, 'install', lambda: self.run(
+                        [sys.executable, project_installer(), '--project-dir', path, '--name', name], path))
             else:
                 root = os.path.dirname(path)
                 with self.lock:
@@ -3534,8 +4442,9 @@ class NewProjects:
                     current[:] = ['install']
                     self.step(job, 'install', lambda: self.run(
                         [sys.executable, project_installer(), '--project-dir', path, '--name', name], path))
-            self.child(name, os.path.dirname(path))
-            if mode == 'new':
+            if mode != 'import':
+                self.child(name, os.path.dirname(path))
+            if mode in ('new', 'import'):
                 try:
                     config = self.config_path() if callable(self.config_path) else self.config_path
                     self.trust_writer(config, job['_path'])
@@ -3550,6 +4459,8 @@ class NewProjects:
                     if not self.step(job, 'launch', lambda: launch_project(name, path)):
                         raise ValueError('project shell not ready')
                     session = name
+            if mode == 'import':
+                self.remember(path)
             with self.lock:
                 job['session'] = session
             if job['_prompt']:
@@ -3561,15 +4472,18 @@ class NewProjects:
             with self.lock:
                 job['state'] = 'done'
         except Exception as e:
-            kept = mode != 'open' and os.path.lexists(path)
+            kept = mode == 'import' or (mode != 'open' and os.path.lexists(path))
             reason = str(e) if isinstance(e, ValueError) else type(e).__name__
             if isinstance(e, subprocess.TimeoutExpired):
                 reason = 'timed out after 10 minutes'
             error = '%s failed: %s' % (current[0] if current else 'setup', reason)
             if kept:
-                error += '; folder ~/%s kept' % os.path.relpath(path, self.home)
+                if mode == 'import':
+                    error += '; folder %s kept' % path
+                else:
+                    error += '; folder ~/%s kept' % os.path.relpath(path, self.home)
             with self.lock:
-                job.update(state='failed', error=error, retryable=mode == 'open' or not kept)
+                job.update(state='failed', error=error, retryable=mode in ('open', 'import') or not kept)
                 if job['prompt'] == 'pending':
                     job['prompt'] = 'not_sent'
         finally:
@@ -4189,12 +5103,27 @@ class ScoutWorker:
         if self.apply:
             self.save_apply()
         step = self.scout.step
+        self._review_proc = None
+        self._scout_file = getattr(module, '__file__', None)
+        try:
+            # Phase-aware scouts (bugfix Scout) review in a child under the yield lease.
+            # Only bugfix: the review child runs code_scout.py, whose CLI builds a plain Scout; DocScout has no CLI.
+            phase_aware = self.mode == 'bugfix' and 'phase' in inspect.signature(step).parameters
+        except (TypeError, ValueError):
+            phase_aware = False
 
         def tracked_step():
             try:
                 if self.blocked('scan'):
                     return dict(state='paused', detail=self.guards['scan']['reason'])
-                result = step()
+                if phase_aware:
+                    result = step(phase='scout')
+                    if result.get('state') in ('idle', 'full') and any(
+                            item.get('status') == 'candidate' and not item.get('step_failure')
+                            for item in self.scout.snapshot().get('proposals', [])):
+                        result = self._run_review_child()
+                else:
+                    result = step()
                 snapshot = self.scout.snapshot()
                 for proposal in snapshot.get('proposals', []):
                     if proposal.get('step_failure'):
@@ -4221,6 +5150,45 @@ class ScoutWorker:
                     self._log('state', detail, state=result['state'])
             return result
         self.scout.step = tracked_step
+
+    def _run_review_child(self):
+        """Run one review batch as `hx gpu run --yield -- code_scout.py --phase review`; return its step result."""
+        _announce_path()
+        import proposer_daemon
+        cmd = proposer_daemon.build_review_cmd(self._scout_file, self.root, self.mode)
+        proc = subprocess.Popen(cmd, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self._review_proc = proc
+        try:
+            if self.stop_event is not None and self.stop_event.is_set():
+                self._stop_review_child()   # a Stop that landed before the handle was visible
+            try:
+                out, err = proc.communicate(timeout=3600)
+            except subprocess.TimeoutExpired:
+                self._stop_review_child()
+                return dict(state='error', detail='review timed out')
+        finally:
+            self._review_proc = None
+        parsed = proposer_daemon._parse_last_json(out)
+        if parsed is not None and parsed.get('state') == 'preempted':
+            return parsed   # the loop retries later
+        if proc.returncode != 0 or parsed is None or 'state' not in parsed:
+            lines = [line.strip() for line in (err or '').splitlines() if line.strip()]
+            return dict(state='error', detail=lines[0] if lines else 'review failed (exit %s)' % proc.returncode)
+        return parsed
+
+    def _stop_review_child(self):
+        """End a running review child: SIGTERM, wait up to 10 s, then SIGKILL. Never raises."""
+        proc = self._review_proc
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        except Exception:
+            pass
 
     def save_guards(self):
         os.makedirs(self.directory, exist_ok=True)
@@ -4276,9 +5244,14 @@ class ScoutWorker:
                 '--detail', detail, '--tested', 'not run: Proposer backend auto-report',
                 '--incident', incident, '--no-wait'], cwd=self.root, timeout=60, capture_output=True, text=True)
             match = re.search(r'^HARNESS_BUG_ID=(.+)$', run.stdout or '', re.M)
-            if run.returncode or not match:
-                raise RuntimeError((run.stderr or run.stdout or 'missing incident id')[-1000:])
-            ticket = dict(status='filed', id=match[1].strip(), error=None)
+            if 'this is the harness repo' in (run.stdout or ''):
+                # The harness repo cannot file a ticket to itself: the failure is fixed here.
+                ticket = dict(status='not filed (harness repo: fix it here)', id=None, error=None)
+            elif run.returncode or not match:
+                # stdout carries the refusal; stderr may hold only warnings.
+                raise RuntimeError(((run.stdout or '') + (run.stderr or '')).strip()[-1000:] or 'missing incident id')
+            else:
+                ticket = dict(status='filed', id=match[1].strip(), error=None)
         except Exception as exc:
             ticket = dict(status='error', id=None, error=str(exc))
         with self.lock:
@@ -4381,6 +5354,11 @@ class ScoutWorker:
                     self.guard(proposal['id'], 'review', proposal['step_failure'].get('error', 'review failed'))
             if snapshot.get('step_failure'):
                 self.guard('scan', 'scout', snapshot['step_failure'].get('error', 'scan failed'))
+            elif self.guards.get('scan', {}).get('state') == 'paused':
+                # The scan failure was cleared by a later step (e.g. the proposer daemon): drop the stale pause.
+                with self.lock:
+                    self.guards.pop('scan', None)
+                    self.save_guards()
         rows, self._deferred = self._deferred, []
         for kind, detail, ident, extra in rows:
             self._log(kind, detail, id=ident, **extra)
@@ -4909,6 +5887,8 @@ class ScoutWorker:
             # Always end the current loop, also a restart queued behind a stop in flight.
             if self.stop_event is not None:
                 self.stop_event.set()
+        self._stop_review_child()   # outside the lock: may wait up to 10 s for the review child
+        with self.lock:
             if self.stopping():
                 return self.stop_thread
             self.stop_thread = threading.Thread(target=self._stop, args=(self.thread,), daemon=True)
@@ -5046,6 +6026,7 @@ def scout_reply(kind, m):
                                         pausing=running and worker.stop_event.is_set() and not stopping,
                                         last=dict(worker.last),
                                         pending=worker.scout.pending_count(), target=10)
+                result['proposer'] = proposer_block()
                 return result
             if kind in ('scoutrereview', 'scoutcleardropped'):
                 # Review dropped tab bulk buttons: every review-ended proposal with no owner decision.
@@ -5094,6 +6075,13 @@ def scout_reply(kind, m):
                     worker.save_planner()
                     worker._log('planner', '', id=proposal_id, status='queued')
                     worker.start_planner()
+                if m['decision'] == 'dismissed':
+                    try:
+                        _announce_path()
+                        import proposer_inbox
+                        proposer_inbox.dismiss(root, proposal_id)
+                    except Exception as exc:
+                        worker._log('error', 'proposer inbox dismiss failed: %s' % exc, id=proposal_id)
                 return dict(revision=revision, proposal=worker.proposal(worker.scout.detail(proposal_id)))
             if kind == 'scoutplan':
                 result = dict(worker.proposal(current)['planner'])
@@ -5110,8 +6098,14 @@ def scout_reply(kind, m):
 
 def feed_reply(kind, m):
     if kind in _SCOUT_REQUESTS: return scout_reply(kind, m)
+    if kind == 'colab' or kind in _COLAB_ACTIONS: return colab_reply(kind, m)
+    if kind in ('tickets','ticket'): return tickets_reply(kind, m)
     if kind == 'lastdecision': return lastdecision_reply(m.get('session'))
+    if kind == 'archived': return archived_reply()
+    if kind == 'archivedset': return archivedset_reply(m)
+    if kind == 'proposerdrive': return proposerdrive_reply(m)
     if kind == 'codexqueue': return codexqueue_reply()
+    if kind == 'jobqueue': return jobqueue_reply()
     if kind == 'branches': return branches_reply()
     if kind == 'agenttree': return agenttree_reply()
     if kind == 'images': return images_reply(m.get('feed'))
@@ -5119,11 +6113,11 @@ def feed_reply(kind, m):
     if kind == 'llm': return llm_reply()
     if kind == 'hunyuan': return hunyuan_reply()
     if kind == 'runs': return runs_reply()
-    if kind == 'routeruns': return routeruns_reply()
-    if kind == 'routerun': return routerun_reply(run=m.get('run'))
-    if kind == 'routepick': return routepick_reply(row=m.get('row'))
-    if kind == 'routepickset': return routepickset_reply(m)
-    if kind == 'routepickclear': return routepickclear_reply()
+    if kind == 'routeruns': return routeruns_reply(session=m.get('session'))
+    if kind == 'routerun': return routerun_reply(run=m.get('run'), session=m.get('session'))
+    if kind == 'routepick': return routepick_reply(row=m.get('row'), session=m.get('session'))
+    if kind == 'routepickset': return routepickset_reply(m, session=m.get('session'))
+    if kind == 'routepickclear': return routepickclear_reply(session=m.get('session'))
     if kind == 'codexdiff': return codexdiff_reply(m.get('job', m.get('job_id', m.get('id') if isinstance(m.get('id'), str) and m['id'].startswith('cx-') else None)), m.get('file'))
     if kind == 'activity':
         # No subprocesses or HTTP here; hidden feeds only inspect local metadata.
@@ -5180,6 +6174,10 @@ def claude_refresh_self_test():
         with open(os.path.join(state, 'session_config_dir'), 'w') as f:
             f.write(os.path.join(home, '.claude') + '\n')
         assert claude_account_dir({}, state, home) == os.path.join(home, '.claude'), "the session's own dir"
+        env = claude_capture_env(os.path.join(home, '.claude'), {'CLAUDE_CONFIG_DIR': '/y', 'A': '1'}, home)
+        assert 'CLAUDE_CONFIG_DIR' not in env and env['A'] == '1', 'default dir: CLAUDE_CONFIG_DIR unset'
+        alt = os.path.join(home, '.claude-alt')
+        assert claude_capture_env(alt, {}, home)['CLAUDE_CONFIG_DIR'] == alt, 'other dir passed'
     print('claude refresh self-test: PASS (stale cache refreshed once, fresh cache left alone)')
 
 
@@ -5195,6 +6193,14 @@ def gemini_self_test():
             HARNESS_DIR = d
             GEMINI_STATE_GLOB = os.path.join(d, '*', '.claude', 'harness', 'state')
             shutil.copy(src, os.path.join(d, 'route.py'))
+            # route.py imports sibling modules at load (contract_gate 1.0.270, route_diag 1.0.369); an install ships
+            # them beside it. Copy every one its top-level imports name, or the exec fails.
+            with open(src) as f:
+                mods = set(re.findall(r'^import (\w+)', f.read(), re.M))
+            for mod in sorted(m + '.py' for m in mods):
+                sib = os.path.join(os.path.dirname(src), mod)
+                if os.path.exists(sib):
+                    shutil.copy(sib, os.path.join(d, mod))
             os.makedirs(os.path.join(d, 'state', 'gemini'))
             now = time.time()
             with open(os.path.join(d, 'state', 'gemini', 'usage.json'), 'w') as f:
@@ -6154,12 +7160,23 @@ def voice_env(base, harness_dir=HARNESS_DIR, home=None):
     local = os.path.join(home or os.path.expanduser('~'), '.local', 'bin')
     if local not in env.get('PATH', '').split(':'):
         env['PATH'] = local + (':' + env['PATH'] if env.get('PATH') else '')
+    try:
+        with open(os.path.join(harness_dir, 'config.json')) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    # Jarvis voice isolation (owner 2026-12-10): config 'jarvis_isolate', e.g. {"mode": "offline",
+    # "device": "cuda"}; true means the defaults (streaming, cpu). JARVIS_ISOLATE* already in the env win.
+    iso = cfg.get('jarvis_isolate')
+    if iso and 'JARVIS_ISOLATE' not in env:
+        env['JARVIS_ISOLATE'] = '1'
+        if isinstance(iso, dict):
+            for key in ('mode', 'device'):
+                if iso.get(key) and 'JARVIS_ISOLATE_' + key.upper() not in env:
+                    env['JARVIS_ISOLATE_' + key.upper()] = str(iso[key])
     if not env.get('CLAUDE_CONFIG_DIR'):
-        try:
-            with open(os.path.join(harness_dir, 'config.json')) as f:
-                cfg = json.load(f)
-        except (OSError, ValueError):
-            cfg = {}
         d = cfg.get('claude_config_dir') or ''
         src = str(cfg.get('source') or '')
         if not d and os.sep + 'skills' + os.sep in src:
@@ -6710,10 +7727,13 @@ class Service:
         if kind == 'limits':
             claude_quota_refresh()
             gemini_plan_refresh()
-            return telemetry_reply('limits', dict(codex=codex_limits(now=now) if now is not None else codex_limits(),
+            fields = dict(codex=codex_limits(now=now) if now is not None else codex_limits(),
                         claude=claude_usage(now=now) if now is not None else claude_usage(),
                         gemini=gemini_usage_reply(),
-                        gemini_plan=gemini_plan_reply(now=now) if now is not None else gemini_plan_reply()))
+                        gemini_plan=gemini_plan_reply(now=now) if now is not None else gemini_plan_reply(),
+                        colab=colab_limits())
+            fields['forecast'] = quota_forecast_for(fields, time.time() if now is None else now)
+            return telemetry_reply('limits', fields)
         status = tmux_status(session)
         if isinstance(status, dict):
             status = dict(status, harness_version=harness_version())
@@ -6983,6 +8003,42 @@ class Service:
         paths = [path for path in result.stdout.split('\x00') if path][:5000]
         return aug_input.file_refs(paths, query, aug_input.graph_names(project))
 
+    def live_wait(self, session):
+        """(wait kind, screen facts) of the session's live pane, captured at most once per second per session.
+        A failed capture is 'unknown', never 'input'."""
+        session_wait = _session_modules()[1]
+        screens = self.__dict__.setdefault('aug_screens', {})
+        now = cache_clock()
+        at, text = screens.get(session, (None, None))
+        if at is None or now - at >= 1:
+            try:
+                text = os.fsdecode(tmux('capture-pane', '-p', '-t', '=' + session + ':0.0'))
+            except (ValueError, OSError, subprocess.SubprocessError):
+                text = None
+            screens[session] = (now, text)
+        return 'unknown' if text is None else session_wait.classify(text), session_wait.screen_facts(text)
+
+    def view_store(self, session, path):
+        """The session's ViewStore, kept for the life of this backend and replaced only when its pinned transcript
+        changes; None without a transcript."""
+        stores = self.__dict__.setdefault('aug_views', {})
+        if not path:
+            stores.pop(session, None)
+            return None
+        if session not in stores or stores[session][0] != path:
+            stores[session] = (path, _session_modules()[0].ViewStore(path))
+        return stores[session][1]
+
+    def session_view_reply(self, session, path, after, row, telemetry, state):
+        """{items, reset, facts, wait} for the session view."""
+        store = self.view_store(session, path)
+        view = store.since(after) if store else dict(items=[], reset=bool(after))
+        wait, screen = self.live_wait(session)
+        # The live footer is newer than the telemetry record; a fact it does not show leaves the record's own.
+        telemetry = dict(telemetry, **{key: value for key, value in screen.items() if value is not None})
+        facts = _session_modules()[0].header_facts(row, telemetry, state, wait, store.cursor if store else None)
+        return dict(items=view['items'], reset=view['reset'], facts=facts, wait=wait)
+
     def augmented_request(self, m):
         session, kind = m['session'], m['type']
         row = next((row for row in inventory() if row['session'] == session), None)
@@ -7018,6 +8074,14 @@ class Service:
         elif session not in self.aug_paths:
             self.aug_paths[session] = main_transcript(row['path'])
         path = self.aug_paths.get(session)
+        if kind == 'aug_view':
+            return self.session_view_reply(session, path, m.get('after'), row, telemetry, state)
+        if kind == 'aug_view_image':
+            store = self.view_store(session, path)
+            if store is None:
+                raise ValueError('unknown image')
+            store.refresh()
+            return store.image(m.get('ref'))  # ValueError when unknown or over 4 MiB
         result = {}
         if kind == 'aug_take':
             self.aug.lease.take('composer', session, str(self.generation))
@@ -7036,8 +8100,11 @@ class Service:
                         self.console_written(session, pane)
                     result['ok'] = True
         elif kind == 'aug_send':
-            result = self.aug.send(session, str(m['generation']), pane, m.get('client_id'),
-                                   m.get('text'), str(self.generation), state, path)
+            if self.live_wait(session)[0] != 'input':
+                result = dict(ok=False, reason='wait')
+            else:
+                result = self.aug.send(session, str(m['generation']), pane, m.get('client_id'),
+                                       m.get('text'), str(self.generation), state, path)
         stream = self.aug.stream(session, path, m.get('after_uuid'))
         return dict(stream, **result, state=state, lease=self.aug.lease.get())
 
@@ -7070,7 +8137,7 @@ class Service:
         if kind == 'aug_refs':
             self.emit(kind, session=m['session'], request=m['id'], refs=self.augmented_refs(m))
             return
-        if kind in ('aug_state', 'aug_send', 'aug_take', 'aug_interrupt', 'aug_stream'):
+        if kind in ('aug_state', 'aug_send', 'aug_take', 'aug_interrupt', 'aug_stream', 'aug_view', 'aug_view_image'):
             try:
                 result = self.augmented_request(m)
                 self.emit(kind, session=m['session'], request=m['id'], **result)
@@ -7094,6 +8161,12 @@ class Service:
                     self.emit(kind, request=m['id'])
             except ValueError as exc:
                 self.emit('error', request=m['id'], message=str(exc))
+            return
+        if kind == 'api':
+            try:
+                self.emit(kind, request=m['id'], result=api_request(m.get('method'), m.get('path'), m.get('body')))
+            except ValueError as exc:
+                self.emit('error', request=m['id'], message=str(exc)[:160])
             return
         if kind == 'notifyprefs':
             try:
@@ -7182,8 +8255,9 @@ class Service:
                     self.inventory_running = True
                     threading.Thread(target=self.inventory_probe, daemon=True).start()
             return
-        if kind in _SCOUT_REQUESTS + ('images', 'image', 'llm', 'hunyuan', 'codexdiff', 'codexqueue', 'runs', 'activity', 'tailrun', 'lastdecision', 'agenttree', 'branches', 'routeruns',
-                                      'routerun', 'routepick', 'routepickset', 'routepickclear'):
+        if kind in _SCOUT_REQUESTS + ('images', 'image', 'llm', 'hunyuan', 'codexdiff', 'codexqueue', 'jobqueue', 'runs', 'activity', 'tailrun', 'lastdecision', 'agenttree', 'branches', 'routeruns',
+                                      'routerun', 'routepick', 'routepickset', 'routepickclear', 'archived', 'archivedset', 'proposerdrive',
+                                      'colab', 'colabapprove', 'colabdeny', 'colabstop', 'colabresume', 'tickets', 'ticket'):
             with self.feed_lock:
                 busy = kind in self.feed_busy
                 if not busy:
@@ -7425,8 +8499,9 @@ def voice_self_test():
 VOICE_SNAPSHOT_STUB = r"""
 import json, os, sys, time
 path = os.environ.get('JARVIS_SNAPSHOT', '')
-with open(sys.argv[1], 'w') as f:
+with open(sys.argv[1] + '.tmp', 'w') as f:  # the test reads as soon as the file exists
     json.dump(dict(path=path, data=json.load(open(path))), f)
+os.replace(sys.argv[1] + '.tmp', sys.argv[1])
 print('PORT 4242', flush=True)
 time.sleep(30)
 """
@@ -8463,6 +9538,32 @@ def control_emit_self_test():
         finally:
             feed.close()
 
+    def case_snapshot_holds_output():
+        # 030312: output tmux parsed after the capture reached the page before the snapshot's reset and
+        # was lost, and the cursor was read by a later command. Now capture and cursor share one command line,
+        # output before the capture reply is dropped (the capture holds it) and output after it follows the snapshot.
+        control, feed, events = fake_control()
+        sent = []
+        control.service.emit = lambda kind, session=None, pane=None, **f: sent.append((kind, f.get('data')))
+        try:
+            assert wait_for(lambda: not control.startup), 'startup reply not consumed'
+            control.pane, control.ready = '%1', True
+            thread = threading.Thread(target=lambda: control.capture_screen(queue.Queue(1), 't', None, None), daemon=True)
+            thread.start()
+            assert wait_for(lambda: control.pending.qsize() == 2), 'capture and cursor not sent as one line'
+            line = control.proc.stdin.getvalue().decode()
+            assert line.count('\n') == 1 and 'capture-pane' in line and ' ; display-message' in line, line
+            feed.write(b'%output %1 old\n%begin 6 6 0\nscreen\n%end 6 6 0\n%output %1 new\n'
+                       b'%begin 7 7 0\n3 4 80 24\n%end 7 7 0\n')
+            thread.join(6)
+            kinds = [k for k, _ in sent]
+            assert kinds == ['snapshot', 'output'], sent
+            assert base64.b64decode(sent[1][1]) == b'new', sent
+            feed.write(b'%output %1 live\n')
+            assert wait_for(lambda: len(sent) == 3) and base64.b64decode(sent[2][1]) == b'live', sent
+        finally:
+            feed.close()
+
     def case_output_overflow():
         real_exit = os._exit
 
@@ -8573,7 +9674,7 @@ def control_emit_self_test():
             HARNESS_DIR = old_harness
 
     failures = []
-    for case in (case_command_timeout, case_unsolicited_block, case_output_overflow, case_resize_closed, case_open_sized, case_codex_row):
+    for case in (case_command_timeout, case_unsolicited_block, case_snapshot_holds_output, case_output_overflow, case_resize_closed, case_open_sized, case_codex_row):
         try:
             case()
         except Exception as exc:
@@ -8606,12 +9707,26 @@ class patch_globals:
         return False
 
 
+_SELFTEST_ROOT = []
+
+
+def _selftest_root():
+    """One parent dir per process for the self-test leases, removed at exit: each lease used to stay in /tmp, and
+    thousands of them helped fill the tmpfs inode table (./hx verify then failed with ENOSPC)."""
+    if not _SELFTEST_ROOT:
+        import atexit
+        root, owner = tempfile.mkdtemp(prefix='hx-aug-selftest-'), os.getpid()
+        atexit.register(lambda: os.getpid() == owner and shutil.rmtree(root, ignore_errors=True))
+        _SELFTEST_ROOT.append(root)
+    return _SELFTEST_ROOT[0]
+
+
 def bare_service():
     """A Service for the self-tests without __init__ (no threads, no tmux), with the composer lease the input and
     paste paths now use, in a throwaway directory."""
     service = Service.__new__(Service)
     service.generation = None                  # as __init__; tests that need one set it
-    lease = aug_input.InputLease(tempfile.mkdtemp(prefix='hx-aug-selftest-'))
+    lease = aug_input.InputLease(tempfile.mkdtemp(prefix='hx-aug-selftest-', dir=_selftest_root()))
     service.aug = aug_input.AugmentedInput(lease, aug_input.Sender(lease, after_write=lambda *a, **k: None))
     return service
 
@@ -8821,13 +9936,14 @@ def reply_self_test():
             time.sleep(1)
             return {'slow': True}
         with patch_globals(codex_limits=slow, claude_usage=lambda: None, gemini_usage_reply=lambda: None,
-                           gemini_plan_refresh=lambda: False, gemini_plan_reply=lambda: None):
+                           gemini_plan_refresh=lambda: False, gemini_plan_reply=lambda: None, quota_forecast_for=lambda f, n: {}):
             start = time.perf_counter()
             service.handle(req('limits', 'l1'))
             elapsed = time.perf_counter() - start
             emitted = self_test_wait(lambda: of(events, 'limits'))
         assert elapsed < 0.05, 'handle(limits) blocked %.3f s' % elapsed
-        assert emitted and events == [('limits', '$1', '%1', 'l1', {'codex': {'slow': True}, 'claude': None, 'gemini': None, 'gemini_plan': None})], events
+        expected = dict(codex={'slow': True}, claude=None, gemini=None, gemini_plan=None, colab={'available': False}, forecast={})
+        assert emitted and events == [('limits', '$1', '%1', 'l1', expected)], events
 
     def case_limits_shared():
         service, events = setup()
@@ -8838,7 +9954,7 @@ def reply_self_test():
             gate.wait(1)
             return {'n': len(calls)}
         with patch_globals(codex_limits=gated, claude_usage=lambda: None, gemini_usage_reply=lambda: None,
-                           gemini_plan_refresh=lambda: False, gemini_plan_reply=lambda: None):
+                           gemini_plan_refresh=lambda: False, gemini_plan_reply=lambda: None, quota_forecast_for=lambda f, n: {}):
             service.handle(req('limits', 'a'))
             assert self_test_wait(lambda: len(calls) == 1), 'worker never started'
             service.handle(req('limits', 'b', '$2', '%2'))
@@ -8928,7 +10044,7 @@ def reply_self_test():
                     os.environ['CODEX_HOME'] = old_home
 
     failures = []
-    with patch_globals(cache_clock=lambda: now[0]):
+    with patch_globals(cache_clock=lambda: now[0], colab_limits=lambda: dict(available=False)):
         for case in (case_limits_off_loop, case_limits_shared, case_status_off_loop, case_worker_errors, case_codex_cache):
             now[0] = 1000.0
             try:
@@ -9027,6 +10143,47 @@ def initial_marker_stamp(marker, now=None):
     return 0 if stamp >= (now - MARKER_GRACE_S) * 1e9 else stamp
 
 
+def console_view_stamp(path):
+    """(view, n) of the console_view stamp JSON {view, n} that `hx console view` writes; None when absent or bad."""
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('view'), str) or 'n' not in data:
+        return None
+    return data['view'], data['n']
+
+
+class ConsoleViewCheck:
+    """Polls state/console_view every 2 s; a new `n` emits one `ui` frame {type:'ui', view}.
+    The stamp already present at start is recorded and never emitted."""
+
+    def __init__(self, path):
+        self.path = path
+        start = console_view_stamp(path)
+        self.n = None if start is None else start[1]
+        self.next_at = 0.0
+
+    def poll(self, now=None):
+        """The view of a new stamp, else None (throttled to one file read per 2 s)."""
+        now = time.monotonic() if now is None else now
+        if now < self.next_at:
+            return None
+        self.next_at = now + 2.0
+        stamp = console_view_stamp(self.path)
+        if stamp is None or stamp[1] == self.n:
+            return None
+        self.n = stamp[1]
+        return stamp[0]
+
+    def emit_if_changed(self, service, now=None):
+        view = self.poll(now)
+        if view is not None:
+            service.emit('ui', view=view)
+        return view
+
+
 def self_test_reload():
     import contextlib
     import io
@@ -9104,6 +10261,7 @@ def main():
     except Exception as exc:
         redraw_log('restore sessions failed: %s' % str(exc)[:200])
     threading.Thread(target=ollama_warm, daemon=True).start()   # Jarvis model warm before the first question
+    threading.Thread(target=console_proposer_ensure, daemon=True).start()   # proposer daemon; the window never waits on it
     reload_check = ReloadCheck(os.path.abspath(__file__))
     # `hx console update --web-only` touches this marker; every console then reloads its page.
     reload_marker = os.path.join(HARNESS_DIR, 'state', 'console_reload')
@@ -9122,6 +10280,8 @@ def main():
             return False
         marker_stamp[0] = stamp
         return True
+    # `hx console view NAME` writes this stamp; a new `n` switches the open console's view (no input, no focus).
+    view_check = ConsoleViewCheck(os.path.join(HARNESS_DIR, 'state', 'console_view'))
     # `hx console update` holds this marker while it builds and swaps the exe; open consoles show the updating screen.
     updating_marker = os.path.join(HARNESS_DIR, 'state', 'console_updating')
     updating_seen = [None, None, 0.0]
@@ -9154,6 +10314,7 @@ def main():
             incoming.put(exc)
 
     threading.Thread(target=reader, daemon=True).start()
+    stdin_eof = False
     try:
         while True:
             reload_pending = reload_check.changed() or reload_pending
@@ -9162,6 +10323,8 @@ def main():
                 break
             if service.generation is not None and web_reload_requested():
                 service.emit('reload')
+            if service.generation is not None:
+                view_check.emit_if_changed(service)
             if service.generation is not None:
                 active = updating_changed()
                 if active is not None:
@@ -9173,6 +10336,7 @@ def main():
             if isinstance(m, Exception):
                 raise m
             if m is None:
+                stdin_eof = True
                 break
             if not isinstance(m, dict):
                 raise ValueError('message must be an object')
@@ -9193,6 +10357,14 @@ def main():
             client.close()
         service.out.put(None)
         service.writer_thread.join()
+        if stdin_eof:
+            # Console window closed (stdin EOF): stop the proposer daemon. Restart/reload exits keep it.
+            try:
+                _announce_path()
+                import proposer_daemon
+                proposer_daemon.stop()
+            except Exception:
+                pass
 
 
 if __name__ == '__main__':

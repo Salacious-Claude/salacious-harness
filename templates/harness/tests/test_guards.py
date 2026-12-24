@@ -5,18 +5,35 @@ import contextlib
 import io
 import json
 import os
+import time
+import re
 import subprocess
 import sys
 import tempfile
+import scratch_tmp  # noqa: F401,E402  every temp dir of this run goes under one scratch dir, removed at exit
+# The live Gemini week reading must never reach these fixtures (a real 91% turned 'ok' checks into 'warn').
+os.environ['HARNESS_GEMINI_PLAN_CACHE'] = os.path.join(tempfile.gettempdir(), 'harness-test-no-gemini-plan.tsv')
+from pathlib import Path
 from unittest import mock
 
 os.environ['HARNESS_STATE_DIR'] = tempfile.mkdtemp()   # never the live state
+os.environ['HARNESS_ANNOUNCE_DIR'] = tempfile.mkdtemp()  # never the live archived list ('%9' can be a real pane)
+os.environ['HARNESS_QUOTA_DIR'] = tempfile.mkdtemp()   # never the live quota forecast
+os.environ['HX_TICKETS_DIR'] = tempfile.mkdtemp()  # never the real ticket store
 
 HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, HARNESS)
 import codex_delegate  # noqa: E402
+import crash_recovery  # noqa: E402
 import ctx_guard  # noqa: E402
+import disk_guard  # noqa: E402
+import park_override  # noqa: E402
+import proposer_daemon  # noqa: E402
+import proposer_inbox  # noqa: E402
+import providers  # noqa: E402
+import quota_note  # noqa: E402
 import spend_guard  # noqa: E402
+spend_guard._run_gemini_usage = lambda *a, **k: ''  # never the real `agy -p /usage` from a test
 
 
 def tree():
@@ -28,6 +45,16 @@ def tree():
 def test_fd_dup_does_not_hide_the_cap_of_a_recursive_grep():
     assert not spend_guard.uncapped_tree('grep -rn foo . 2>&1 | head -20', tree())
     assert spend_guard.uncapped_tree('grep -rn foo . 2>&1', tree())
+
+
+def test_find_parens_do_not_hide_the_cap():
+    # bug 20261217-060414-DeviceHostLab: escaped or quoted find parens split the pipeline
+    root = tree()
+    assert not spend_guard.uncapped_tree(
+        "cd %s && find . -path ./.claude -prune -o \\( -iname '*fb*' -o -iname 'c.sh' \\) -print 2>/dev/null | head -20"
+        % root, root)
+    assert not spend_guard.uncapped_tree("find . '(' -iname x ')' -print | head", root)
+    assert spend_guard.uncapped_tree("find . \\( -iname x \\) -print", root)
 
 
 def test_stdout_redirect_to_a_file_is_a_cap():
@@ -122,13 +149,93 @@ def test_slow_compaction_that_started_is_not_typed_again():
         sleeps.append(seconds)
         if len(sleeps) == 3:
             ctx_guard.set_turn('idle')        # SessionStart after the slow compaction
+            ctx_guard.write_epoch(ctx_guard.COMPACT_DONE)
 
     with mock.patch.object(ctx_guard, 'type_when_idle', side_effect=typer), mock.patch.object(ctx_guard, 'clog'), \
             mock.patch.object(ctx_guard, 'give_up'), mock.patch('time.sleep', side_effect=sleeper), \
             mock.patch.dict(os.environ, HARNESS_COMPACT_DONE_WAIT='0'):
         rc = ctx_guard.send_compact('%9')
-    assert rc == 0 and typed == ['/compact'], (rc, typed)
+    assert rc == 0 and typed == ['/compact '], (rc, typed)
 
+
+def test_compact_typed_with_a_space_and_confirmed_only_by_compact_done():
+    """Bug 1.0.388: '/compact' + Enter ran the slash menu's highlighted /anthropic-skills:computer-use, and the turn
+    ending idle was logged as a finished compaction. The keys end in a space, and a turn that ends idle with no
+    COMPACT_DONE after the typing is a compaction that did not run: typed again, then given up."""
+    import time as _t
+    typed, gave = [], []
+    os.remove(ctx_guard.COMPACT_DONE) if os.path.exists(ctx_guard.COMPACT_DONE) else None
+
+    def typer(pane, text, what, **kw):
+        typed.append(text)
+        ctx_guard.set_turn('idle')            # another command ran and its turn ended: no SessionStart compact
+        return True
+    clock = [_t.time()]
+    with mock.patch.object(ctx_guard, 'type_when_idle', side_effect=typer), mock.patch.object(ctx_guard, 'clog'), \
+            mock.patch.object(ctx_guard, 'give_up', side_effect=lambda *a: gave.append(a)), \
+            mock.patch('time.sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+            mock.patch('time.time', side_effect=lambda: clock[0]), \
+            mock.patch.dict(os.environ, HARNESS_COMPACT_DONE_WAIT='600', HARNESS_COMPACT_NOTRUN_WAIT='30'):
+        rc = ctx_guard.send_compact('%9')
+    assert rc == 1 and typed == ['/compact '] * 3 and gave, (rc, typed, gave)
+    assert not os.path.exists(ctx_guard.COMPACT_CONTINUE)
+
+
+
+def _boundary_transcript(ts=None):
+    f = tempfile.NamedTemporaryFile('w', suffix='.jsonl', delete=False)
+    f.write(json.dumps({'type': 'user', 'timestamp': '2026-12-01T10:26:11.000Z', 'message': {'content': 'hi'}}) + '\n')
+    if ts is not None:
+        iso = __import__('datetime').datetime.fromtimestamp(ts, __import__('datetime').timezone.utc)
+        f.write(json.dumps({'type': 'system', 'subtype': 'compact_boundary',
+                            'timestamp': iso.strftime('%Y-%m-%dT%H:%M:%S.000Z')}) + '\n')
+    f.close()
+    return f.name
+
+
+def _compact_then_restart(transcript):
+    """send_compact with a pending update restart; returns (rc, restarted, continued)."""
+    calls = {'restart': 0, 'continue': 0}
+
+    def typer(pane, text, what, **kw):
+        ctx_guard.set_turn('idle')
+        ctx_guard.write_epoch(ctx_guard.COMPACT_DONE)     # SessionStart after the compaction
+        return True
+    restart = json.dumps({'version': '2.1.333', 'running': '2.1.332', 'pid': 1,
+                          'command': 'claude --resume 6fc820f3'})
+    with mock.patch.object(ctx_guard, 'type_when_idle', side_effect=typer), mock.patch.object(ctx_guard, 'clog'), \
+            mock.patch.object(ctx_guard, 'restart_transcript', return_value=transcript), \
+            mock.patch.object(ctx_guard, 'send_restart',
+                              side_effect=lambda *a, **k: calls.__setitem__('restart', 1) or 0), \
+            mock.patch.object(ctx_guard, 'send_continue',
+                              side_effect=lambda *a, **k: calls.__setitem__('continue', 1) or 0), \
+            mock.patch('time.sleep'), mock.patch.dict(os.environ, HARNESS_BOUNDARY_WAIT='0'):
+        rc = ctx_guard.send_compact('%9', '', restart)
+    return rc, calls['restart'], calls['continue']
+
+
+def test_update_restart_waits_for_the_compaction_in_the_transcript():
+    # Bug 1.0.255: /exit 3 s after the compaction, before the boundary was written; --resume
+    # loaded the full pre-compaction history.
+    import time
+    assert _compact_then_restart(_boundary_transcript()) == (0, 0, 1)          # no boundary: continue, no restart
+    assert _compact_then_restart(_boundary_transcript(time.time() - 3600)) == (0, 0, 1)   # an older compaction's
+    assert _compact_then_restart(_boundary_transcript(time.time() + 1)) == (0, 1, 0)      # saved: restart
+    assert _compact_then_restart('') == (0, 0, 1)                              # transcript unknown: fail closed
+
+
+def test_idle_restart_refused_while_the_last_compaction_is_unsaved():
+    import time
+    unsaved, saved = _boundary_transcript(), _boundary_transcript(time.time())
+    ctx_guard.write_epoch(ctx_guard.COMPACT_DONE)
+    try:
+        open(ctx_guard.COMPACT_DONE + '.transcript', 'w').write(unsaved + '\n')
+        assert ctx_guard.compaction_unsaved(unsaved)
+        assert not ctx_guard.compaction_unsaved(saved)          # another session's transcript: not this one
+        open(ctx_guard.COMPACT_DONE + '.transcript', 'w').write(saved + '\n')
+        assert not ctx_guard.compaction_unsaved(saved)
+    finally:
+        os.remove(ctx_guard.COMPACT_DONE + '.transcript')
 
 
 def test_compact_helper_drops_its_typing_after_another_compaction():
@@ -188,10 +295,11 @@ def test_type_loop_types_nothing_when_stale():
             mock.patch.object(ctx_guard, 'pane_screen', return_value=''), \
             mock.patch.object(ctx_guard, 'input_draft', return_value=(True, '')), \
             mock.patch.object(ctx_guard, 'clog'), mock.patch.object(ctx_guard, 'give_up') as gave, \
-            mock.patch('time.sleep'), mock.patch('subprocess.run') as run:
+            mock.patch('time.sleep'), mock.patch.object(ctx_guard.session_api, 'send') as send, \
+            mock.patch.object(ctx_guard.session_api, 'keys') as keys:
         r = ctx_guard._type_loop('%9', '/compact', '/compact', __import__('time').time() + 60, 60,
                                  'x', True, lambda: 'stale')
-    assert r is None and not run.called and not gave.called
+    assert r is None and not send.called and not keys.called and not gave.called
 
 
 def test_second_continue_prompt_after_one_compaction_is_dropped():
@@ -260,15 +368,15 @@ def _fresh_notes():
         yield path
 
 
-def _hook(mode, ctx=1000, spend=None, **fake):
-    """One ctx_guard.main() hook call in this process -> the additionalContext it printed ('' for none).
+def _hook(mode, ctx=1000, spend=None, *, payload=None, display=None, disk=None, **fake):
+    """Call ctx_guard.main(). Return the pre-tool decision or the additionalContext it printed.
     State is the temp dir; the spend guard, session records, pane marks and Codex are fakes. A fake that is
     callable is the function itself (the original runs); any other value is what the function returns."""
     fakes = dict({'pending_note': '', 'codex_long_wait': ('', None), 'park_note': '', 'inbox_note': '', 'wait_note': '', 'mode_note': '',
-                  'rename_note': '', 'inspect': (ctx, 0), 'zone': 0, 'set_turn': None, 'write_session_record': None,
-                  'mark_attention': None, 'start_continue': None, 'start_screen_check': None,
+                  'rename_note': '', 'proposer_note': '', 'proposer_ensure': None, 'inspect': (ctx, 0), 'zone': 0, 'set_turn': None, 'write_session_record': None,
+                  'mark_attention': None, 'start_continue': None, 'start_screen_check': None, 'effort_from_prompt': None,
                   'last_cp': ('', '')}, **fake)
-    payload = {'session_id': 'guardtest%d' % os.getpid(), 'transcript_path': ''}
+    payload = dict({'session_id': 'guardtest%d' % os.getpid(), 'transcript_path': ''}, **(payload or {}))
     out = io.StringIO()
     with contextlib.ExitStack() as stack:
         for name, value in fakes.items():
@@ -277,13 +385,17 @@ def _hook(mode, ctx=1000, spend=None, **fake):
         for name, value in (('_guard', object()), ('start_watcher', None), ('tripped', False), ('gate_event', ''),
                             ('check', spend or {'status': 'ok', 'reason': ''})):
             stack.enter_context(mock.patch.object(spend_guard, name, return_value=value))
+        stack.enter_context(mock.patch.object(disk_guard, 'check', return_value=disk or {'status': 'ok'}))
         stack.enter_context(mock.patch('subprocess.run', return_value=mock.Mock(stdout='')))
+        stack.enter_context(mock.patch.object(ctx_guard.session_api, 'display', side_effect=display, return_value=''))
         stack.enter_context(mock.patch.object(sys, 'argv', ['ctx_guard.py', mode]))
         stack.enter_context(mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))))
         with contextlib.redirect_stdout(out):
             rc = ctx_guard.main()
     assert rc == 0, rc
     text = out.getvalue().strip()
+    if mode == 'pre':
+        return json.loads(text)['hookSpecificOutput'] if text else None
     return json.loads(text)['hookSpecificOutput']['additionalContext'] if text else ''
 
 
@@ -331,6 +443,22 @@ def test_prompt_mode_shows_the_pending_note_once_per_helper_pid():
     assert shown == [True, False, True], shown
 
 
+def test_pending_note_says_typed_once_the_helper_typed():
+    # Bug 1.0.352: 5 s after the continue helper typed, the note still said it 'is still
+    # waiting to type ... when a turn ends', so the session filed that /compact was never typed.
+    d = tempfile.mkdtemp()
+    with mock.patch.object(ctx_guard, 'PENDING', os.path.join(d, 'compact_pending')), \
+            mock.patch.object(ctx_guard, 'TYPED', os.path.join(d, 'compact_typed')), \
+            mock.patch.object(ctx_guard, 'DEFERRED', os.path.join(d, 'none')):
+        open(ctx_guard.pending_file('continue prompt'), 'w').write('%d %%4 1900000000 continue prompt\n' % os.getpid())
+        waiting = ctx_guard.pending_note()
+        open(ctx_guard.typed_file('continue prompt'), 'w').write('1900000005\n')
+        typed = ctx_guard.pending_note()
+    assert 'still waiting to type continue prompt' in waiting, waiting
+    assert 'typed continue prompt into pane %4' in typed and 'still waiting' not in typed, typed
+    assert not ctx_guard.typed_file('/compact').startswith(ctx_guard.PENDING + '.')
+
+
 def test_prompt_mode_shows_the_long_codex_wait_once_per_limit():
     shown = []
     gone = os.path.join(tempfile.mkdtemp(), 'compact_request')
@@ -351,6 +479,91 @@ def test_start_mode_clears_notes_said_and_marks_the_long_wait_said():
         _hook('start', codex_long_wait=('LONG CODEX WAIT: fixture', 321))
         data = json.load(open(path))
         assert list(data) == ['longwait'] and data['longwait'][0] == '321', data
+
+
+@contextlib.contextmanager
+def _tmux_session(name, pane_is_root):
+    with tempfile.TemporaryDirectory() as root, _fresh_notes():
+        state = os.path.join(root, 'state')
+        account = os.path.join(root, '.claude-test')
+        displays = {'#S': name, '#{pane_current_path}': root if pane_is_root else os.path.dirname(root)}
+
+        def display(pane, fmt, **kwargs):
+            assert pane is None, pane
+            return displays[fmt] + '\n'
+
+        with mock.patch.dict(os.environ, TMUX='fake', CLAUDE_CONFIG_DIR=account, HARNESS_STATE_DIR=state), \
+                mock.patch.object(ctx_guard, 'STATE', state), mock.patch.object(ctx_guard, 'ROOT', root), \
+                mock.patch.dict(ctx_guard.CONFIG, tmux_session='Project'), \
+                mock.patch.object(crash_recovery, 'boot_id', return_value=''):
+            yield state, account, display
+
+
+def test_start_records_session_when_tmux_name_differs_only_in_case():
+    with _tmux_session('project', pane_is_root=False) as (state, account, display):
+        _hook('start', payload={'session_id': 'case-match'}, display=display)
+        assert (Path(state) / 'session').read_text() == 'case-match\n'
+        assert (Path(state) / 'session_config_dir').read_text() == account + '\n'
+
+
+def test_start_records_session_when_pane_path_is_root():
+    with _tmux_session('different-name', pane_is_root=True) as (state, account, display):
+        _hook('start', payload={'session_id': 'path-match'}, display=display)
+        assert (Path(state) / 'session').read_text() == 'path-match\n'
+        assert (Path(state) / 'session_config_dir').read_text() == account + '\n'
+
+
+def test_start_adds_crash_recovered_note_after_boot_change():
+    with tempfile.TemporaryDirectory() as directory, _fresh_notes():
+        state = Path(directory)
+        turn = state / 'turn_state'
+        turn.write_text('busy 100\n')
+        (state / 'boot.json').write_text(json.dumps({'boot_id': 'boot-A', 'seen_at': 50}))
+        codex = state / 'codex'
+        codex.mkdir()
+        (codex / 'queue.json').write_text(json.dumps({'tasks': {'c1': {'state': 'RUNNING'}}}))
+        route = state / 'route' / 'runs' / 'r1' / 'report.json'
+        route.parent.mkdir(parents=True)
+        route.write_text(json.dumps({'status': 'running', 'partial': True, 'request': 'recover me'}))
+        transcript = state / 'session.jsonl'
+        transcript.write_text(json.dumps({'toolUseResult': {'backgroundTaskId': 'shell1'}}) + '\n')
+        payload = {'transcript_path': str(transcript)}
+        with mock.patch.dict(os.environ, HARNESS_STATE_DIR=directory, HARNESS_CODEX_STATE=str(codex), TMUX=''), \
+                mock.patch.object(ctx_guard, 'STATE', directory), mock.patch.object(ctx_guard, 'TURN_STATE', turn), \
+                mock.patch.object(crash_recovery, 'boot_id', return_value='boot-B'):
+            out = _hook('start', payload=payload, set_turn=ctx_guard.set_turn, last_cp=('## CP9 test', ''))
+            assert out == ('CRASH RECOVERED\nTurn was busy: yes\nInterrupted route run r1: recover me\n'
+                           'Codex tasks: c1\nBackground shell tasks killed: shell1\nLast checkpoint: ## CP9 test\n'
+                           'A lost local GPU job is relaunched only with ./hx gpu run -- <cmd>; nothing reruns by itself.')
+            assert turn.read_text().split()[0] == 'idle'
+            assert _hook('start', payload=payload) == ''
+
+
+def test_pre_denies_agent_spawn_when_disk_tripped_but_allows_bash():
+    disk = dict(status='trip', free_root=12, free_host=8, host_mount='/mnt/c', claimed=3 * 1024 ** 3,
+                reason='free space below 20 GiB')
+    with mock.patch('tool_rules.check', return_value=('', '')):
+        for name in ('Agent', 'Task', 'Bash', 'Read', 'Edit'):
+            decision = _hook('pre', payload={'tool_name': name, 'tool_input': {'command': 'pwd'}},
+                             disk=disk, parked_block='', frozen_block='')
+            if name in ('Agent', 'Task'):
+                assert decision == {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                    'permissionDecisionReason': 'DISK TRIP: / free 12.0 GiB, '
+                                                                '/mnt/c free 8.0 GiB, claimed 3.0 GiB, '
+                                                                'free space below 20 GiB'}
+            else:
+                assert decision is None, (name, decision)
+
+
+def test_prompt_adds_disk_warning_note_once():
+    disk = dict(status='warn', free_root=32, free_host=60, host_mount='/mnt/c', claimed=20 * 1024 ** 3,
+                reason='free space below 50 GiB')
+    expected = 'DISK WARN: / free 32.0 GiB, /mnt/c free 60.0 GiB, claimed 20.0 GiB, free space below 50 GiB'
+    with _fresh_notes(), mock.patch.object(crash_recovery, 'boot_id', return_value=''):
+        assert _hook('prompt', disk=disk) == expected
+        assert _hook('prompt', disk=disk) == ''
+        assert _hook('start', disk=disk) == expected
+        assert _hook('prompt', disk=disk) == ''
 
 
 def test_each_zone_rule_is_under_160_characters_and_keeps_its_instructions():
@@ -382,29 +595,70 @@ def test_live_usage_reads_the_meter_quick_line_or_none():
     assert ctx_guard.live_usage(meter) is None
 
 
+def test_live_usage_zeroes_a_figure_whose_reset_has_passed():
+    # 2026-12-16: the cache read at 14:27 PST said 'sess 100%, resets 2:30pm'; at 14:33 the meter's 10-min
+    # cache still served 100%, so the park note and the session missed the reset the owner saw.
+    d = tempfile.mkdtemp()
+    meter = os.path.join(d, 'meter.py')
+    open(meter, 'w').write("print('1.3M tok \u00b7 sess 100% \u00b7 week 57% \u00b7 cap ~$4-5')\n")
+    cache = os.path.join(d, 'quota_cache.json')
+    read_at = 1797460020  # 2026-12-16 14:27 PST
+    json.dump({'session_pct': 100, 'session_reset': '2:30pm (America/Los_Angeles) \u00b7 4h 57m of 5h',
+               'week_all_pct': 57, 'week_reset': 'Dec 18, 4am (America/Los_Angeles) \u00b7 day 6 of 7',
+               'ts': read_at}, open(cache, 'w'))
+    assert ctx_guard.live_usage(meter, cache=cache, now=read_at + 60) == (100, 57)
+    assert ctx_guard.live_usage(meter, cache=cache, now=read_at + 6 * 60) == (0, 57)
+    assert ctx_guard.live_usage(meter, cache=cache, now=read_at + 2 * 86400) == (0, 0)
+    assert ctx_guard.live_usage(meter, cache=os.path.join(d, 'none.json'), now=read_at + 600) == (100, 57)
+    assert ctx_guard.reset_epoch('2:30pm (America/Los_Angeles)', read_at) == read_at + 180
+    assert ctx_guard.reset_epoch('garbage', read_at) is None
+
+
 def test_attention_flag_only_on_the_pane_that_runs_this_claude():
     # bug 1.0.75 (owner: "alert for a project for input when there is none"): a hook whose TMUX_PANE named a pane
     # it does not run in flagged a project's worker feed tab
-    from unittest import mock
     tree = {500: 400, 400: 300, 300: 1, 900: 1}
-    import subprocess as sp
-    with mock.patch.object(sp, 'run', return_value=mock.Mock(stdout='300\n')):
+    api = ctx_guard.session_api
+    with mock.patch.object(api, 'display', return_value='300\n'):
         assert ctx_guard.pane_runs_me('%1', pid=500, parent=tree.get)
         assert not ctx_guard.pane_runs_me('%1', pid=900, parent=tree.get)
-    with mock.patch.object(sp, 'run', return_value=mock.Mock(stdout='')):
+    with mock.patch.object(api, 'display', return_value=''):
+        assert not ctx_guard.pane_runs_me('%1', pid=500, parent=tree.get)
+    with mock.patch.object(api, 'display', side_effect=api.SessionError('no such pane')):
         assert not ctx_guard.pane_runs_me('%1', pid=500, parent=tree.get)   # no such pane
-    calls = []
-    with mock.patch.object(sp, 'run', side_effect=lambda a, **k: calls.append(a) or mock.Mock(stdout='')), \
+    with mock.patch.object(api, 'display', side_effect=api.SessionError('no such pane')), \
+            mock.patch.object(api, 'set_option') as set_option, \
             mock.patch.dict(os.environ, {'TMUX_PANE': '%9'}), \
             mock.patch.object(ctx_guard, 'attention_value', return_value='waiting'):
         os.environ.pop('HARNESS_NO_TMUX', None)
         ctx_guard.mark_attention('stop', {})
-    assert not any('set-option' in a for a in calls), calls
-    with mock.patch.object(sp, 'run', side_effect=lambda a, **k: calls.append(a) or mock.Mock(stdout='')), \
+    set_option.assert_not_called()
+    with mock.patch.object(api, 'display') as display, mock.patch.object(api, 'set_option') as set_option, \
             mock.patch.dict(os.environ, {'TMUX_PANE': '%9'}), \
             mock.patch.object(ctx_guard, 'attention_value', return_value=None):
         ctx_guard.mark_attention('prompt', {})
-    assert any('set-option' in a and '-u' in a for a in calls), calls      # clearing needs no check
+    set_option.assert_called_once_with('%9', '@needs_input', None, run=mock.ANY)
+    display.assert_not_called()      # clearing needs no check
+
+
+def test_agents_live_drops_agents_the_transcript_shows_ended():
+    # bug 20261218-130050-DeviceHostLab: SubagentStop never fired for agents stopped with TaskStop, so park was refused
+    import tempfile
+    st = tempfile.mkdtemp()
+    ctx_guard.agents_live('agentstart', {'agent_id': 'aStopped1'}, st)
+    ctx_guard.agents_live('agentstart', {'agent_id': 'aNotified2'}, st)
+    ctx_guard.agents_live('agentstart', {'agent_id': 'aRunning3'}, st)
+    tr = os.path.join(st, 't.jsonl')
+    with open(tr, 'w') as f:
+        f.write(json.dumps({'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'name': 'TaskStop', 'input': {'task_id': 'aStopped1'}}]}}) + '\n')
+        f.write(json.dumps({'type': 'queue-operation', 'content':
+            '<task-notification>\n<task-id>aNotified2</task-id>\n<status>completed</status>'}) + '\n')
+        f.write(json.dumps({'type': 'user', 'message': {'content': 'see <task-id>aRunning3</task-id>'}}) + '\n')
+    assert ctx_guard.agents_live(state=st) == 3                # no transcript: unchanged
+    assert ctx_guard.agents_live(state=st, transcript=tr) == 1  # only the agent with no end record runs
+    assert list(json.load(open(os.path.join(st, 'agents_live')))) == ['aRunning3']
+    assert ctx_guard.agents_live(state=st, transcript=os.path.join(st, 'missing')) == 1
 
 
 def test_turn_end_alert_only_when_the_owner_is_needed():
@@ -633,9 +887,8 @@ def test_restart_waits_for_background_work_before_exit():
     def typed(pane, text, what, **k):
         events.append('type ' + text)
         return True
-    def run(args, **k):
-        events.append(' '.join(args[3:]))
-        return subprocess.CompletedProcess(args, 0, '', '')
+    def keys(pane, *names):
+        events.append(' '.join((pane, *names)))
     def kill(pid, sig):
         if events.count('type /exit') >= 2:
             raise OSError('gone')
@@ -645,11 +898,83 @@ def test_restart_waits_for_background_work_before_exit():
             mock.patch.object(ctx_guard, 'pane_real', lambda p: False), \
             mock.patch.object(ctx_guard, 'give_up', lambda *a: events.append('give_up')), \
             mock.patch.object(ctx_guard, 'STATE', st), \
-            mock.patch('os.kill', kill), mock.patch('subprocess.run', run), mock.patch('time.sleep', lambda s: None), \
+            mock.patch.object(ctx_guard.session_api, 'keys', side_effect=keys), \
+            mock.patch.object(ctx_guard.session_api, 'send') as send, \
+            mock.patch('os.kill', kill), mock.patch('time.sleep', lambda s: None), \
             mock.patch.dict(os.environ, {'HARNESS_RESTART_RETRY': '0'}):
         ctx_guard.send_restart('%9', '123', 'claude --resume x')
     assert events == ['type /exit', '%9 Escape', 'type /exit', 'give_up'], events   # give_up: the test pane is not real
+    send.assert_not_called()
     assert live == [], live                              # both live readings came before the first /exit
+
+
+def test_restart_rechecks_background_work_right_before_exit():
+    # bug 1.0.274: a run_in_background shell started while the helper waited for the turn
+    # to end was killed by /exit; the count is taken again at typing time and sends the helper back to wait
+    st = tempfile.mkdtemp()
+    events, live = [], [0, 1, 1, 0, 0]          # outer 0, at /exit 1, outer 1 then 0, at /exit 0
+    def agents():
+        return live.pop(0) if live else 0
+    def typed(pane, text, what, stale=None, **k):
+        why = stale() if stale else None
+        if why:
+            events.append('dropped: ' + why)
+            return None
+        events.append('type ' + text)
+        return True
+    def kill(pid, sig):
+        raise OSError('gone')
+    with mock.patch.object(ctx_guard, 'agents_live', agents), \
+            mock.patch.object(ctx_guard, 'type_when_idle', typed), \
+            mock.patch.object(ctx_guard, 'pane_real', lambda p: False), \
+            mock.patch.object(ctx_guard, 'give_up', lambda *a: events.append('give_up')), \
+            mock.patch.object(ctx_guard, 'clog', lambda *a: None), \
+            mock.patch.object(ctx_guard, 'STATE', st), \
+            mock.patch.object(ctx_guard.session_api, 'capture', return_value=''), \
+            mock.patch.object(ctx_guard.session_api, 'keys'), mock.patch.object(ctx_guard.session_api, 'send'), \
+            mock.patch('os.kill', kill), mock.patch('time.sleep', lambda s: None):
+        ctx_guard.send_restart('%9', '123', 'claude --resume x')
+    assert events == ['dropped: 1 background subagent(s) or shell(s) started while waiting', 'type /exit',
+                      'give_up'], events
+    assert live == [], live
+    # the draft check no longer overwrites the stale callback (it was `seen, stale = draft_stale(...)`)
+    src = open(ctx_guard.__file__).read()
+    assert 'seen, stale = draft_stale' not in src
+
+
+def test_park_and_idle_compact_wait_for_background_work():
+    # owner 2026-12-02 (task stoppage): /clear (park) and the idle /compact are housekeeping; they never act
+    # while a background subagent, shell or monitor runs, counted again right before typing
+    events, live = [], [1, 0, 1, 0, 0]            # wait, at typing 1 (drop), outer 0, at typing 0
+    def typed(pane, text, what, stale=None, **k):
+        why = stale() if stale else None
+        events.append(('dropped: ' + why) if why else 'type ' + text)
+        return None if why else True
+    with mock.patch.object(ctx_guard, 'live_work', lambda t: live.pop(0) if live else 0), \
+            mock.patch.object(ctx_guard, 'type_when_idle', typed), \
+            mock.patch.object(ctx_guard, 'clog', lambda *a: None), mock.patch('time.sleep', lambda s: None):
+        assert ctx_guard.type_after_live_work('%9', '/clear', '/clear', 't.jsonl') is True
+    assert events == ['dropped: 1 background subagent(s) or shell(s) started while waiting', 'type /clear'], events
+    assert live == [], live
+    # idle watch: idle long enough, but a background shell runs -> waits, never types; quits at its life limit
+    st, clock, typed2 = tempfile.mkdtemp(), [1e9], []
+    def tick(s):
+        clock[0] += s
+    with mock.patch.object(ctx_guard, 'STATE', st), mock.patch.object(ctx_guard, 'PARKED', os.path.join(st, 'p')), \
+            mock.patch.object(ctx_guard, 'clog', lambda *a: None), \
+            mock.patch.object(ctx_guard, '_claim_idle_watch', lambda s: None), \
+            mock.patch.object(ctx_guard, '_idle_watch_owner', lambda: 0), \
+            mock.patch.object(ctx_guard, 'pane_runs_claude', lambda p: True), \
+            mock.patch.object(ctx_guard, 'idle_minutes', lambda t: 999), \
+            mock.patch.object(ctx_guard, 'idle_update_restart', lambda p, t: False), \
+            mock.patch.object(ctx_guard, 'turn_idle', lambda: True), \
+            mock.patch.object(ctx_guard, 'read_epoch', lambda f: 0), \
+            mock.patch.object(ctx_guard, 'live_work', lambda t: 1), \
+            mock.patch.object(ctx_guard, 'type_when_idle', lambda *a, **k: typed2.append(a) or True):
+        tj = os.path.join(st, 't.jsonl')
+        open(tj, 'w').close()
+        assert ctx_guard.idle_watch('%9', tj, wait=tick, now=lambda: clock[0]) == 0
+    assert typed2 == [] and clock[0] > 1e9 + ctx_guard.IDLE_WATCH_LIFE, (typed2, clock)
 
 
 def test_restart_helper_is_single_and_never_types_into_claude():
@@ -674,9 +999,6 @@ def test_restart_helper_is_single_and_never_types_into_claude():
         ctx_guard.release_restart(lock)
         assert not os.path.exists(lock)
     events = []
-    def run(args, **k):
-        events.append(' '.join(args[3:]))
-        return subprocess.CompletedProcess(args, 0, '', '')
     def kill(pid, sig):
         raise OSError('gone')
     with mock.patch.object(ctx_guard, 'agents_live', lambda: 0), \
@@ -685,9 +1007,13 @@ def test_restart_helper_is_single_and_never_types_into_claude():
             mock.patch.object(ctx_guard, 'pane_command', lambda p: 'claude'), \
             mock.patch.object(ctx_guard, 'give_up', lambda *a: events.append('give_up ' + a[2])), \
             mock.patch.object(ctx_guard, 'STATE', st), \
-            mock.patch('os.kill', kill), mock.patch('subprocess.run', run), mock.patch('time.sleep', lambda s: None):
+            mock.patch.object(ctx_guard.session_api, 'keys') as keys, \
+            mock.patch.object(ctx_guard.session_api, 'send') as send, \
+            mock.patch('os.kill', kill), mock.patch('time.sleep', lambda s: None):
         assert ctx_guard.send_restart('%9', '123', 'claude --resume x') == 1
     assert events == ['type /exit', 'give_up Claude Code already running in the pane (claude)'], events
+    keys.assert_not_called()
+    send.assert_not_called()
     assert not os.path.exists(os.path.join(st, 'restart_pending'))
 
 
@@ -722,8 +1048,12 @@ def test_parked_session_may_only_unpark():
         # owner 2026-11-24: a parked a project session was told by the update prompt to run update and verify,
         # and the park guard refused both
         for ok in ('./hx update 2>&1 | tail -5; ./hx verify 2>&1 | tail -5', './hx update && ./hx verify',
-                   'cd /r && ./hx update 2>&1 | tail -5 && ./hx verify', './hx verify'):
+                   'cd /r && ./hx update 2>&1 | tail -5 && ./hx verify', './hx verify',
+                   # 1.0.312 (ticket 20261203-065050): the fix-released chain
+                   'cd /r && ./hx update && ./hx verify && ./hx harness-bug status --clear'):
             assert ctx_guard.parked_block(bash(ok)) == '', ok
+        for bad in ('./hx update && ./hx harness-bug status; rm x', './hx harness-bug status && make'):
+            assert ctx_guard.parked_block(bash(bad)), bad
         for bad in ('./hx update; make', 'make; ./hx verify', './hx verify && cd /r', './hx update;; ./hx verify',
                     './hx update || rm x', '$(touch${IFS}/tmp/pwn)/hx status', '`touch x`/hx verify',
                     '>/tmp/x/hx status'):
@@ -786,12 +1116,12 @@ def test_park_note_is_short_and_keeps_its_instructions():
         full = ctx_guard.park_note(usage=lambda: (95, 20))
         room = ctx_guard.park_note(usage=lambda: (9, 20))
     assert timed.startswith('PARKED until '), timed
-    # 60% of 294 and 260, plus the park date and the usage line (2026-11-20: a stale "week 99%")
-    assert len(timed) <= 230 and len(untimed) <= 212, (len(timed), len(untimed))
+    # 60% of 294 and 260, plus the park date, usage line and pending.md relay note
+    assert len(timed) <= 312 and len(untimed) <= 294, (len(timed), len(untimed))
     assert 'week 20%' in full and 'offer ./hx unpark' not in full, full
-    assert 'Room again: offer ./hx unpark.' in room and len(room) <= 250, (len(room), room)
+    assert 'Room again: offer ./hx unpark.' in room and len(room) <= 332, (len(room), room)
     for note in (timed, untimed):
-        for word in ('no work', 'answer the owner in one line', './hx unpark'):
+        for word in ('no work', 'answer the owner in one line', './hx unpark', 'pending.md'):
             assert word in note.lower(), (word, note)
 
 
@@ -874,17 +1204,279 @@ def test_nudge_mode_types_the_file_text_and_deletes_it_or_fails_on_a_missing_fil
     d = tempfile.mkdtemp()
     path = os.path.join(d, 'nudge.txt')
     open(path, 'w').write('fix released, run ./hx update')
-    with mock.patch.object(ctx_guard, 'type_when_idle', return_value=True) as typed, \
+    with mock.patch.object(ctx_guard, 'note_when_idle', return_value=True) as typed, \
             mock.patch.object(sys, 'argv', ['ctx_guard.py', 'nudge', '%9', path]):
         rc = ctx_guard.main()
     assert rc == 0 and typed.call_args_list == [mock.call('%9', 'fix released, run ./hx update', 'harness bug nudge')]
     assert not os.path.exists(path)
     err = io.StringIO()
-    with mock.patch.object(ctx_guard, 'type_when_idle', return_value=True) as typed, \
+    with mock.patch.object(ctx_guard, 'note_when_idle', return_value=True) as typed, \
             mock.patch.object(sys, 'argv', ['ctx_guard.py', 'nudge', '%9', os.path.join(d, 'none.txt')]), \
             contextlib.redirect_stderr(err):
         rc = ctx_guard.main()
     assert rc == 1 and not typed.called and err.getvalue().strip(), (rc, err.getvalue())
+
+
+
+def test_nudge_mode_for_a_route_pause_skips_typing_once_the_pause_is_answered():
+    d = tempfile.mkdtemp()
+    path, pause = os.path.join(d, 'wake.txt'), os.path.join(d, 'pause.json')
+    open(path, 'w').write('ROUTE PAUSED: run r1')
+    json.dump({'status': 'paused'}, open(pause, 'w'))
+    with mock.patch.object(ctx_guard, 'type_when_idle', return_value=True) as typed, \
+            mock.patch.object(sys, 'argv', ['ctx_guard.py', 'nudge', '%9', path, 'route pause r1', pause]):
+        assert ctx_guard.main() == 0
+    (pane, text, what), kw = typed.call_args
+    assert (pane, text, what, kw['wait']) == ('%9', 'ROUTE PAUSED: run r1', 'route pause r1', 6 * 3600)
+    assert kw['stale']() is None
+    json.dump({'status': 'approved'}, open(pause, 'w'))
+    assert 'answered' in kw['stale']()
+
+@contextlib.contextmanager
+def _note_root(root):
+    """ROOT is a temp dir and the session is not quiet. Yields a function that reads its pending.md."""
+    with mock.patch.object(ctx_guard, 'ROOT', root), mock.patch.object(ctx_guard, '_quiet_session', return_value=False):
+        yield lambda: ctx_guard._announce_mod().take_pending(root)
+
+
+def test_route_done_types_after_the_grace_unless_a_turn_ran_and_logs_each_nudge_for_status():
+    # Acme 2026-12-04 201939: a nohup route run ended with no waiter armed; nothing woke the session
+    d = tempfile.mkdtemp()
+    turn, typed_at, log = os.path.join(d, 'turn_state'), os.path.join(d, 'rdt'), os.path.join(d, 'nudges.log')
+    queue = os.path.join(d, 'queue')
+    open(turn, 'w').write('idle 1\n')
+    os.utime(turn, (time.time() - 50, time.time() - 50))
+    env = {'HARNESS_ROUTE_DONE_GRACE': '0'}
+    with mock.patch.object(ctx_guard, 'TURN_STATE', turn), mock.patch.object(ctx_guard, 'ROUTE_DONE_TYPED', typed_at), \
+            mock.patch.object(ctx_guard, 'ROUTE_DONE_QUEUE', queue), \
+            mock.patch.object(ctx_guard, 'NUDGE_LOG', log), mock.patch.dict(os.environ, env), \
+            _note_root(d) as pending:
+        got_r7 = {}
+
+        def send_r7(pane, text, what, wait=None, stale=None):
+            got_r7['args'] = (pane, what, callable(text))
+            got_r7['before'] = pending()
+            got_r7['wake'] = text()
+            return True
+        with mock.patch.object(ctx_guard, 'type_when_idle', side_effect=send_r7):
+            assert ctx_guard.route_done('%9', 'ROUTE DONE: run r7', 'route done r7', time.time() - 5) == 0
+        assert got_r7['args'] == ('%9', 'route done r7', True) and got_r7['before'] == '', got_r7
+        assert got_r7['wake'] == 'hx: 1 note pending', got_r7
+        assert '[route done r7] ROUTE DONE: run r7\n' in pending(), pending()
+        assert os.path.exists(typed_at) and os.listdir(queue) == []     # its queue entry is gone once done
+    with mock.patch.object(ctx_guard, 'TURN_STATE', turn), mock.patch.object(ctx_guard, 'ROUTE_DONE_TYPED', typed_at), \
+            mock.patch.object(ctx_guard, 'ROUTE_DONE_QUEUE', queue), \
+            mock.patch.object(ctx_guard, 'NUDGE_LOG', log), mock.patch.dict(os.environ, env), \
+            _note_root(d) as pending:
+        seen = {}
+
+        def fake_type(pane, text, what, wait=None, stale=None):
+            seen['stale'] = stale()
+            os.utime(typed_at, (time.time() - 100, time.time() - 100))
+            open(turn, 'w').write('idle 2\n')                   # a waiter's turn ran after the run ended
+            seen['turn'] = stale()
+            seen['pending_while_waiting'] = pending()
+            os.utime(typed_at, None)                             # ... but that turn was another ROUTE DONE prompt
+            seen['done'] = stale()
+            seen['text'] = text()
+            return None
+        with mock.patch.object(ctx_guard, 'type_when_idle', side_effect=fake_type):
+            open(turn, 'w').write('idle 1\n')
+            os.utime(turn, (time.time() - 50, time.time() - 50))
+            ctx_guard.route_done('%9', 'ROUTE DONE: run r8', 'route done r8', time.time() - 5)
+        assert seen['stale'] is None and 'a turn ran' in seen['turn'] and seen['done'] is None, seen
+        assert 'run r8' not in seen['pending_while_waiting'], seen      # not queued before waiting finishes
+        assert seen['text'] == 'hx: 2 notes pending', seen               # r7's note was not delivered yet
+        assert '[route done r8] ROUTE DONE: run r8\n' in pending(), pending()
+        lines = ctx_guard.nudge_lines()
+    assert len(lines) == 2 and lines[0].endswith('route done r7: typed') and 'route done r8: dropped' in lines[1], lines
+    path = os.path.join(d, 'done.txt')
+    open(path, 'w').write('ROUTE DONE: run r9')
+    with mock.patch.object(ctx_guard, 'route_done', return_value=0) as rd, \
+            mock.patch.object(sys, 'argv', ['ctx_guard.py', 'routedone', '%9', path, 'route done r9', '123.5',
+                                            '/r/report.json']):
+        assert ctx_guard.main() == 0
+    assert rd.call_args == mock.call('%9', 'ROUTE DONE: run r9', 'route done r9', 123.5, '/r/report.json')
+    assert not os.path.exists(path)
+
+
+def test_route_done_drops_applied_runs_and_sends_queued_notices_as_one_prompt():
+    # 20261210-102912: three detached runs ended together; the session's own waiter applied all
+    # three, then the ROUTE DONE notices still came one per turn end, 10+ minutes late
+    d = tempfile.mkdtemp()
+    turn, typed_at, log = os.path.join(d, 'turn_state'), os.path.join(d, 'rdt'), os.path.join(d, 'nudges.log')
+    queue = os.path.join(d, 'queue')
+    os.makedirs(queue)
+    reports = {}
+    for run, applied in (('r1', False), ('r2', True), ('r3', False)):
+        reports[run] = os.path.join(d, run + '.json')
+        json.dump({'run': run, 'applied': applied}, open(reports[run], 'w'))
+    open(turn, 'w').write('idle 1\n')
+    os.utime(turn, (time.time() - 50, time.time() - 50))
+    env = {'HARNESS_ROUTE_DONE_GRACE': '0'}
+    patches = lambda: (mock.patch.object(ctx_guard, 'TURN_STATE', turn),
+                       mock.patch.object(ctx_guard, 'ROUTE_DONE_TYPED', typed_at),
+                       mock.patch.object(ctx_guard, 'ROUTE_DONE_QUEUE', queue),
+                       mock.patch.object(ctx_guard, 'NUDGE_LOG', log), mock.patch.dict(os.environ, env))
+    # r2 is already applied: its own helper drops it
+    got = {}
+
+    def check(pane, text, what, wait=None, stale=None):
+        got[what] = stale()
+        return None
+    p = patches()
+    with p[0], p[1], p[2], p[3], p[4], mock.patch.object(ctx_guard, 'note_when_idle', side_effect=check):
+        ctx_guard.route_done('%9', 'ROUTE DONE: run r2', 'route done r2', time.time() - 5, reports['r2'])
+    assert got['route done r2'] == 'the run is already marked applied', got
+    # r3 and r2 wait in the queue (r2 queued by a helper that has not checked yet); r1's helper types first and
+    # sends r1 and r3 in one prompt, skipping applied r2; r3's helper then finds its entry gone and drops
+    for run in ('r3', 'r2'):
+        json.dump({'text': 'ROUTE DONE: run ' + run, 'what': 'route done ' + run, 'report': reports[run]},
+                  open(os.path.join(queue, '0-%s.json' % run), 'w'))
+    # a dropped prompt (r2 again, applied) leaves the other runs' entries in the queue and writes no note
+    p = patches()
+    with p[0], p[1], p[2], mock.patch.object(ctx_guard, 'NUDGE_LOG', os.path.join(d, 'other.log')), p[4], \
+            _note_root(d) as pending, mock.patch.object(ctx_guard, 'type_when_idle') as typed:
+        ctx_guard.route_done('%9', 'ROUTE DONE: run r2', 'route done r2', time.time() - 5, reports['r2'])
+        assert not typed.called and pending() == '', pending()
+    assert sorted(os.listdir(queue)) == ['0-r2.json', '0-r3.json'], os.listdir(queue)
+    # an owner turn starting while type_when_idle waits suppresses r1 without draining other entries or queueing
+    p = patches()
+    with p[0], p[1], p[2], mock.patch.object(ctx_guard, 'NUDGE_LOG', os.path.join(d, 'other.log')), p[4], \
+            _note_root(d) as pending:
+        def turn_while_waiting(pane, text, what, wait=None, stale=None):
+            assert pending() == '' and len(os.listdir(queue)) == 3
+            open(turn, 'w').write('idle 2\n')
+            assert 'a turn ran' in stale()
+            return None
+        with mock.patch.object(ctx_guard, 'type_when_idle', side_effect=turn_while_waiting):
+            ctx_guard.route_done('%9', 'ROUTE DONE: run r1', 'route done r1', time.time() - 5, reports['r1'])
+        assert pending() == '', pending()
+    assert sorted(os.listdir(queue)) == ['0-r2.json', '0-r3.json'], os.listdir(queue)
+    open(turn, 'w').write('idle 1\n')
+    os.utime(turn, (time.time() - 50, time.time() - 50))
+    sent = {}
+
+    def first(pane, text, what, wait=None, stale=None):
+        assert stale() is None and pending() == ''
+        assert len(os.listdir(queue)) == 3                              # queue not drained until typing time
+        sent['wake'] = text()
+        return True
+    p = patches()
+    with p[0], p[1], p[2], p[3], p[4], _note_root(d) as pending, \
+            mock.patch.object(ctx_guard, 'type_when_idle', side_effect=first):
+        ctx_guard.route_done('%9', 'ROUTE DONE: run r1', 'route done r1', time.time() - 5, reports['r1'])
+        sent['text'] = pending()
+    assert sent['wake'] == 'hx: 1 note pending', sent
+    assert '[route done r1] 2 detached route runs ended. ' in sent['text'], sent
+    assert 'run r3' in sent['text'] and 'run r1' in sent['text'] and 'run r2' not in sent['text'], sent
+    assert os.listdir(queue) == [], os.listdir(queue)
+    # a run that finishes while type_when_idle waits is included in the batch at typing time
+    late_dir = tempfile.mkdtemp()
+    late_sent = {}
+
+    def join_while_waiting(pane, text, what, wait=None, stale=None):
+        json.dump({'text': 'ROUTE DONE: run r4', 'what': 'route done r4', 'report': ''},
+                  open(os.path.join(queue, '9-r4.json'), 'w'))
+        late_sent['wake'] = text()
+        return True
+    p = patches()
+    with p[0], p[1], p[2], mock.patch.object(ctx_guard, 'NUDGE_LOG', os.path.join(d, 'other.log')), p[4], \
+            _note_root(late_dir) as late_pending, \
+            mock.patch.object(ctx_guard, 'type_when_idle', side_effect=join_while_waiting):
+        ctx_guard.route_done('%9', 'ROUTE DONE: run r1', 'route done r1', time.time() - 5, reports['r1'])
+        late_sent['text'] = late_pending()
+    assert late_sent['wake'] == 'hx: 1 note pending', late_sent
+    assert '[route done r1] 2 detached route runs ended. ' in late_sent['text'] and 'run r4' in late_sent['text'], late_sent
+    assert os.listdir(queue) == [], os.listdir(queue)
+    got.clear()
+    # a helper whose entry another helper already sent: its entry is removed while waiting before its check
+
+    def gone(pane, text, what, wait=None, stale=None):
+        for n in os.listdir(queue):
+            os.remove(os.path.join(queue, n))
+        got[what] = stale()
+        return None
+    p = patches()
+    with p[0], p[1], p[2], p[3], p[4], _note_root(d) as pending, \
+            mock.patch.object(ctx_guard, 'type_when_idle', side_effect=gone):
+        before_gone = pending()
+        ctx_guard.route_done('%9', 'ROUTE DONE: run r3', 'route done r3', time.time() - 5, reports['r3'])
+        assert pending() == before_gone, pending()
+    assert got['route done r3'] == 'sent with another ROUTE DONE prompt', got
+    lines = open(log).read().splitlines()
+    assert sum('dropped' in l for l in lines) == 2 and sum('typed' in l for l in lines) == 1, lines
+
+
+def test_stall_nudge_types_once_per_checkpoint_next_step_only_when_nothing_will_wake_the_session():
+    # Acme 2026-12-04 201939 (c), owner said yes: an idle session with work queued gets one STALL prompt
+    d = tempfile.mkdtemp()
+    resume, nudged, log, t = (os.path.join(d, n) for n in ('RESUME.md', 'sn', 'nudges.log', 't.jsonl'))
+    open(t, 'w').write(json.dumps({'type': 'assistant', 'message': {'content': [
+        {'type': 'text', 'text': 'Started the run.'}]}}) + '\n')
+    open(resume, 'w').write('# R\n## CP1 old\n- Next: x\n## CP2 slice 2\n- did a\n- Next: apply run r5\n')
+    assert ctx_guard.cp_next('## CP3\n- Next: a\n- 21:00 amendment: b done. Next: c') == 'c'
+    patches = (mock.patch.object(ctx_guard, 'RESUME', resume), mock.patch.object(ctx_guard, 'STALL_NUDGED', nudged),
+               mock.patch.object(ctx_guard, 'NUDGE_LOG', log), mock.patch.object(ctx_guard, 'PARKED', os.path.join(d, 'pk')),
+               mock.patch.object(ctx_guard, 'wait_note', return_value=''),
+               mock.patch.object(ctx_guard, '_helper_waiting', return_value=False),
+               mock.patch.object(ctx_guard, 'live_work', return_value=0),
+               mock.patch.object(ctx_guard, 'idle_minutes', return_value=9))
+    with contextlib.ExitStack() as st:
+        for p in patches:
+            st.enter_context(p)
+        pending = st.enter_context(_note_root(d))
+        typed = st.enter_context(mock.patch.object(ctx_guard, 'type_when_idle', return_value=True))
+        assert ctx_guard.stall_reason(t) is None
+        assert ctx_guard.stall_nudge('%9', t, 5) is True
+        (pane, text, what), kw = typed.call_args
+        assert pane == '%9' and what == 'stall nudge' and text == 'hx: 1 note pending', text
+        assert '[stall nudge] STALL: ' in pending() and 'Next: apply run r5' in pending() and 'CP2' in pending()
+        assert kw['stale']() is None
+        assert 'already typed' in ctx_guard.stall_reason(t)          # once per checkpoint Next step
+        assert ctx_guard.stall_nudge('%9', t, 5) is False and typed.call_count == 1
+        with open(resume, 'a') as f:
+            f.write('- 22:00 amendment: r5 applied. Next: run slice 3\n')
+        assert ctx_guard.stall_reason(t) is None                     # a new Next step may be nudged again
+        for nxt in ('nothing queued; wait for the owner (tell them about (c))', "the owner's decision on X", 'none'):
+            with open(resume, 'a') as f:
+                f.write('- Next: %s\n' % nxt)
+            assert 'waits for the owner' in ctx_guard.stall_reason(t), nxt
+        with open(resume, 'a') as f:
+            f.write('- Next: run slice 3\n')
+        open(t, 'a').write(json.dumps({'type': 'assistant', 'message': {'content': [
+            {'type': 'text', 'text': 'Do you want it?'}]}}) + '\n')
+        assert 'asks the owner' in ctx_guard.stall_reason(t)
+        open(t, 'a').write(json.dumps({'type': 'assistant', 'message': {'content': [
+            {'type': 'text', 'text': 'Waiting.'}]}}) + '\n')
+        assert ctx_guard.stall_reason(t) is None
+        with mock.patch.object(ctx_guard, 'live_work', return_value=1):
+            assert 'background' in ctx_guard.stall_reason(t)
+        with mock.patch.object(ctx_guard, 'wait_note', return_value='WAITING FOR HARNESS FIX'):
+            assert 'harness fix' in ctx_guard.stall_reason(t)
+        open(os.path.join(d, 'pk'), 'w').write('1')
+        assert 'parked' in ctx_guard.stall_reason(t)
+        os.remove(os.path.join(d, 'pk'))
+        with mock.patch.object(ctx_guard, 'idle_minutes', return_value=1):
+            assert 'active again' in kw['stale']()
+        lines = ctx_guard.nudge_lines()
+    assert len(lines) == 1 and 'stall nudge: typed' in lines[0], lines
+    # the idle watchdog runs the check once, at stall_nudge_min, before its compaction deadline
+    with mock.patch.object(ctx_guard, '_claim_idle_watch'), mock.patch.object(ctx_guard, '_idle_watch_owner', return_value=os.getpid()), \
+            mock.patch.object(ctx_guard, 'PARKED', os.path.join(d, 'pk')), mock.patch.object(ctx_guard, 'pane_runs_claude', return_value=True), \
+            mock.patch.object(ctx_guard, 'idle_update_restart', return_value=False), mock.patch.object(ctx_guard, 'turn_idle', return_value=True), \
+            mock.patch.object(ctx_guard, 'idle_minutes', return_value=6), \
+            mock.patch.object(ctx_guard, 'stall_nudge', return_value=True) as sn:
+        assert ctx_guard.idle_watch('%9', t, wait=lambda s: None) == 0
+    assert sn.call_args == mock.call('%9', t, 5)
+    with mock.patch.dict(ctx_guard.CONFIG, {'stall_nudge': False}), mock.patch.object(ctx_guard, '_claim_idle_watch'), \
+            mock.patch.object(ctx_guard, '_idle_watch_owner', return_value=os.getpid()), \
+            mock.patch.object(ctx_guard, 'PARKED', os.path.join(d, 'pk')), mock.patch.object(ctx_guard, 'pane_runs_claude', return_value=True), \
+            mock.patch.object(ctx_guard, 'idle_update_restart', return_value=False), mock.patch.object(ctx_guard, 'turn_idle', return_value=False), \
+            mock.patch.object(ctx_guard, 'idle_minutes', return_value=60), \
+            mock.patch.object(ctx_guard, 'stall_nudge') as sn:
+        ctx_guard.idle_watch('%9', t, wait=lambda s: None)
+    assert not sn.called
 
 
 def test_live_model_follows_a_model_switch_in_the_transcript():
@@ -975,6 +1567,37 @@ def test_stop_with_background_shell_or_monitor_running_is_not_a_wait():
     assert ctx_guard.bg_tasks_live(None) == 0
 
 
+def test_a_shell_older_than_six_hours_still_listed_running_at_a_compaction_counts_live():
+    """Bug Acme 20261204-171918: two wait-loop shells started 9 h before an update-restart passed the
+    6-hour cap, counted 0, and /exit was typed into Claude Code's stop-background-tasks menu. The task_status
+    'running' attachment Claude Code writes at each compaction renews the task; another status ends it."""
+    d = tempfile.mkdtemp()
+    t = os.path.join(d, 't.jsonl')
+    now = 1795255600.0
+    iso = lambda s: __import__('datetime').datetime.fromtimestamp(s, __import__('datetime').timezone.utc).isoformat()
+    shell = {'type': 'user', 'timestamp': iso(now - 9 * 3600), 'toolUseResult': {'backgroundTaskId': 'bl9ip408f'},
+             'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'a', 'content': 'running'}]}}
+    status = lambda tid, s, ty='local_bash', at=now - 120: {
+        'type': 'attachment', 'timestamp': iso(at),
+        'attachment': {'type': 'task_status', 'taskId': tid, 'taskType': ty, 'status': s}}
+
+    def write(rows):
+        with open(t, 'w') as f:
+            f.write('\n'.join(json.dumps(r) for r in rows) + '\n')
+    write([shell])
+    assert ctx_guard.bg_tasks_live(t, now=now) == 0                          # past the 6-hour cap: lost
+    write([shell, status('bl9ip408f', 'running')])
+    assert ctx_guard.bg_tasks_live(t, now=now) == 1                          # renewed by the compaction row
+    write([status('bvmz1cdfr', 'running')])                                  # start outside the tail
+    assert ctx_guard._live_bg_task_ids(t, now=now, shells_only=True) == ['bvmz1cdfr']
+    write([shell, status('bl9ip408f', 'running'), status('bl9ip408f', 'completed')])
+    assert ctx_guard.bg_tasks_live(t, now=now) == 0
+    write([status('aagent1', 'running', 'local_agent')])                     # subagents are agents_live's
+    assert ctx_guard.bg_tasks_live(t, now=now) == 0
+    write([status('bl9ip408f', 'running', at=now - 7 * 3600)])
+    assert ctx_guard.bg_tasks_live(t, now=now) == 0                          # no newer sign for 6 h: lost
+
+
 def _permission(stdin, env=None, ask=None):
     """Run main() in permission mode in-process; returns (exit code, stdout)."""
     import perm_popup_ask
@@ -1030,8 +1653,10 @@ def test_park_outside_tmux_writes_parked():
                 mock.patch.object(ctx_guard, 'STATE', st), \
                 mock.patch.object(ctx_guard, 'PARKED', parked), \
                 mock.patch.object(ctx_guard, 'COMPACT_REQ', req), \
+                mock.patch.object(ctx_guard, 'OWNER_PARK', os.path.join(st, 'owner_park_prompt')), \
                 mock.patch.object(ctx_guard, 'agents_live', return_value=0), \
                 mock.patch.object(ctx_guard, 'newest_transcript', return_value=None), \
+                mock.patch.object(ctx_guard, 'bg_session_pid', return_value=''), \
                 mock.patch.object(sys, 'argv', ['ctx_guard.py'] + argv), \
                 contextlib.redirect_stdout(out):
             rc = ctx_guard.main()
@@ -1052,6 +1677,279 @@ def test_park_outside_tmux_writes_parked():
     os.remove(parked)
     rc, out = run(['compact'])
     assert rc == 1 and not os.path.exists(parked), (rc, out)
+
+    # bug 20261211-055436-VoiceCloner: --owner the model runs without the owner's /park prompt is a model park
+    rc, out = run(['compact', '--park', '--owner', '--until', str(wake)])
+    assert rc == 0 and open(parked).read().strip() == str(wake), (rc, out)
+    assert '--owner refused' in out, out
+    owner_prompt = os.path.join(st, 'owner_park_prompt')
+    with mock.patch.object(ctx_guard, 'STATE', st), mock.patch.object(ctx_guard, 'OWNER_PARK', owner_prompt):
+        ctx_guard.note_owner_park('/park 2026-12-11 09:00')
+        assert os.path.exists(owner_prompt)
+        ctx_guard.note_owner_park('go on')            # any other prompt clears it
+        assert not os.path.exists(owner_prompt)
+        ctx_guard.note_owner_park('/parking lot')     # not the /park command
+        assert not os.path.exists(owner_prompt)
+        ctx_guard.note_owner_park('/archive')         # owner /archive is an owner park too
+        assert os.path.exists(owner_prompt)
+        ctx_guard.note_owner_park('/archived x')
+        assert not os.path.exists(owner_prompt)
+        ctx_guard.note_owner_park('/park')
+    # 20261205-072605: the owner's /park runs ./hx park --owner, recorded so it never wakes by itself
+    rc, out = run(['compact', '--park', '--owner', '--until', str(wake)])
+    assert not os.path.exists(owner_prompt), 'the /park mark is used once'
+    assert rc == 0 and open(parked).read().strip() == '%d owner' % wake, (rc, out)
+    with mock.patch.object(ctx_guard, 'PARKED', parked):
+        assert ctx_guard.park_until() == (True, wake) and ctx_guard.park_by_owner() is True
+        assert 'by the owner' in ctx_guard.park_note(usage=None) and 'no wake-up' in ctx_guard.park_note(usage=None)
+        open(parked, 'w').write('%d\n' % wake)
+        assert ctx_guard.park_by_owner() is False
+
+
+def test_owner_park_types_clear_but_never_a_continue_prompt():
+    # 20261205-072605: after the owner's /park 07:16 the helper typed 'Allowance reset ...; the park is
+    # over' and the session resumed work. An owner park keeps no wake-up helper; a model park still wakes.
+    st = tempfile.mkdtemp()
+    parked = os.path.join(st, 'parked')
+    wake = int(__import__('time').time()) + 3600
+    for owner, want_typed in ((True, ['/clear']), (False, ['/clear', 'continue prompt'])):
+        open(parked, 'w').write('%d%s\n' % (wake, ' owner' if owner else ''))
+        typed = []
+        with mock.patch.object(ctx_guard, 'PARKED', parked), mock.patch.object(ctx_guard, 'STATE', st), \
+                mock.patch.object(ctx_guard, 'DEFERRED', os.path.join(st, 'deferred')), \
+                mock.patch.object(ctx_guard, 'clog'), mock.patch.object(ctx_guard, '_stop_queued_compact_helpers'), \
+                mock.patch.object(ctx_guard, 'type_after_live_work', side_effect=lambda *a, **k: typed.append('/clear') or True), \
+                mock.patch.object(ctx_guard, 'type_when_idle', side_effect=lambda p, t, what, **k: typed.append(what) or True), \
+                mock.patch('time.sleep'):
+            assert ctx_guard.send_park('%9', 'park:%d' % wake) == 0
+        assert typed == want_typed, (owner, typed)
+        assert os.path.exists(parked) is owner, owner
+
+
+def test_background_session_park_and_compact_move_to_tmux():
+    """Bug 20261216-152853: a Claude Code background session (claude bg-spare, no TMUX_PANE) is found by
+    its process, and park/compact start the move helper in place of 'type /clear yourself'."""
+    import subprocess as sp
+    import time as _t
+    # bg_session_pid: a process whose argv holds --bg-spare is found from its child, a plain one is not
+    parent = sp.Popen([sys.executable, '-c', 'import subprocess,sys,time; p=subprocess.Popen([sys.executable,"-c",'
+                       '"import time; time.sleep(30)"]); print(p.pid, flush=True); time.sleep(30)', '--bg-spare', 'x.sock'],
+                      stdout=sp.PIPE, text=True)
+    try:
+        child = int(parent.stdout.readline())
+        assert ctx_guard.bg_session_pid(child) == str(parent.pid), ctx_guard.bg_session_pid(child)
+        assert ctx_guard.bg_session_pid(os.getpid()) == ''
+    finally:
+        parent.kill()
+        parent.wait()
+    # transcript_turn_over: end_turn assistant last = over; a tool result after it = not over
+    d = tempfile.mkdtemp()
+    t = os.path.join(d, 's.jsonl')
+    end = json.dumps({'type': 'assistant', 'message': {'stop_reason': 'end_turn'}})
+    tool = json.dumps({'type': 'assistant', 'message': {'stop_reason': 'tool_use'}})
+    res = json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result'}]}})
+    sysl = json.dumps({'type': 'system', 'subtype': 'stop_hook_summary'})
+    for lines, want in (([tool, res, end, sysl], True), ([end, res], False), ([tool], False), ([], False)):
+        open(t, 'w').write('\n'.join(lines) + '\n')
+        assert ctx_guard.transcript_turn_over(t) is want, (lines, want)
+    assert ctx_guard.transcript_turn_over(os.path.join(d, 'none.jsonl')) is False
+    with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '/h/.claude-x'}), \
+            mock.patch.object(ctx_guard, 'CONFIG', {}):
+        assert ctx_guard.move_command('ab-1') == 'CLAUDE_CONFIG_DIR=/h/.claude-x claude --resume ab-1'
+    # owner 2026-12-16: park and compact in a background (agent-view) session never stop or move it
+    st = tempfile.mkdtemp()
+
+    def run(argv):
+        out = io.StringIO()
+        env = dict(os.environ, CLAUDE_CODE_SESSION_ID='sid-1')
+        env.pop('TMUX_PANE', None)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ctx_guard, 'STATE', st), \
+                mock.patch.object(ctx_guard, 'PARKED', os.path.join(st, 'parked')), \
+                mock.patch.object(ctx_guard, 'COMPACT_REQ', os.path.join(st, 'compact_request')), \
+                mock.patch.object(ctx_guard, 'OWNER_PARK', os.path.join(st, 'owner_park_prompt')), \
+                mock.patch.object(ctx_guard, 'agents_live', return_value=0), \
+                mock.patch.object(ctx_guard, 'newest_transcript', return_value=None), \
+                mock.patch.object(ctx_guard, 'bg_session_pid', return_value='4242'), \
+                mock.patch.object(sys, 'argv', ['ctx_guard.py'] + argv), \
+                contextlib.redirect_stdout(out):
+            rc = ctx_guard.main()
+        return rc, out.getvalue()
+
+    wake = int(_t.time()) + 3600
+    rc, out = run(['compact', '--park', '--until', str(wake)])
+    assert rc == 0 and 'background session' in out and 'stays there' in out, out
+    # owner 2026-12-17 ("Clear if shown"): the Stop hook gets a 'bg' request; send_park finds the pane showing it
+    assert open(os.path.join(st, 'compact_request')).read().split() == ['bg', 'park:%d' % wake], out
+    assert open(os.path.join(st, 'parked')).read().strip() == str(wake)
+    os.remove(os.path.join(st, 'compact_request'))
+    reply = 'Parked.\n```\ncode here\n```\n- The 439 saved items are on disk and nothing restarts the run by itself today'
+    ph = ctx_guard.reply_phrases(reply)
+    assert ph and all('code' not in x for x in ph) and ph[-1].endswith('by itself today'), ph
+    shown = '\u25cf The 439 saved items are\non disk and nothing restarts the run by itself today\n'
+
+    api = ctx_guard.session_api
+    rows = '%%1\t/elsewhere\n%%2\t%s\n%%3\t%s\n' % (ctx_guard.ROOT, ctx_guard.ROOT)
+    with mock.patch.object(api, 'list_panes', return_value=rows), \
+            mock.patch.object(api, 'capture', side_effect=lambda pane, **kw: shown if pane == '%3' else 'other text only'):
+        assert ctx_guard.pane_showing(ph) == '%3'
+        assert ctx_guard.pane_showing(ph, ['%2']) == ''
+        assert ctx_guard.pane_showing([]) == ''
+    with mock.patch.object(ctx_guard, 'STATE', st), mock.patch.object(ctx_guard, 'PARKED', os.path.join(st, 'parked')), \
+            mock.patch.object(ctx_guard, 'park_by_owner', return_value=True), \
+            mock.patch.object(ctx_guard, '_stop_queued_compact_helpers'), \
+            mock.patch.object(ctx_guard, 'pane_showing', return_value=''), \
+            mock.patch.object(ctx_guard.time, 'sleep'), \
+            mock.patch.object(ctx_guard, 'type_after_live_work') as typed:
+        assert ctx_guard.send_park('bg', 'park:0') == 0 and not typed.called
+        assert os.path.exists(os.path.join(st, 'parked'))
+    rc, out = run(['compact'])
+    assert rc == 1 and 'ask the user' in out, out
+    assert not hasattr(ctx_guard, 'start_move') and not hasattr(ctx_guard, 'send_move')
+
+
+def test_park_refuses_while_bg_shell_live():
+    # 1.0.311 (ticket 20261203-062955): a live background waiter held the /clear helper while park
+    # said "queued"; park now refuses and names the task. ./hx harness-bug runs while parked.
+    st = tempfile.mkdtemp()
+    parked = os.path.join(st, 'parked')
+    req = os.path.join(st, 'compact_request')
+    tr = os.path.join(st, 't.jsonl')
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    open(tr, 'w').write(json.dumps({'timestamp': now, 'toolUseResult': {'backgroundTaskId': 'bo50ks0ln'}}) + '\n')
+    out = io.StringIO()
+    with mock.patch.dict(os.environ, {'TMUX_PANE': '%9'}), \
+            mock.patch.object(ctx_guard, 'STATE', st), \
+            mock.patch.object(ctx_guard, 'PARKED', parked), \
+            mock.patch.object(ctx_guard, 'COMPACT_REQ', req), \
+            mock.patch.object(ctx_guard, 'agents_live', return_value=0), \
+            mock.patch.object(ctx_guard, 'newest_transcript', return_value=tr), \
+            mock.patch.object(sys, 'argv', ['ctx_guard.py', 'compact', '--park']), \
+            contextlib.redirect_stdout(out):
+        rc = ctx_guard.main()
+    assert rc != 0 and 'bo50ks0ln' in out.getvalue(), (rc, out.getvalue())
+    assert not os.path.exists(parked) and not os.path.exists(req)
+    ok = ctx_guard._parked_ok
+    assert ok('./hx harness-bug "park (x)" --detail "a; b | c > d"')
+    assert ok('cd /x && ./hx harness-bug "t" 2>&1 | tail -3')
+    for bad in ('./hx harness-bug t; rm -rf x', './hx harness-bug "$(id)"', './hx harness-bug t > f',
+                './hx harness-bug t >& f', './hx harness-bug t | sh', './hx harness-bug `id`'):
+        assert not ok(bad), bad
+
+
+def test_tmp_work_is_kept_on_disk_and_restored_after_a_reboot():
+    # bug 20261216-072145: a CP block named a scratchpad script and its job output, the machine
+    # rebooted during the park and both were gone. Park is never refused for it: the harness copies the session
+    # scratchpad and every /tmp path the CP block names to state/rescue/ (each turn end, park, compact) and puts
+    # back at session start what a reboot wiped; a path deleted on purpose is never brought back.
+    import shutil
+    st = tempfile.mkdtemp()
+    tmpd = tempfile.mkdtemp(prefix='hxrescue', dir='/tmp')
+    scratch = os.path.join(tmpd, 's', 'abc', 'scratchpad')
+    os.makedirs(scratch)
+    script = os.path.join(scratch, 's5_diag.py')
+    open(script, 'w').write('print(1)\n')
+    open(os.path.join(scratch, 'out.json'), 'w').write('{}')
+    named = os.path.join(tmpd, 'job.log')
+    open(named, 'w').write('log\n')
+    resume, tr = os.path.join(st, 'RESUME.md'), os.path.join(st, 't.jsonl')
+    open(resume, 'w').write('# R\n\n## CP1 (x)\n- old %s\n\n## CP2 (y)\n- job PID 1 logs to %s.\n' % (script, named))
+    open(tr, 'w').write('x\n')
+    pats = lambda: (mock.patch.object(ctx_guard, 'STATE', st), mock.patch.object(ctx_guard, 'RESUME', resume),
+                    mock.patch.object(ctx_guard, 'SCRATCH_RE', __import__('re').compile(
+                        __import__('re').escape(tmpd) + r'/s/[\w.-]+/scratchpad')))
+
+    def under(fn, *a, boot=None):
+        with contextlib.ExitStack() as es:
+            for pt in pats():
+                es.enter_context(pt)
+            if boot is not None:
+                es.enter_context(mock.patch.object(ctx_guard, 'boot_time', return_value=boot))
+            return fn(*a)
+
+    def park():
+        out = io.StringIO()
+        env = dict(os.environ)
+        env.pop('TMUX_PANE', None)
+        with contextlib.ExitStack() as es:
+            for pt in pats():
+                es.enter_context(pt)
+            for pt in (mock.patch.dict(os.environ, env, clear=True),
+                       mock.patch.object(ctx_guard, 'PARKED', os.path.join(st, 'parked')),
+                       mock.patch.object(ctx_guard, 'COMPACT_REQ', os.path.join(st, 'req')),
+                       mock.patch.object(ctx_guard, 'OWNER_PARK', os.path.join(st, 'owner_park_prompt')),
+                       mock.patch.object(ctx_guard, 'agents_live', return_value=0),
+                       mock.patch.object(ctx_guard, 'inspect', return_value=(0, 0)),
+                       mock.patch.object(ctx_guard, 'newest_transcript', return_value=tr),
+                       mock.patch.object(sys, 'argv', ['ctx_guard.py', 'compact', '--park']),
+                       contextlib.redirect_stdout(out)):
+                es.enter_context(pt)
+            return ctx_guard.main(), out.getvalue()
+
+    try:
+        assert under(ctx_guard.tmp_paths, '- a %s, b %s/nope, /tmp/' % (named, tmpd)) == [named]
+        open(tr, 'w').write(json.dumps({'cmd': 'python3 %s > %s/out.json' % (script, scratch)}) + '\n')
+        rc, out = park()
+        assert rc == 0 and 'refused' not in out, (rc, out)        # a park is never refused for /tmp work
+        copy = os.path.join(st, 'rescue', script.lstrip('/'))
+        assert open(copy).read() == 'print(1)\n'
+        assert os.path.exists(os.path.join(st, 'rescue', named.lstrip('/')))
+        # a changed file is copied again
+        open(script, 'w').write('print(2)\n')
+        os.utime(script, (time.time() + 5, time.time() + 5))
+        under(ctx_guard.rescue_tmp, None, tr, boot=1)
+        assert open(copy).read() == 'print(2)\n'
+        # a reboot wipes /tmp: session start puts it back
+        shutil.rmtree(tmpd)
+        back = under(ctx_guard.restore_tmp, boot=int(time.time()) + 60)
+        assert sorted(back) == sorted([named, scratch]), back
+        assert open(script).read() == 'print(2)\n' and open(named).read() == 'log\n'
+        # no reboot since: a path deleted on purpose is dropped at the next turn end, never restored
+        under(ctx_guard.rescue_tmp, None, tr, boot=1)
+        os.remove(named)
+        under(ctx_guard.rescue_tmp, '## CP3\n- none\n', None, boot=1)
+        assert not os.path.exists(os.path.join(st, 'rescue', named.lstrip('/')))
+        assert under(ctx_guard.restore_tmp, boot=1) == [] and not os.path.exists(named)
+        # too broad a dir is never copied
+        assert under(ctx_guard.rescue_tmp, '## CP4\n- see /tmp/x\n', None, boot=1) == []
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+        shutil.rmtree(st, ignore_errors=True)
+
+
+def test_session_start_under_a_spend_latch_still_restores_tmp():
+    # bug 20261224-113423: a reboot while the spend guard was tripped. SessionStart returned at SPEND PAUSED
+    # before restore_tmp(), and nothing retried after the release: /tmp stayed empty with no note.
+    import shutil
+    root = tempfile.mkdtemp()
+    tmpd = tempfile.mkdtemp(prefix='hxrescue', dir='/tmp')
+    try:
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        harness = os.path.join(root, '.claude', 'harness')
+        shutil.copytree(here, harness, ignore=shutil.ignore_patterns('tests', '__pycache__', 'state'))
+        state = os.path.join(harness, 'state')
+        src = os.path.join(tmpd, 'job.output')
+        copy = os.path.join(state, 'rescue', src.lstrip('/'))
+        os.makedirs(os.path.dirname(copy))
+        os.makedirs(os.path.join(state, 'spend'))
+        open(copy, 'w').write('log\n')
+        json.dump({src: 0}, open(os.path.join(state, 'rescue', 'manifest.json'), 'w'))
+        json.dump({'reason': 'test latch', 'numbers': {}, 'source': 'test', 'time': time.time()},
+                  open(os.path.join(state, 'spend', 'tripped.json'), 'w'))
+        env = dict(os.environ, HARNESS_STATE_DIR=state, HARNESS_SPEND_ROOT=root)
+        env.pop('TMUX', None)
+        env.pop('TMUX_PANE', None)
+        out = subprocess.run([sys.executable, os.path.join(harness, 'ctx_guard.py'), 'start'], env=env, cwd=root,
+                             input=json.dumps({'session_id': 's1', 'source': 'resume'}), capture_output=True,
+                             text=True, timeout=60)
+        assert os.path.exists(src), out.stdout + out.stderr[-600:]
+        said = json.loads(out.stdout)
+        assert 'SPEND PAUSED' in said['systemMessage'], said
+        assert 'TMP RESTORED' in said['hookSpecificOutput']['additionalContext'], said
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_park_refuses_while_agents_live():
@@ -1131,7 +2029,7 @@ def test_session_record_boot_id_stale_ignored():
 
     # harness.py pane_alive and cmd_harness_bug
     with mock.patch.object(harness, '_current_boot_id', return_value='boot-B'), \
-            mock.patch.object(harness.subprocess, 'run', return_value=mock.Mock(returncode=0)) as srun:
+            mock.patch.object(harness.session_api, 'raw', return_value=(0, '', '')) as srun:
         assert harness.pane_alive('%7', '/tmp/tmux-sock', record=raw) is False
         assert not srun.called
         assert harness.pane_alive('%7', '/tmp/tmux-sock', record=dict(raw, boot_id='boot-B')) is True
@@ -1300,7 +2198,7 @@ def test_compact_park_non_tmux_stops_queued_helpers():
             mock.patch.object(ctx_guard, 'agents_live', return_value=0), \
             mock.patch.object(ctx_guard, 'newest_transcript', return_value=None), \
             mock.patch.object(ctx_guard, '_stop_queued_compact_helpers', side_effect=lambda: events.append('stop')), \
-            mock.patch.object(ctx_guard, 'write_parked', side_effect=lambda until=0: events.append(('write_parked', until))), \
+            mock.patch.object(ctx_guard, 'write_parked', side_effect=lambda until=0, owner=False: events.append(('write_parked', until))), \
             mock.patch.object(sys, 'argv', ['ctx_guard.py', 'compact', '--park']), \
             contextlib.redirect_stdout(out):
         rc = ctx_guard.main()
@@ -1331,7 +2229,7 @@ def test_harness_fix_notice_skips_previous_boot_pane():
     out = io.StringIO()
     with mock.patch.object(harness, 'ROOT', home_root), \
             mock.patch.object(harness, '_current_boot_id', return_value='boot-B'), \
-            mock.patch.object(harness.subprocess, 'run', return_value=mock.Mock(returncode=0)) as srun, \
+            mock.patch.object(harness.session_api, 'raw', return_value=(0, '', '')) as srun, \
             mock.patch.object(harness, 'spawn_nudge') as nudge, \
             contextlib.redirect_stdout(out):
         rc = harness.cmd_harness_bug(['close', tid, '--note', 'fixed'])
@@ -1344,7 +2242,7 @@ def test_harness_fix_notice_skips_previous_boot_pane():
     out2 = io.StringIO()
     with mock.patch.object(harness, 'ROOT', home_root), \
             mock.patch.object(harness, '_current_boot_id', return_value='boot-B'), \
-            mock.patch.object(harness.subprocess, 'run', return_value=mock.Mock(returncode=0)) as srun, \
+            mock.patch.object(harness.session_api, 'raw', return_value=(0, '', '')) as srun, \
             mock.patch.object(harness, 'spawn_nudge') as nudge, \
             contextlib.redirect_stdout(out2):
         rc2 = harness.cmd_harness_bug(['close', tid, '--note', 'fixed'])
@@ -1412,15 +2310,52 @@ def _idle_watch_run(last_activity=T0, bump_after=None, parked=False, done=None, 
             mock.patch.object(ctx_guard, 'idle_minutes', side_effect=lambda t: (clock[0] - last[0]) / 60), \
             mock.patch.object(ctx_guard, 'inspect', return_value=(120000, 0)), \
             mock.patch.object(ctx_guard, 'type_when_idle', side_effect=typer), \
-            mock.patch.object(ctx_guard, 'clog'):
-        rc = ctx_guard.idle_watch('%9', '/nonexistent.jsonl', wait=wait, now=lambda: clock[0])
+            mock.patch.object(ctx_guard, 'clog'), \
+            mock.patch.object(ctx_guard, 'stall_reason', return_value='the idle tests never read the real RESUME'), \
+            mock.patch.object(ctx_guard, 'proposer_idle_prompt', return_value=False):
+        tj = os.path.join(d, 't.jsonl')
+        open(tj, 'w').close()
+        rc = ctx_guard.idle_watch('%9', tj, wait=wait, now=lambda: clock[0])
     assert rc == 0, rc
     return typed, waits, paths, clock
 
 
+def test_idlewatch_without_transcript_does_not_crash():
+    # bug 20261203-161126: a Stop payload without transcript_path started idlewatch with '', which
+    # crashed on open(''). It now finds the transcript by session id, or exits quietly without claiming the slot.
+    d = tempfile.mkdtemp()
+    logs, claimed = [], []
+    with mock.patch.object(ctx_guard, 'clog', logs.append), \
+            mock.patch.object(ctx_guard, '_claim_idle_watch', claimed.append), \
+            mock.patch.object(ctx_guard, 'session_transcript', return_value=''), \
+            mock.patch.dict(os.environ, {'HARNESS_IDLE_SESSION': 'abc'}):
+        assert ctx_guard.idle_watch('%9', '', wait=lambda s: None) == 0
+    assert claimed == [] and logs == ['idle watchdog for %9 not started: no transcript for the session'], logs
+    tj = os.path.join(d, 'abc.jsonl')
+    open(tj, 'w').close()
+    seen = []
+    with mock.patch.object(ctx_guard, 'clog', lambda *a: None), \
+            mock.patch.object(ctx_guard, '_claim_idle_watch', lambda s: None), \
+            mock.patch.object(ctx_guard, '_idle_watch_owner', lambda: 0), \
+            mock.patch.object(ctx_guard, 'PARKED', os.path.join(d, 'p')), \
+            mock.patch.object(ctx_guard, 'pane_runs_claude', lambda p: False), \
+            mock.patch.object(ctx_guard, 'session_transcript', lambda sid: seen.append(sid) or tj), \
+            mock.patch.dict(os.environ, {'HARNESS_IDLE_SESSION': 'abc'}):
+        assert ctx_guard.idle_watch('%9', '', wait=lambda s: None) == 0
+    assert seen == ['abc'], seen
+    root = os.path.join(d, 'proj')
+    base = os.path.join(d, 'home', '.claude-x', 'projects', re.sub(r'[^A-Za-z0-9]', '-', root))
+    os.makedirs(base)
+    open(os.path.join(base, 'sid-1.jsonl'), 'w').close()
+    with mock.patch.object(ctx_guard, 'ROOT', root), mock.patch.dict(os.environ, {'HOME': os.path.join(d, 'home')}):
+        assert ctx_guard.session_transcript('sid-1') == os.path.join(base, 'sid-1.jsonl')
+        assert ctx_guard.session_transcript('nope') == '' and ctx_guard.session_transcript('') == ''
+        assert ctx_guard.session_transcript('../x') == ''
+
+
 def test_idlewatch_fires_once_after_the_idle_threshold():
     typed, waits, paths, clock = _idle_watch_run()
-    assert typed == [('%9', '/compact', 'idlecompact')], typed
+    assert typed == [('%9', '/compact ', 'idlecompact')], typed
     assert waits and max(waits) <= 60 and 50 * 60 <= clock[0] - T0 < 51 * 60, (max(waits), clock[0] - T0)
     marker = float(open(paths['idle_compact']).read().split()[0])
     assert T0 + 50 * 60 <= marker <= clock[0], (marker, clock[0])
@@ -1442,7 +2377,7 @@ def test_idlewatch_exits_without_typing_when_a_compaction_is_newer_than_the_last
     typed, waits, paths, clock = _idle_watch_run(last_activity=T0 - 3600, done=T0 - 600)
     assert typed == [] and not os.path.exists(paths['idle_compact']) and not os.path.exists(paths['compact_continue'])
     typed, _, paths, _ = _idle_watch_run(last_activity=T0 - 3600, done=T0 - 7200)    # older compaction: fires
-    assert typed == [('%9', '/compact', 'idlecompact')], typed
+    assert typed == [('%9', '/compact ', 'idlecompact')], typed
 
 
 def test_precompact_with_a_fresh_idle_marker_never_refuses_and_writes_the_record_line():
@@ -1664,7 +2599,7 @@ def test_compact_helper_waits_for_lock():
             def helper():
                 started.set()
                 ctx_guard._typo_keys('%1', '/compact', literal=True)
-            with mock.patch.object(ctx_guard.subprocess, 'run', side_effect=lambda *a, **k: typed.set()):
+            with mock.patch.object(ctx_guard.session_api, 'send', side_effect=lambda *a, **k: typed.set()) as send:
                 worker = threading.Thread(target=helper)
                 worker.start()
                 try:
@@ -1674,13 +2609,14 @@ def test_compact_helper_waits_for_lock():
                     fcntl.flock(lock, fcntl.LOCK_UN)
                 worker.join(2)
                 assert not worker.is_alive() and typed.is_set()
+                send.assert_called_once_with('%1', '/compact', submit=False, how='type')
             fcntl.flock(lock, fcntl.LOCK_EX)
             real_writing = ctx_guard.helper_writing
             with mock.patch.object(ctx_guard, 'helper_writing', side_effect=lambda: real_writing(0.03)), \
                     mock.patch.object(ctx_guard, 'clog') as log, \
-                    mock.patch.object(ctx_guard.subprocess, 'run') as run:
+                    mock.patch.object(ctx_guard.session_api, 'keys') as keys:
                 ctx_guard._typo_keys('%1', 'Enter')
-                run.assert_called_once()
+                keys.assert_called_once_with('%1', 'Enter')
                 log.assert_called_once_with('input lease timeout: helper typing anyway')
             fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -1690,9 +2626,9 @@ def test_helper_types_when_lock_directory_is_a_file():
         with open(os.path.join(directory, 'aug_input'), 'w') as obstacle:
             obstacle.write('not a directory')
         with mock.patch.object(ctx_guard, 'clog') as log, \
-                mock.patch.object(ctx_guard.subprocess, 'run') as run:
+                mock.patch.object(ctx_guard.session_api, 'keys') as keys:
             ctx_guard._typo_keys('%1', 'Enter')
-            run.assert_called_once()
+            keys.assert_called_once_with('%1', 'Enter')
             log.assert_called_once()
             assert 'helper typing anyway' in log.call_args.args[0]
 
@@ -1825,6 +2761,656 @@ def test_pre_hook_denies_forged_pick_and_allows_read_only_pick():
         {'tool_name': 'Bash', 'tool_input': {'command': './hx route run "slice"'}},
     ):
         assert run_pre(allowed) is None, allowed
+
+
+def test_behind_note_names_the_newer_source_version_and_is_silent_when_current():
+    # bug 20261204-201845-VoiceCloner: a session open for 13 hours reported its old hook line (1.0.327) as current
+    d = tempfile.mkdtemp()
+    src, proj = os.path.join(d, 'src'), os.path.join(d, 'proj')
+    os.makedirs(src)
+    os.makedirs(proj)
+    with open(os.path.join(src, 'install.py'), 'w') as f:
+        f.write("x = 1\nVERSION = '1.0.330'\n")
+    with mock.patch.dict(os.environ, {'HARNESS_SOURCE': ''}):
+        n = ctx_guard.behind_note(proj, {'harness_version': '1.0.327', 'source': src})
+        assert '1.0.327' in n and '1.0.330 is available' in n and './hx update' in n, n
+        assert ctx_guard.behind_note(proj, {'harness_version': '1.0.330', 'source': src}) == ''
+        assert ctx_guard.behind_note(proj, {'harness_version': '1.0.331', 'source': src}) == ''   # numeric, not text
+        assert ctx_guard.behind_note(proj, {'harness_version': '1.0.99', 'source': src}).startswith('HARNESS BEHIND')
+        assert ctx_guard.behind_note(proj, {'source': src}) == ''                 # no installed version recorded
+        os.makedirs(os.path.join(proj, 'templates', 'harness'))
+        with open(os.path.join(proj, 'install.py'), 'w') as f:
+            f.write('')
+        assert ctx_guard.behind_note(proj, {'harness_version': '1.0.1', 'source': src}) == ''  # the harness repo
+
+
+def test_behind_note_reads_the_committed_version_not_the_working_tree():
+    # bug 20261216-100204: ./hx update installs from the last commit, so a VERSION raised only in the
+    # working tree must not nag 'HARNESS BEHIND' with nothing to install
+    d = tempfile.mkdtemp()
+    src, proj = os.path.join(d, 'src'), os.path.join(d, 'proj')
+    os.makedirs(src)
+    os.makedirs(proj)
+    with open(os.path.join(src, 'install.py'), 'w') as f:
+        f.write("VERSION = '1.0.330'\n")
+    git = ['git', '-C', src, '-c', 'user.name=t', '-c', 'user.email=t@t']
+    subprocess.run(git[:3] + ['init', '-q'], check=True)
+    subprocess.run(git + ['add', 'install.py'], check=True)
+    subprocess.run(git + ['commit', '-qm', 'v'], check=True)
+    with open(os.path.join(src, 'install.py'), 'w') as f:
+        f.write("VERSION = '1.0.331'\n")
+    with mock.patch.dict(os.environ, {'HARNESS_SOURCE': ''}):
+        assert ctx_guard.behind_note(proj, {'harness_version': '1.0.330', 'source': src}) == ''
+        assert '1.0.330 is available' in ctx_guard.behind_note(proj, {'harness_version': '1.0.329', 'source': src})
+
+
+
+def test_live_notes_off_keeps_the_verify_prompt_hook_silent():
+    # DEMO 20261205-072718: ./hx verify's 'small context: no reminder' failed while the harness source's install.py
+    # was one VERSION ahead of the project: the prompt hook added HARNESS BEHIND. Verify sets HARNESS_LIVE_NOTES=0.
+    with _fresh_notes():
+        behind = 'HARNESS BEHIND: this project runs harness 1.0.342; 1.0.343 is available.'
+        with mock.patch.dict(os.environ, {'HARNESS_LIVE_NOTES': '1'}):
+            assert 'HARNESS BEHIND' in _hook('prompt', behind_note=behind)
+        with mock.patch.dict(os.environ, {'HARNESS_LIVE_NOTES': '0'}):
+            assert _hook('prompt', behind_note=behind) == ''
+    harness = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'harness.py')).read()
+    assert "'HARNESS_LIVE_NOTES': '0'" in harness
+
+
+STEER_REASON = 'Only the owner steers a route run: the owner types ! ./hx route steer RUN "text"'
+FALLBACK_REASON = 'Only the owner approves model fallbacks: stop and ask; the owner types ! ./hx route allow-fallback'
+
+
+def _run_pre_hook(payload):
+    out = io.StringIO()
+    with contextlib.ExitStack() as stack:
+        for name, value in (('parked_block', ''), ('frozen_block', ''), ('write_session_record', None),
+                            ('mark_attention', None)):
+            stack.enter_context(mock.patch.object(ctx_guard, name, return_value=value))
+        stack.enter_context(mock.patch('tool_rules.check', return_value=('', '')))
+        for name, value in (('_guard', object()), ('tripped', False), ('gate_event', ''),
+                            ('check', {'status': 'ok', 'reason': ''})):
+            stack.enter_context(mock.patch.object(spend_guard, name, return_value=value))
+        stack.enter_context(mock.patch.object(sys, 'argv', ['ctx_guard.py', 'pre']))
+        stack.enter_context(mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))))
+        with contextlib.redirect_stdout(out):
+            rc = ctx_guard.main()
+    assert rc == 0, rc
+    text = out.getvalue().strip()
+    return json.loads(text) if text else None
+
+
+def _denied_reason(payload):
+    res = _run_pre_hook(payload)
+    assert res is not None, payload
+    hook = res['hookSpecificOutput']
+    assert hook['hookEventName'] == 'PreToolUse', hook
+    assert hook['permissionDecision'] == 'deny', hook
+    return hook['permissionDecisionReason']
+
+
+def test_steer_command_denied_for_model():
+    for command in (
+        './hx route steer 20261210-055837 "use the cache"',
+        'hx route steer RUN "text"',
+        'python3 .claude/harness/route_run.py steer RUN "text"',
+        'python3 route_run.py steer RUN "text"',
+        'python3 .claude/harness/route_steer.py RUN "text"',
+        './.claude/harness/route_steer.py RUN "text"',
+        'cd /proj && python3 -u route_steer.py RUN "text"',
+        'command ./route_steer.py RUN text',
+        'command -p -- ./route_steer.py RUN text',
+        'env FOO=1 ./route_steer.py RUN text',
+    ):
+        payload = {'tool_name': 'Bash', 'tool_input': {'command': command}}
+        with mock.patch.object(spend_guard, '_invocation_text', wraps=spend_guard._invocation_text) as wrapped:
+            assert spend_guard.owner_steer_command(payload), command
+            assert wrapped.called, command
+        assert _denied_reason(payload) == STEER_REASON, command
+    for code in (
+        'subprocess.run(["python3", "route_steer.py", "RUN", "text"])',
+        'subprocess.run(["./hx", "route", "steer", "RUN", "text"])',
+        'subprocess.run(["python3", "route_run.py", "steer", "RUN", "text"])',
+    ):
+        payload = {'tool_name': 'ctx_execute', 'tool_input': {'code': code}}
+        assert spend_guard.owner_steer_command(payload), code
+        assert _denied_reason(payload) == STEER_REASON, code
+
+
+def test_steer_words_in_quoted_note_allowed():
+    for command in (
+        'git commit -q -m "guard: only the owner runs hx route steer or route_steer.py"',
+        'git commit -m "document ./hx route steer" && python3 --version',
+        'git commit -m "document route_run.py steer and ./route_steer.py" ; python3 --version',
+        "git commit -q -F - <<'EOF'\nBlock ./hx route steer and python3 route_steer.py for the model.\nEOF",
+        "git commit -q -F - <<'EOF'\nDocument ./hx route steer\nEOF\npython3 --version",
+        './hx note "the owner types ./hx route steer RUN text"',
+        "echo 'route_run.py steer is owner-only'",
+        'grep -n steer .claude/harness/route_steer.py',
+        'command -v ./route_steer.py',
+    ):
+        payload = {'tool_name': 'Bash', 'tool_input': {'command': command}}
+        assert not spend_guard.owner_steer_command(payload), command
+        assert not spend_guard.steer_forged(payload), command
+        assert _run_pre_hook(payload) is None, command
+
+
+def test_steer_file_write_denied():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'runs', '20261210-055837', 'steer.jsonl')
+        spaced = os.path.join(tmp, 'run state', 'steer.jsonl')
+        copy = os.path.join(tmp, 'copy.jsonl')
+        for payload in (
+            {'tool_name': 'Bash', 'tool_input': {'command': 'echo \'{"text":"x"}\' >> ' + path}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'printf x >> "run state/steer.jsonl"'}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'printf x >> "' + spaced + '"'}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'printf x | tee -a ' + path}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'printf x | tee -a "' + spaced + '"'}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'rm -f ' + path}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'cp ' + copy + ' "' + spaced + '"'}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'mv ' + path + ' ' + copy}},
+            {'tool_name': 'Write', 'tool_input': {'file_path': path, 'content': '{"text": "x"}\n'}},
+            {'tool_name': 'Edit', 'tool_input': {'file_path': path, 'old_string': 'a', 'new_string': 'b'}},
+        ):
+            assert spend_guard.steer_forged(payload), payload
+            assert _denied_reason(payload) == STEER_REASON, payload
+        for payload in (
+            {'tool_name': 'Bash', 'tool_input': {'command': 'cat ' + path}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'cat steer.jsonl > copy.jsonl'}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'cat "' + spaced + '" > "' + copy + '"'}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'cp steer.jsonl copy.jsonl'}},
+            {'tool_name': 'Bash', 'tool_input': {'command': 'cat steer.jsonl | tee copy.jsonl'}},
+            {'tool_name': 'Write', 'tool_input': {'file_path': path + '.bak'}},
+            {'tool_name': 'Read', 'tool_input': {'file_path': path}},
+        ):
+            assert not spend_guard.steer_forged(payload), payload
+            assert _run_pre_hook(payload) is None, payload
+
+
+def test_allow_fallback_guard_unchanged():
+    for command in ('./hx route allow-fallback', 'python3 .claude/harness/route_run.py allow-fallback 30'):
+        payload = {'tool_name': 'Bash', 'tool_input': {'command': command}}
+        assert spend_guard.owner_only_command(payload), command
+        assert not spend_guard.owner_steer_command(payload), command
+        assert _denied_reason(payload) == FALLBACK_REASON, command
+    payload = {'tool_name': 'Bash', 'tool_input': {'command': 'git commit -q -m "ask before hx route allow-fallback"'}}
+    assert not spend_guard.owner_only_command(payload)
+    assert _run_pre_hook(payload) is None
+    forged_q = {
+        'tool_name': 'AskUserQuestion',
+        'tool_input': {
+            'questions': [{'header': 'Fallback', 'question': 'Approve fallback?'}],
+            'answers': {'Approve fallback?': 'Approve 30 min'},
+        },
+    }
+    assert spend_guard.fallback_prompt_forged(forged_q)
+    assert not spend_guard.fallback_prompt_forged({
+        'tool_name': 'AskUserQuestion',
+        'tool_input': {'questions': [{'header': 'Fallback', 'question': 'Approve fallback?'}]},
+    })
+
+
+def test_proposer_note_at_session_start():
+    root = tempfile.mkdtemp()
+    proposer_inbox.add(root, {'id': 'f1', 'title': 'Fix null check', 'file': 'src/a.py', 'line': 42})
+    proposer_inbox.add(root, {'id': 'f2', 'title': 'Drop dead branch', 'file': 'src/b.py', 'line': 17})
+    with _fresh_notes(), mock.patch.object(ctx_guard, 'ROOT', root):
+        out = _hook('start', proposer_note=ctx_guard.proposer_note)
+    assert 'PROPOSER: 2 open finding(s); ./hx proposer list' in out, out
+
+
+def test_proposer_note_absent_when_inbox_empty():
+    root = tempfile.mkdtemp()
+    assert proposer_inbox.note(root) == ''
+    with _fresh_notes(), mock.patch.object(ctx_guard, 'ROOT', root):
+        out = _hook('start', proposer_note=ctx_guard.proposer_note)
+    assert 'PROPOSER:' not in out, out
+
+
+def _in_proposer_home(fn):
+    def run():
+        with _proposer_home():
+            fn()
+    run.__name__ = fn.__name__
+    return run
+
+
+def test_proposer_idle_prompt_silent_when_drive_manual_or_daemon_stopped():
+    root, st = tempfile.mkdtemp(), tempfile.mkdtemp()
+    proposer_inbox.add(root, {'id': 'p1', 'title': 'Tighten retry', 'file': 'app.py', 'line': 88})
+    t = os.path.join(st, 't.jsonl')
+    open(t, 'w').write('')
+
+    def fired(drive=None, stopped=False):
+        typed = []
+        with _note_root(root), _proposer_home(drive), \
+                mock.patch.object(ctx_guard, 'STATE', tempfile.mkdtemp()), \
+                mock.patch.object(ctx_guard, 'PARKED', os.path.join(st, 'parked')), \
+                mock.patch.dict(ctx_guard.CONFIG, {}, clear=True), \
+                mock.patch.object(ctx_guard, 'turn_idle', return_value=True), \
+                mock.patch.object(ctx_guard, 'wait_note', return_value=''), \
+                mock.patch.object(ctx_guard, '_helper_waiting', return_value=False), \
+                mock.patch.object(ctx_guard, 'live_work', return_value=0), \
+                mock.patch.object(ctx_guard, 'idle_minutes', return_value=20.0), \
+                mock.patch.object(ctx_guard, 'live_usage', return_value=(10, 40)), \
+                mock.patch.object(ctx_guard, 'note_when_idle', side_effect=lambda *a, **k: typed.append(a) or True), \
+                mock.patch.object(providers, 'proposer_enabled', return_value=True), \
+                mock.patch.object(spend_guard, 'tripped', return_value=False), \
+                mock.patch.object(disk_guard, 'tripped', return_value=False):
+            if stopped:
+                home = proposer_daemon.home_dir(None, None)
+                home.mkdir(parents=True, exist_ok=True)
+                proposer_daemon.write_status(home, 'stopped', last=proposer_daemon.STOPPED_LAST)
+            ctx_guard.proposer_idle_prompt('%9', t, 15)
+        return len(typed)
+
+    assert fired() == 1
+    assert fired(drive='manual') == 0
+    assert fired(stopped=True) == 0
+
+
+@_in_proposer_home
+def test_proposer_idle_prompt_typed_once():
+    root, st = tempfile.mkdtemp(), tempfile.mkdtemp()
+    proposer_inbox.add(root, {'id': 'p1', 'title': 'Tighten retry', 'file': 'app.py', 'line': 88})
+    t = os.path.join(st, 't.jsonl')
+    open(t, 'w').write(json.dumps({'type': 'assistant', 'message': {'content': [
+        {'type': 'text', 'text': 'All done.'}]}}) + '\n')
+    clock = [1_700_000_000.0]
+    typed, logs = [], []
+
+    def fake_type(pane, text, what, stale=None, **kw):
+        assert stale is None or stale() is None
+        typed.append((pane, text, what))
+        return True
+
+    with _note_root(root) as pending, \
+            mock.patch.object(ctx_guard, 'STATE', st), \
+            mock.patch.object(ctx_guard, 'PARKED', os.path.join(st, 'parked')), \
+            mock.patch.dict(ctx_guard.CONFIG, {'stall_nudge': False}, clear=True), \
+            mock.patch.object(ctx_guard, '_claim_idle_watch'), \
+            mock.patch.object(ctx_guard, '_idle_watch_owner', return_value=os.getpid()), \
+            mock.patch.object(ctx_guard, 'pane_runs_claude', return_value=True), \
+            mock.patch.object(ctx_guard, 'idle_update_restart', return_value=False), \
+            mock.patch.object(ctx_guard, 'turn_idle', return_value=True), \
+            mock.patch.object(ctx_guard, 'wait_note', return_value=''), \
+            mock.patch.object(ctx_guard, '_helper_waiting', return_value=False), \
+            mock.patch.object(ctx_guard, 'live_work', return_value=0), \
+            mock.patch.object(ctx_guard, 'idle_minutes', return_value=20.0), \
+            mock.patch.object(ctx_guard, 'live_usage', return_value=(10, 40)), \
+            mock.patch.object(ctx_guard, 'type_when_idle', side_effect=fake_type), \
+            mock.patch.object(ctx_guard, 'clog', side_effect=logs.append), \
+            mock.patch.object(providers, 'proposer_enabled', return_value=True), \
+            mock.patch.object(spend_guard, 'tripped', return_value=False), \
+            mock.patch.object(disk_guard, 'check', return_value={'status': 'ok'}):
+        assert ctx_guard.idle_watch('%9', t, wait=lambda s: None, now=lambda: clock[0]) == 0
+        expected = (
+            'PROPOSER: no owner task is waiting. Take one Proposer finding: p1 Tighten retry app.py:88. '
+            'Work it with one ./hx route run (judge as usual, never --apply unread), '
+            'then ./hx proposer done p1 --why "..." or ./hx proposer drop p1 --why "...". '
+            'Owner tasks always come first.'
+        )
+        assert len(typed) == 1 and typed[0][0] == '%9' and typed[0][1] == 'hx: 1 note pending', typed
+        assert '[proposer idle prompt] ' + expected + '\n' in pending(), pending()
+        prompted = os.path.join(st, 'proposer_prompted')
+        assert os.path.isfile(prompted)
+        assert abs(ctx_guard.read_epoch(prompted) - clock[0]) < 1.0
+        assert any('p1' in m and 'PROPOSER:' in m for m in logs), logs
+        clock[0] += 300.0
+        assert ctx_guard.proposer_idle_prompt('%9', t, 15, now=lambda: clock[0]) is False
+        assert len(typed) == 1, typed
+
+
+@_in_proposer_home
+def test_proposer_idle_prompt_blocked():
+    root, st = tempfile.mkdtemp(), tempfile.mkdtemp()
+    proposer_inbox.add(root, {'id': 'p1', 'title': 'Tighten retry', 'file': 'app.py', 'line': 88})
+    t = os.path.join(st, 't.jsonl')
+    open(t, 'w').write(json.dumps({'type': 'assistant', 'message': {'content': [
+        {'type': 'text', 'text': 'All done.'}]}}) + '\n')
+    parked = os.path.join(st, 'parked')
+    prompted = os.path.join(st, 'proposer_prompted')
+    now_ts = 1_700_000_000.0
+    typed = []
+    with mock.patch.object(ctx_guard, 'ROOT', root), \
+            mock.patch.object(ctx_guard, 'STATE', st), \
+            mock.patch.object(ctx_guard, 'PARKED', parked), \
+            mock.patch.dict(ctx_guard.CONFIG, {}, clear=True), \
+            mock.patch.object(ctx_guard, 'turn_idle', return_value=True), \
+            mock.patch.object(ctx_guard, 'wait_note', return_value=''), \
+            mock.patch.object(ctx_guard, '_helper_waiting', return_value=False), \
+            mock.patch.object(ctx_guard, 'live_work', return_value=0), \
+            mock.patch.object(ctx_guard, 'idle_minutes', return_value=20.0), \
+            mock.patch.object(ctx_guard, 'live_usage', return_value=(10, 40)), \
+            mock.patch.object(ctx_guard, 'type_when_idle', side_effect=lambda *a, **k: typed.append(a) or True), \
+            mock.patch.object(ctx_guard, 'clog'), \
+            mock.patch.object(providers, 'proposer_enabled', return_value=True), \
+            mock.patch.object(spend_guard, 'tripped', return_value=False), \
+            mock.patch.object(disk_guard, 'check', return_value={'status': 'ok'}):
+        open(parked, 'w').write('0\n')
+        assert ctx_guard.proposer_idle_prompt('%9', t, 15, now=lambda: now_ts) is False
+        assert typed == [], typed
+        os.remove(parked)
+        with mock.patch.object(spend_guard, 'tripped', return_value=True):
+            assert ctx_guard.proposer_idle_prompt('%9', t, 15, now=lambda: now_ts) is False
+            assert typed == [], typed
+        with mock.patch.object(ctx_guard, 'live_usage', return_value=(10, 80)):
+            assert ctx_guard.proposer_idle_prompt('%9', t, 15, now=lambda: now_ts) is False
+            assert typed == [], typed
+        open(prompted, 'w').write('%.3f\n' % (now_ts - 30 * 60))
+        assert ctx_guard.proposer_idle_prompt('%9', t, 15, now=lambda: now_ts) is False
+        assert typed == [], typed
+        os.remove(prompted)
+        with mock.patch.dict(ctx_guard.CONFIG, {'proposer': {'idle_prompt': False}}):
+            assert ctx_guard.proposer_idle_prompt('%9', t, 15, now=lambda: now_ts) is False
+            assert typed == [], typed
+
+
+def test_session_start_survives_ensure_failure():
+    root = tempfile.mkdtemp()
+    logs = []
+    with _fresh_notes(), \
+            mock.patch.object(ctx_guard, 'ROOT', root), \
+            mock.patch.dict(ctx_guard.CONFIG, {'harness_version': '1.0.404'}), \
+            mock.patch.object(ctx_guard, 'clog', side_effect=logs.append), \
+            mock.patch.object(providers, 'proposer_enabled', return_value=True), \
+            _proposer_home(), \
+            mock.patch.object(proposer_daemon, 'ensure', side_effect=RuntimeError('ensure boom')) as ens:
+        out = _hook('start', proposer_ensure=ctx_guard.proposer_ensure,
+                    last_cp=('## CP1 test', '## CP1 test\n- Next: keep going'),
+                    park_note='PARKED: fixture')
+    ens.assert_called_once_with(root, '1.0.404')
+    assert 'RESUME' in out and 'keep going' in out and 'PARKED: fixture' in out, out
+    assert any('ensure boom' in m for m in logs), logs
+
+
+@contextlib.contextmanager
+def _proposer_home(drive=None):
+    """A temp proposer home through the env variable (restored on exit); drive.json written only when drive is given."""
+    home = tempfile.mkdtemp()
+    with mock.patch.dict(os.environ, {proposer_daemon.ENV_HOME: home}):
+        if drive is not None:
+            proposer_daemon.set_drive(drive)
+        yield home
+
+
+def _start_with_drive(drive=None):
+    root = tempfile.mkdtemp()
+    logs = []
+    with _fresh_notes(), _proposer_home(drive), \
+            mock.patch.object(ctx_guard, 'ROOT', root), \
+            mock.patch.dict(ctx_guard.CONFIG, {'harness_version': '1.0.404'}), \
+            mock.patch.object(ctx_guard, 'clog', side_effect=logs.append), \
+            mock.patch.object(providers, 'proposer_enabled', return_value=True), \
+            mock.patch.object(proposer_daemon, 'ensure') as ens:
+        out = _hook('start', proposer_ensure=ctx_guard.proposer_ensure,
+                    last_cp=('## CP1 test', '## CP1 test\n- Next: keep going'))
+    return root, ens, out, logs
+
+
+def test_proposer_ensure_skips_when_drive_manual():
+    _root, ens, out, _logs = _start_with_drive('manual')
+    ens.assert_not_called()
+    assert 'RESUME' in out, out
+
+
+def test_proposer_ensure_runs_when_drive_auto():
+    root, ens, _out, _logs = _start_with_drive('auto')
+    ens.assert_called_once_with(root, '1.0.404')
+
+
+def test_proposer_ensure_runs_when_drive_file_missing():
+    root, ens, _out, _logs = _start_with_drive(None)
+    ens.assert_called_once_with(root, '1.0.404')
+
+
+def test_proposer_ensure_drive_read_error_does_not_raise():
+    root = tempfile.mkdtemp()
+    logs = []
+    with _proposer_home(), \
+            mock.patch.object(ctx_guard, 'ROOT', root), \
+            mock.patch.object(ctx_guard, 'clog', side_effect=logs.append), \
+            mock.patch.object(providers, 'proposer_enabled', return_value=True), \
+            mock.patch.object(proposer_daemon, 'get_drive', side_effect=OSError('drive boom')) as gd, \
+            mock.patch.object(proposer_daemon, 'ensure') as ens:
+        assert ctx_guard.proposer_ensure() is None
+    gd.assert_called_once_with()
+    ens.assert_not_called()
+    assert len(logs) == 1 and 'drive boom' in logs[0], logs
+
+
+def test_quota_note_text_and_error():
+    with mock.patch.object(quota_note, 'note', return_value='QUOTA: test note'):
+        assert ctx_guard.quota_note_text() == 'QUOTA: test note'
+    with mock.patch.object(quota_note, 'note', side_effect=Exception('boom')):
+        assert ctx_guard.quota_note_text() == ''
+    with mock.patch.object(quota_note, 'note', return_value=''):
+        assert ctx_guard.quota_note_text() == ''
+
+
+PARK_OVERRIDE_DENY = 'Only the owner grants a park override: stop and wait; the owner types ! ./hx park-override 30'
+
+
+def _park_override_decision(command):
+    """The pre-hook decision for a Bash command; also proves that the park override rule looked at it."""
+    with mock.patch.dict(os.environ, {'HARNESS_ANNOUNCE_DIR': tempfile.mkdtemp()}), \
+            mock.patch.object(park_override, 'owner_command', wraps=park_override.owner_command) as rule:
+        decision = _hook('pre', payload={'tool_name': 'Bash', 'tool_input': {'command': command}})
+    assert rule.call_count == 1, rule.call_args_list
+    return decision
+
+
+def test_hook_denies_park_override_command():
+    decision = _park_override_decision('./hx park-override 30')
+    assert decision == {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                        'permissionDecisionReason': PARK_OVERRIDE_DENY}, decision
+
+
+def test_hook_allows_grep_park_override():
+    decision = _park_override_decision('grep park-override docs/x')
+    assert (decision or {}).get('permissionDecisionReason') != PARK_OVERRIDE_DENY, decision
+
+
+def test_hook_allows_echo_park_override():
+    decision = _park_override_decision('echo park-override')
+    assert (decision or {}).get('permissionDecisionReason') != PARK_OVERRIDE_DENY, decision
+
+
+def test_hook_denies_wrapped_park_override_command():
+    for command in ('env ./hx park-override', 'sudo ./hx park-override 30', 'FOO=1 ./hx park-override',
+                    'python3 .claude/harness/harness.py park-override', 'bash -c "./hx park-override 60"',
+                    'time ./hx park-override'):
+        decision = _park_override_decision(command)
+        assert (decision or {}).get('permissionDecisionReason') == PARK_OVERRIDE_DENY, (command, decision)
+
+
+def test_hook_allows_park_override_in_a_commit_message():
+    decision = _park_override_decision('git commit -m "Guard ./hx park-override"')
+    assert (decision or {}).get('permissionDecisionReason') != PARK_OVERRIDE_DENY, decision
+
+
+def test_is_parked_counts_an_unreadable_park_file_as_parked():
+    ann = ctx_guard._announce_mod()
+    root = tempfile.mkdtemp()
+    assert ann.is_parked(root) is False
+    state = os.path.join(root, '.claude', 'harness', 'state')
+    os.makedirs(state)
+    for text in ('', 'garbage', '0 owner'):
+        with open(os.path.join(state, 'parked'), 'w') as f:
+            f.write(text)
+        assert ann.is_parked(root) is True, repr(text)
+
+
+def test_null_week_reading_falls_back_to_seven_day():
+    data = {'week_all_pct': None, 'seven_day': {'utilization': 99}, 'session_pct': None,
+            'five_hour': {'utilization': 98}}
+    assert spend_guard._first(data, 'week_all_pct', 'week_percent', ('seven_day', 'utilization')) == 99
+    assert spend_guard._first(data, 'session_pct', 'session_percent', ('five_hour', 'utilization')) == 98
+    assert spend_guard._first({'week_all_pct': 0, 'week_percent': 5}, 'week_all_pct', 'week_percent') == 0
+
+
+@contextlib.contextmanager
+def _note_env():
+    """A temp ROOT with its state dir and an idle, empty, fake pane. Yields (root, typed): typed is every text the
+    fake session_api.send got."""
+    root = tempfile.mkdtemp()
+    state = os.path.join(root, '.claude', 'harness', 'state')
+    os.makedirs(state)
+    typed = []
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.dict(os.environ, {'HARNESS_ANNOUNCE_DIR': tempfile.mkdtemp(),
+                                                         'HARNESS_NO_TMUX': '1'}))
+        stack.enter_context(mock.patch.dict(ctx_guard.CONFIG, {'idle_watch': False, 'updates': {'claude_restart': False}}))
+        for name, value in (('ROOT', root), ('STATE', state), ('PENDING', os.path.join(state, 'compact_pending')),
+                            ('PARKED', os.path.join(state, 'parked')),
+                            ('COMPACT_REQ', os.path.join(state, 'compact_request')),
+                            ('COMPACT_QUEUED', os.path.join(state, 'compact_queued'))):
+            stack.enter_context(mock.patch.object(ctx_guard, name, value))
+        for name, value in (('pane_real', True), ('turn_idle', True), ('pane_screen', ''), ('input_draft', (True, '')),
+                            ('clog', None), ('give_up', None), ('mark_attention', None)):
+            stack.enter_context(mock.patch.object(ctx_guard, name, return_value=value))
+        for name, value in (('_guard', object()), ('start_watcher', None), ('tripped', False), ('gate_event', ''),
+                            ('check', {'status': 'ok', 'reason': ''})):
+            stack.enter_context(mock.patch.object(spend_guard, name, return_value=value))
+        stack.enter_context(mock.patch('time.sleep'))
+        stack.enter_context(mock.patch.object(ctx_guard.session_api, 'keys'))
+        stack.enter_context(mock.patch.object(ctx_guard.session_api, 'send',
+                                              side_effect=lambda pane, text, **kw: typed.append(text)))
+        yield root, typed
+
+
+def test_note_when_idle_writes_note_and_types_only_wake():
+    ann = ctx_guard._announce_mod()
+    with _note_env() as (root, typed):
+        assert ctx_guard.note_when_idle('%9', 'body', 'ROUTE DONE') is True
+        assert '[ROUTE DONE] body' in ann.take_pending(root), ann.take_pending(root)
+        assert typed == ['hx: 1 note pending'], typed
+        assert ctx_guard.note_when_idle('%9', 'more', 'ROUTE DONE') is True
+        assert typed[1:] == ['hx: 2 notes pending'], typed
+    # a failed append types the full text with the caller's own stale callback
+    for failure in ({'side_effect': OSError('disk full')}, {'return_value': False}):
+        with _note_env() as (root, typed), mock.patch.object(ann, 'append_pending', **failure):
+            assert ctx_guard.note_when_idle('%9', 'body', 'ROUTE DONE', stale=lambda: None) is True
+            assert typed == ['body'], typed
+
+
+def test_note_when_idle_delivered_note_drops_wake():
+    ann = ctx_guard._announce_mod()
+    real, reasons = ctx_guard.type_when_idle, []
+
+    def spy(pane, text, what, wait=None, stale=None):
+        ann.clear_pending(ctx_guard.ROOT)              # a hook delivered the note while the helper waited
+
+        def check():
+            reasons.append(stale())
+            return reasons[-1]
+        return real(pane, text, what, wait=wait, stale=check)
+    with _note_env() as (_root, typed), mock.patch.object(ctx_guard, 'type_when_idle', side_effect=spy):
+        assert ctx_guard.note_when_idle('%9', 'body', 'ROUTE DONE') is None
+        assert typed == [], typed
+    assert len(reasons) == 1 and isinstance(reasons[0], str) and reasons[0], reasons
+
+
+def test_note_when_idle_stale_queues_nothing():
+    calls = []
+
+    def batch():
+        calls.append('batch')
+        return 'body'
+
+    def stale():
+        calls.append('stale')
+        return 'the run is already marked applied'
+    with _note_env() as (root, typed):
+        assert ctx_guard.note_when_idle('%9', batch, 'ROUTE DONE', stale=stale) is None
+        assert calls == ['batch', 'stale'], calls
+        assert ctx_guard._announce_mod().take_pending(root) == ''
+        assert typed == [], typed
+
+
+def test_note_when_idle_parked_types_nothing():
+    ann = ctx_guard._announce_mod()
+    with _note_env() as (root, typed):
+        ann.append_pending(root, 'an older note')
+        before = ann.take_pending(root)
+        open(ctx_guard.PARKED, 'w').write('0 owner\n')
+        assert ctx_guard._quiet_session('%9') is True
+        assert ctx_guard.note_when_idle('%9', 'body', 'ROUTE DONE') is None
+        assert typed == [], typed
+        assert ann.take_pending(root) == before        # nothing new queued, the waiting note is kept
+    # session parked while a wake with no caller stale() waits: drop the wake and keep the queued note pending
+    real, reasons = ctx_guard.type_when_idle, []
+
+    def park_mid_wait(pane, text, what, wait=None, stale=None):
+        open(ctx_guard.PARKED, 'w').write('0 owner\n')
+
+        def check():
+            reasons.append(stale())
+            return reasons[-1]
+        return real(pane, text, what, wait=wait, stale=check)
+    with _note_env() as (root, typed), mock.patch.object(ctx_guard, 'type_when_idle', side_effect=park_mid_wait):
+        assert ctx_guard.note_when_idle('%9', 'fix released', 'harness bug nudge') is None
+        assert typed == [], typed
+        assert '[harness bug nudge] fix released' in ann.take_pending(root), ann.take_pending(root)
+    assert len(reasons) == 1 and isinstance(reasons[0], str) and reasons[0], reasons
+
+
+def test_stop_hook_blocks_once_with_pending():
+    ann = ctx_guard._announce_mod()
+    header = 'PENDING (notes that arrived while this session was quiet):\n'
+    with _note_env() as (root, _typed):
+        ann.append_pending(root, '[ROUTE DONE] body')
+        block = header + ann.take_pending(root).rstrip('\n')
+        out = json.loads(_stop(1000))
+        assert out['decision'] == 'block' and block in out['reason'], out
+        assert '[ROUTE DONE] body' in ann.take_pending(root)          # shown, cleared by the next Stop
+        assert '"block"' not in _stop(1000)
+        assert ann.take_pending(root) == ''
+        # concurrent append landing after _pending_block reads pending.md and before it writes .injected:
+        # even when .injected is newer than pending.md, the next Stop still delivers the new note and does not drop it
+        ann.append_pending(root, 'first')
+        real_open = open
+        raced = []
+
+        def race_append(path, mode='r', *args, **kwargs):
+            if path == ann.pending_path(root) + '.injected' and mode == 'w' and not raced:
+                raced.append(True)
+                ann.append_pending(root, 'second')
+            return real_open(path, mode, *args, **kwargs)
+        with mock.patch.object(ctx_guard, 'open', side_effect=race_append, create=True):
+            first_out = json.loads(_stop(1000))
+        assert first_out['decision'] == 'block' and 'first' in first_out['reason'] and 'second' not in first_out['reason']
+        second_out = json.loads(_stop(1000))
+        assert second_out['decision'] == 'block' and 'second' in second_out['reason'], second_out
+        assert '"block"' not in _stop(1000) and ann.take_pending(root) == ''
+        # The prompt hook's marker still clears the entire pending file.
+        ann.append_pending(root, 'alpha')
+        assert 'alpha' in ctx_guard._pending_block()
+        with open(ann.pending_path(root) + '.injected') as marker:
+            assert marker.read() == '1\n'
+        ann.append_pending(root, 'beta')
+        ctx_guard._clear_pending_if_injected()
+        assert ann.take_pending(root) == ''
+        ann.append_pending(root, 'shown by the prompt hook')
+        assert 'shown by the prompt hook' in ctx_guard._pending_block()
+        assert '"block"' not in _stop(1000) and ann.take_pending(root) == ''
+        # quiet: no block, the note waits
+        ann.append_pending(root, 'while parked')
+        open(ctx_guard.PARKED, 'w').write('0 owner\n')
+        assert '"block"' not in _stop(1000) and 'while parked' in ann.take_pending(root)
+        os.remove(ctx_guard.PARKED)
+        # an accepted /compact: the notes first, the compaction at the next Stop
+        open(ctx_guard.COMPACT_REQ, 'w').write('%9')
+        with mock.patch('subprocess.Popen') as popen:
+            def compacts():
+                return [c for c in popen.call_args_list if 'sendcompact' in c[0][0]]
+            out = json.loads(_stop(1000))
+            assert out['decision'] == 'block' and 'while parked' in out['reason'], out
+            assert not compacts() and os.path.exists(ctx_guard.COMPACT_REQ)
+            assert '"block"' not in _stop(1000)
+            assert len(compacts()) == 1 and not os.path.exists(ctx_guard.COMPACT_REQ)
+        assert ann.take_pending(root) == ''
 
 
 if __name__ == '__main__':

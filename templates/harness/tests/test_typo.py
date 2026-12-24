@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import scratch_tmp  # noqa: F401,E402  every temp dir of this run goes under one scratch dir, removed at exit
 
 STATE_DIR = tempfile.mkdtemp()
 os.environ['HARNESS_STATE_DIR'] = STATE_DIR

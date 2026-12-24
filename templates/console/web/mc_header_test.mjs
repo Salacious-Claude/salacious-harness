@@ -21,7 +21,7 @@ await check('mc_header.js imports through a data: URL without a DOM',async()=>{
   assert.doesNotMatch(src,/^\s*import\s/m,'no static import');
 });
 if(!H){console.log('cannot continue without the module');process.exit(1);}
-const {meterRows,tickerText,pillIndex,toneOf,actions,bellText,mount,countdown}=H;
+const {meterRows,tickerText,pillIndex,toneOf,actions,bellText,mount,countdown,quotaSummary,QUOTA_SECTIONS}=H;
 const KEYS=['ctx','claude5h','claudewk','fablewk','codex5h','codexwk','geminipro5h','geminiprowk','geminilite','geminiflash'];
 const LABELS=['Context','Claude 5h','Claude week','Fable week','Codex 5h','Codex week','Gemini Pro 5h','Gemini Pro week','Gemini Lite day','Gemini Flash day'];
 
@@ -32,7 +32,7 @@ await check('eight rows in fixed order with missing data including geminilite an
     assert.deepEqual(rows.map(r=>r.key),KEYS);
     assert.deepEqual(rows.map(r=>r.label),LABELS);
     for(const r of rows){
-      assert.deepEqual(Object.keys(r).sort(),['key','label','pct','sub','tip','tone']);
+      assert.deepEqual(Object.keys(r).sort(),['forecast','key','label','pct','sub','tip','tone']);
       assert.equal(r.pct,null,r.key);
       assert.equal(r.tone,'none',r.key);
       assert.match(r.tip,/no data/,r.key);
@@ -52,6 +52,15 @@ await check('eight rows in fixed order with missing data including geminilite an
   assert.match(rows[9].tip,/2\/20/);
   assert.match(rows[8].tip,/125\/500/);
   assert.match(rows[6].tip,/4h 0m/);
+});
+
+await check('Codex with only a weekly window says no 5h limit; no Codex data stays no data',()=>{
+  const r=meterRows([{group:'Codex',label:'wk',pct:13,reset:''}],null);
+  assert.equal(r[4].sub,'no 5h limit');
+  assert.equal(r[4].pct,null);
+  assert.equal(r[5].pct,13);
+  assert.equal(meterRows([],null)[4].sub,'');
+  assert.match(meterRows([],null)[4].tip,/no data/);
 });
 
 await check('tone edges follow the 70/90 rule',()=>{
@@ -99,8 +108,56 @@ await check('reset countdown under each gauge',()=>{
   assert.equal(rows[1].sub,'resets in 4h 26m');
   assert.equal(rows[5].sub,'');
   assert.equal(rows[2].sub,'');
-  assert.match(css,/\.gauge \.sub/);
+  assert.match(css,/\.gauge \.row > \.sub/);
 });
+
+function test_forecast_watch_row_amber_runs_out_tip(){
+  const row=meterRows([{group:'Claude',label:'5h',pct:40,reset:'Resets 4pm'}],null,1000,{claude5h:{state:'watch',eta_s:7800}})[1];
+  assert.equal(row.key,'claude5h');
+  assert.equal(row.tone,'amber');
+  assert.equal(row.forecast,'watch');
+  assert.ok(row.tip.includes('runs out 2h10m'),row.tip);
+  assert.equal(row.tip,'Claude 5h: 40% used · Resets 4pm · runs out 2h10m');
+}
+await check('test_forecast_watch_row_amber_runs_out_tip',test_forecast_watch_row_amber_runs_out_tip);
+
+function test_forecast_hard_row_red(){
+  const row=meterRows([{group:'Codex',label:'wk',pct:40,reset:''}],null,1000,{codexwk:{state:'hard',eta_s:1500,rate_per_h:90}})[5];
+  assert.equal(row.key,'codexwk');
+  assert.equal(row.tone,'red');
+  assert.equal(row.forecast,'hard');
+  assert.equal(row.tip,'Codex week: 40% used · runs out 25m');
+}
+await check('test_forecast_hard_row_red',test_forecast_hard_row_red);
+
+function test_no_forecast_arg_rows_unchanged(){
+  const a=[
+    {group:'Claude',label:'5h',pct:40,reset:'Resets 4pm'},
+    {group:'Claude',label:'wk',pct:72,reset:'Resets Mon 9am'},
+    {group:'Codex',label:'wk',pct:95,reset:''},
+  ];
+  const c={pct:30,tokens:45000};
+  const rows=meterRows(a,c,1000);
+  assert.deepEqual(rows.map(r=>r.key),KEYS);
+  assert.deepEqual(rows.map(r=>r.tone),['blue','blue','amber','none','none','red','none','none','none','none']);
+  assert.deepEqual(rows.map(r=>r.tip),[
+    'Context: 30% of ceiling (45k tokens)',
+    'Claude 5h: 40% used · Resets 4pm',
+    'Claude week: 72% used · Resets Mon 9am',
+    'Fable week: no data',
+    'Codex 5h: Codex reports no 5-hour limit now, only its weekly one',
+    'Codex week: 95% used',
+    'Gemini Pro 5h: no data',
+    'Gemini Pro week: no data',
+    'Gemini Lite day: no data',
+    'Gemini Flash day: no data',
+  ]);
+  assert.deepEqual(rows,meterRows(a,c,1000,undefined));
+  for(const r of rows)assert.equal(r.forecast,'',r.key);
+  // A missing entry, or an entry without eta_s, changes nothing either.
+  assert.deepEqual(meterRows(a,c,1000,{claude5h:{state:'hard'}}),rows);
+}
+await check('test_no_forecast_arg_rows_unchanged',test_no_forecast_arg_rows_unchanged);
 
 await check('tickerText on empty input and real shapes',()=>{
   for(const d of [undefined,null,'',0,{},[],{question:null,checkpoint:null},{question:{error:'x'},checkpoint:{error:'y'}}])
@@ -141,6 +198,19 @@ await check('actions: orb, switch, bell and Ctrl K reach HX at click time',()=>{
   assert.deepEqual(shown,['alerts']);
   assert.equal(actions(undefined).bell(),false);
   assert.equal(actions(null).kbtn(),true);
+});
+
+await check('quotaSummary: calm, inline alerts, and the top two with an alert count',()=>{
+  const mk=(o)=>meterRows(Object.entries(o).map(([k,v])=>{const m={claude5h:['Claude','5h'],claudewk:['Claude','wk'],codexwk:['Codex','wk'],geminiprowk:['Gemini Pro','wk']}[k];return {group:m[0],label:m[1],pct:v};}),{pct:99,tokens:1},1000);
+  const calm=quotaSummary(mk({claude5h:10,codexwk:20}));
+  assert.equal(calm.ok,true);assert.deepEqual(calm.chips,[]);
+  const two=quotaSummary(mk({claude5h:10,codexwk:100,geminiprowk:95}));
+  assert.equal(two.ok,false);assert.equal(two.alerts,false);
+  assert.deepEqual(two.chips.map(c=>c.key),['codexwk','geminiprowk'],'context is not a quota, highest first');
+  assert.equal(two.more,7,'the other provider meters');
+  const three=quotaSummary(mk({claude5h:75,codexwk:100,geminiprowk:95}));
+  assert.equal(three.alerts,true);assert.equal(three.more,1);
+  assert.deepEqual(QUOTA_SECTIONS.flatMap(x=>x.keys),meterRows([],null).map(r=>r.key),'popover covers all ten meters');
 });
 
 await check('mount without a DOM returns null and does not throw',()=>{
@@ -405,8 +475,15 @@ await check('mount fills static index.html header markup, creates no mc-* ids, l
     assert.equal(byKey.ctx.querySelector('.row b').textContent,'75%');
     assert.equal(byKey.ctx.classList.contains('tone-amber'),true);
 
-    // #gauges click clicks #menustatus when present.
-    dom.gauges.click();
+    // The trigger opens the quota popover (all ten meters, four sections); Escape closes it; "Usage details" clicks #menustatus.
+    const trig=dom.gauges.querySelector('#quota-trigger'),qpop=dom.gauges.querySelector('#quota-pop');
+    assert.equal(qpop.hidden,true);
+    trig.click();
+    assert.equal(qpop.hidden,false,'trigger opens the popover');
+    assert.equal(qpop.querySelectorAll('.qsec').length,4);
+    dom.win.dispatchEvent({type:'keydown',key:'Escape'});
+    assert.equal(qpop.hidden,true,'Escape closes the quota popover');
+    qpop.querySelector('.qmore').click();
     assert.equal(dom.menustatus.clicks,1);
 
     // (5) #bellN hidden at 0, '3' and visible at 3; #bell gets has-alerts when >0; click -> actions(hx).bell().
@@ -456,9 +533,9 @@ await check('source has no bell emoji, no menubar, no cloneNode, no mc-* ids and
 
 await check('css uses console.css tokens only, no hex colours, no legacy variables or mc-* selectors',()=>{
   assert.doesNotMatch(css,/#[0-9a-fA-F]{3,8}\b/,'no hex colour');
-  assert.doesNotMatch(css,/--(c-[0-9a-f]|bg-|mc-|border-|font-ui|ok\b|warn\b|fg\b)/,'no legacy CSS tokens');
+  assert.doesNotMatch(css,/--(c-[0-9a-f]|mc-|font-ui|fg\b)/,'no legacy CSS tokens');
   assert.doesNotMatch(css,/#mc-|\.mc-/,'no legacy mc-* selectors');
-  assert.doesNotMatch(css,/#layouts|\.layouts|\.pill\b/,'mc_header.css does not touch #layouts or .pill');
+  assert.doesNotMatch(css,/#layouts\b/,'mc_header.css does not select #layouts by id');
   assert.match(css,/\.ld-pop\b/);
   assert.match(css,/\.gauge\.tone-amber\b/);
   assert.match(css,/\.gauge\.tone-red\b/);

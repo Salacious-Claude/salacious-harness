@@ -27,7 +27,7 @@ await check('mc_rail.js imports through a data: URL without a DOM',async()=>{
   assert.doesNotMatch(src,/^\s*import\s/m,'no static import');
 });
 if(!R){console.log('cannot continue without the module');process.exit(1);}
-const {cardModel,sparkPath,pushSample,peekLines,sysModel,gitModel,orderSessions,mount}=R;
+const {cardModel,sparkPath,pushSample,peekLines,sysModel,gitModel,orderSessions,mount,syncArchived}=R;
 const NOW=1_000_000;
 const st=(o={})=>({tokens:30000,zone:'OK',busy:'idle',model:'opus',time:NOW-10,...o});
 
@@ -72,8 +72,8 @@ await check('cardModel: near/over/hard ceiling tones and ring values',()=>{
 
 await check('cardModel: stale from flag or age, attention sets need stateClass',()=>{
   const a=cardModel({session:'$1',name:'a'},st({stale:true}),NOW);
-  assert.equal(a.stale,true);assert.equal(a.dot,'stale');assert.equal(a.stateClass,'idle');assert.equal(a.stateLabel,'stale');
-  const b=cardModel({session:'$1',name:'a'},st({time:NOW-3600}),NOW);
+  assert.equal(a.stale,true);assert.equal(a.dot,'stale');assert.equal(a.stateClass,'stale');assert.equal(a.stateLabel,'stale 10s');
+  const b=cardModel({session:'$1',name:'a'},st({busy:'busy',time:NOW-3600}),NOW);
   assert.equal(b.stale,true);assert.equal(b.age,'1h');
   assert.equal(cardModel({session:'$1',name:'a'},st({time:NOW-60}),NOW).stale,false);
 
@@ -621,6 +621,208 @@ await check('right-click a session card: Rename edits the label inline, Enter sa
     assert.deepEqual(JSON.parse(dom.localStorage.getItem('mc-session-labels')),{demo2:'Viking'});
   }finally{globalThis.document=prevDoc;globalThis.window=prevWin;}
 });
+
+// Parked sessions (row.parked {owner,until}): pure cardModel calls, no DOM.
+const PK_NOW=1700000000;
+const pkStatus={busy:'idle',tokens:1000,time:PK_NOW-10};
+function test_parked_owner_model(){
+  const m=R.cardModel({session:'p1',name:'p1',parked:{owner:true,until:0}},pkStatus,PK_NOW);
+  assert.equal(m.stateClass,'parked');
+  assert.equal(m.dot,'parked');
+  assert.equal(m.stateLabel,'parked (you)');
+  assert.equal(m.needsOwner,false,'not an attention item');
+  assert.equal(m.attention,'','no attention text');
+}
+function test_parked_timed_label(){
+  const until=Math.floor(Date.now()/1000)+3*3600+17*60;
+  const d=new Date(until*1000);
+  const hhmm=String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
+  const m=R.cardModel({session:'p2',name:'p2',parked:{owner:false,until}},pkStatus,PK_NOW);
+  assert.equal(m.stateLabel,'parked until '+hhmm);
+  assert.equal(m.stateClass,'parked');
+  assert.equal(m.needsOwner,false);
+  const z=R.cardModel({session:'p2',name:'p2',parked:{owner:false,until:0}},pkStatus,PK_NOW);
+  assert.equal(z.stateLabel,'parked');
+}
+function test_attention_beats_parked(){
+  const m=R.cardModel({session:'p3',name:'p3',attention:'permission',parked:{owner:true,until:0}},pkStatus,PK_NOW);
+  assert.equal(m.stateClass,'need');
+  assert.equal(m.stateLabel,'needs you');
+  assert.equal(m.dot,'attn');
+  assert.equal(m.needsOwner,true);
+  assert.notEqual(m.stateClass,'parked');
+}
+function test_unparked_restores_previous_classes(){
+  for(const st of [pkStatus,{busy:'busy',tokens:5000,time:PK_NOW-5},{busy:'idle',tokens:1,time:PK_NOW-5000},null]){
+    const base={session:'p4',name:'p4'};
+    const m=R.cardModel(Object.assign({},base,{parked:null}),st,PK_NOW);
+    assert.deepEqual(m,R.cardModel(base,st,PK_NOW));
+    assert.notEqual(m.stateClass,'parked');
+  }
+}
+for(const t of [test_parked_owner_model,test_parked_timed_label,test_attention_beats_parked,test_unparked_restores_previous_classes])
+  await check(t.name,t);
+
+// Archived sessions split (docs/specs/2026-12-16-archived-sessions-split-design.md): pure helpers, no DOM.
+function testSplitSessions(){
+  const rows=[{session:'$1',name:'a'},{session:'$2',name:'b'},{session:'$3',name:'c'},{session:'$4',name:'new'}];
+  const names=['c','gone','a'];
+  const namesCopy=names.slice(),rowsCopy=rows.slice();
+  const {main,archived}=R.splitSessions(rows,names);
+  assert.deepEqual(main.map(s=>s.name),['b','new'],'order kept; unknown and new names go to main');
+  assert.deepEqual(archived.map(s=>s.name),['a','c'],'input order kept in the archived list');
+  assert.equal(archived[0],rows[0],'same row objects');
+  assert.equal(main.concat(archived).some(s=>s.name==='gone'),false,'archived name with no live session left out');
+  assert.equal(main.length+archived.length,rows.length);
+  assert.deepEqual(names,namesCopy,'archivedNames not mutated or pruned');
+  assert.deepEqual(rows,rowsCopy,'input list untouched');
+  const none=R.splitSessions(rows,[]);
+  assert.deepEqual(none.main,rows);
+  assert.deepEqual(none.archived,[]);
+  assert.deepEqual(R.splitSessions(rows,null).main.map(s=>s.name),['a','b','c','new']);
+}
+function testMoveSession(){
+  const base=['a','b'];
+  const added=R.moveSession(base,'c',true);
+  assert.deepEqual(added,['a','b','c'],'add');
+  assert.deepEqual(R.moveSession(added,'c',true),['a','b','c'],'no duplicate');
+  assert.deepEqual(R.moveSession(base,'a',true),['a','b'],'no duplicate');
+  assert.deepEqual(R.moveSession(base,'a',false),['b'],'remove');
+  assert.deepEqual(R.moveSession(base,'zz',false),['a','b']);
+  assert.notEqual(R.moveSession(base,'a',true),base,'new array');
+  assert.deepEqual(base,['a','b'],'input not mutated');
+  assert.deepEqual(added,['a','b','c'],'input not mutated');
+}
+function testCollapsedBadge(){
+  const rows=[{session:'$1',name:'a'},{session:'$2',name:'b',parked:{owner:true,until:0}}];
+  assert.equal(R.collapsedBadge(rows,{$1:{busy:'busy',tokens:1000,time:NOW}}),0,'zero when nothing needs the owner');
+  assert.equal(R.collapsedBadge([],null),0);
+  const need=rows.concat([{session:'$3',name:'c',attention:'permission'},{session:'$4',name:'d',attention:'question',parked:{owner:true,until:0}}]);
+  assert.equal(R.collapsedBadge(need,null),2,'positive count of needs-you tiles');
+  assert.equal(R.collapsedBadge(need,null),need.filter(s=>cardModel(s,null,NOW).needsOwner).length,'same test as the cards');
+}
+function testCollapseTogglePersists(){
+  const kv=new Map();
+  const storage={getItem:k=>kv.has(k)?kv.get(k):null,setItem:(k,v)=>{kv.set(k,String(v));}};
+  assert.equal(R.readArchivedCollapsed(storage),false,'default is expanded');
+  assert.equal(kv.has('sessions-archived-collapsed'),false);
+  assert.equal(R.toggleArchivedCollapsed(storage),true);
+  assert.equal(kv.get('sessions-archived-collapsed'),'true','toggle writes sessions-archived-collapsed');
+  assert.equal(R.readArchivedCollapsed(storage),true,'second read sees the persisted value');
+  assert.equal(R.toggleArchivedCollapsed(storage),false,'second toggle flips the persisted value');
+  assert.equal(kv.get('sessions-archived-collapsed'),'false');
+  assert.equal(R.readArchivedCollapsed(storage),false);
+}
+for(const t of [testSplitSessions,testMoveSession,testCollapsedBadge,testCollapseTogglePersists])
+  await check(t.name,t);
+
+function testSyncArchivedBackendWinsWhenExists(){
+  assert.deepEqual(syncArchived(['a'],{names:['b','c'],exists:true}),{names:['b','c'],push:false});
+}
+function testSyncArchivedMigratesLocalWhenNotExists(){
+  assert.deepEqual(syncArchived(['a','b'],{names:[],exists:false}),{names:['a','b'],push:true});
+}
+function testSyncArchivedEmptyWhenBothEmpty(){
+  assert.deepEqual(syncArchived([],{names:[],exists:false}),{names:[],push:false});
+}
+function testSyncArchivedBadReplyKeepsLocal(){
+  for(const reply of [undefined,null,'x',{exists:true,names:'x'}])
+    assert.deepEqual(syncArchived(['a'],reply),{names:['a'],push:false},String(JSON.stringify(reply)));
+}
+for(const t of [testSyncArchivedBackendWinsWhenExists,testSyncArchivedMigratesLocalWhenNotExists,testSyncArchivedEmptyWhenBothEmpty,testSyncArchivedBadReplyKeepsLocal])
+  await check(t.name,t);
+
+// Session status at a glance (docs/specs/2026-12-22-session-status-design.md): pure cardModel/statusCounts calls.
+const SS_OLD=NOW-R.STALE_SEC-300;
+function testStatePriorityOrder(){
+  const pk={owner:true,until:0};
+  const cls=(s,o)=>cardModel({session:'$1',name:'a',...s},st(o),NOW).stateClass;
+  assert.equal(cls({attention:'permission',parked:pk,route_run:'r1'},{busy:'busy',time:SS_OLD}),'need','need beats all');
+  assert.equal(cls({route_run:'r1'},{busy:'busy',time:SS_OLD}),'route','a live route run is not stale');
+  assert.equal(cls({route_run:'r1'},{busy:'idle',stale:true}),'route','a live route run beats the stale flag');
+  assert.equal(cls({},{busy:'busy',time:SS_OLD}),'stale','stale beats working');
+  assert.equal(cls({},{busy:'idle',time:SS_OLD}),'idle','an old idle record is not stale');
+  assert.equal(cls({parked:pk,route_run:'r1'},{busy:'busy'}),'parked','parked beats route and working');
+  assert.equal(cls({route_run:'r1'},{busy:'busy'}),'route','route beats working');
+  assert.equal(cls({route_run:'r1'},{}),'route','route beats idle');
+  assert.equal(cls({},{busy:'busy'}),'working','working beats idle');
+  assert.equal(cls({},{}),'idle');
+  const m=cardModel({session:'$1',name:'a'},st({busy:'busy',time:SS_OLD}),NOW);
+  assert.equal(m.stateLabel,'stale 20m');assert.equal(m.dot,'stale');assert.equal(m.stale,true);
+}
+function testRouteLabel(){
+  const m=cardModel({session:'$1',name:'a',route_run:'20261222-193108-1425063'},st(),NOW);
+  assert.equal(m.stateClass,'route');
+  assert.equal(m.stateLabel,'route 20261222-193108-1425063');
+  assert.equal(m.dot,'route');
+  assert.equal(m.needsOwner,false);assert.equal(m.stale,false);
+  for(const empty of ['',null,undefined])
+    assert.equal(cardModel({session:'$1',name:'a',route_run:empty},st(),NOW).stateClass,'idle');
+}
+function testParkedNotStale(){
+  const m=cardModel({session:'$1',name:'a',parked:{owner:true,until:0}},st({time:SS_OLD}),NOW);
+  assert.equal(m.stateClass,'parked');
+  assert.notEqual(m.stateClass,'stale');
+  assert.equal(m.dot,'parked');
+  assert.equal(m.stateLabel,'parked (you)');
+  const f=cardModel({session:'$1',name:'a',parked:{owner:false,until:0}},st({stale:true}),NOW);
+  assert.equal(f.stateClass,'parked');
+}
+function testBadgeCounts(){
+  const rows=[
+    {session:'$1',name:'a',attention:'permission'},
+    {session:'$2',name:'b',status:st({busy:'busy',time:SS_OLD})},
+    {session:'$3',name:'c',status:st({stale:true})},
+    {session:'$4',name:'d',status:st({busy:'busy'})},
+    {session:'$5',name:'e',parked:{owner:true,until:0},status:st({busy:'busy',time:SS_OLD})},
+    {session:'$6',name:'f',route_run:'r1',status:st()},
+    {session:'$7',name:'g',attention:'input',status:st({busy:'busy',time:SS_OLD})},
+    {session:'$8',name:'arch1',attention:'permission'},
+    {session:'$9',name:'arch2',status:st({stale:true})},
+  ];
+  const archived=['arch1','arch2'];
+  const before=JSON.stringify(rows),order=rows.slice(),archCopy=archived.slice();
+  assert.deepEqual(R.statusCounts(rows,NOW,null,archived),{waiting:2,stale:2});
+  assert.deepEqual(R.statusCounts(rows,NOW,null,[]),{waiting:3,stale:3},'archived rows count when not archived');
+  assert.deepEqual(R.statusCounts(rows,NOW,{$4:st({busy:'busy',time:SS_OLD})},archived),{waiting:2,stale:3},'statusBy wins over row status');
+  assert.deepEqual(R.statusCounts([],NOW),{waiting:0,stale:0});
+  assert.deepEqual(R.statusCounts(null,NOW),{waiting:0,stale:0});
+  assert.equal(JSON.stringify(rows),before,'rows not mutated');
+  assert.deepEqual(rows,order,'rows not reordered');
+  assert.deepEqual(archived,archCopy);
+}
+for(const t of [testStatePriorityOrder,testRouteLabel,testParkedNotStale,testBadgeCounts])
+  await check(t.name,t);
+
+async function testRailModes(){
+  const css=await readFile(new URL('./mc_rail.css',import.meta.url),'utf8');
+  const pcss=await readFile(new URL('./mc_panes.css',import.meta.url),'utf8');
+  assert(src.includes("'mc-rail-mode'")&&src.includes("['full','mini','hidden']"));
+  assert(src.includes('rail-tab'));
+  assert(/body\.rail-full main\{grid-template-columns:224px/.test(css));
+  assert(/body\.rail-mini main\{grid-template-columns:56px/.test(css));
+  assert(/body\.rail-hidden main\{grid-template-columns:0 /.test(css));
+  assert(/\.sess \.ring,\.sess \.ring svg\{width:28px;height:28px\}/.test(css));
+  assert(/height:48px/.test(css));
+  assert(/\.pane>h3\{height:32px/.test(pcss));
+  assert(/prefers-reduced-motion/.test(pcss));
+}
+await check('rail modes + pane chrome',testRailModes);
+await check('phase 6 css: route pills, colab card, glass overlays',async()=>{
+  const rd=async f=>readFile(new URL('./'+f,import.meta.url),'utf8');
+  assert.match(await rd('mc_route.css'),/Phase 6[\s\S]*\.rt-status\{border-radius:999px/);
+  assert.match(await rd('mc_colab.css'),/\.colabview\{display:flex;flex-direction:column;align-items:center\}/);
+  const pal=await rd('mc_palette.css');assert.match(pal,/#palette \.pal,/);
+  // GPU budget: no background blur anywhere (it re-composites on every repaint under it).
+  for(const f of ['console.css','mc_header.css','mc_palette.css','mc_route.css','mc_fx.css'])assert.doesNotMatch(await rd(f),/backdrop-filter\s*:/,f);
+});
+
+function test_statBadgeText(){
+  assert.equal(R.statBadgeText(2,'waiting'),'2 waiting');
+  assert.equal(R.statBadgeText(1,'stale'),'1 stale');
+  assert.equal(R.statBadgeText(0,'stale'),'');
+}
+await check(test_statBadgeText.name,test_statBadgeText);
 
 if(failed){console.log(failed+' mc_rail test(s) failed');process.exit(1);}
 console.log('all mc_rail tests passed');

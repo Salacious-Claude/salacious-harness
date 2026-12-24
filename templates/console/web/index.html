@@ -7,11 +7,13 @@
 <div id="app">
   <header class="glass">
     <div class="orb" id="orb" title="Jarvis"></div>
-    <div class="brand"><b>Mission Control</b>
+    <div class="brand"><b>MC</b>
       <div class="ticker"><span id="ticker"></span></div></div>
     <div class="layouts" id="layouts"><div class="pill"></div>
       <button data-l="focus">Terminal</button><button data-l="ops">Ops</button><button data-l="voice">Voice</button><button data-l="night">Night watch</button></div>
     <button class="viewbtn" id="routebtn" type="button" aria-pressed="false">Route</button>
+    <span class="stat-badge stat-waiting" id="stat-waiting" hidden></span>
+    <span class="stat-badge stat-stale" id="stat-stale" hidden></span>
     <div class="gauges" id="gauges"></div>
     <span class="kbd bell" id="bell">Alerts<i id="bellN" hidden></i></span>
     <span class="kbd" id="kbtn">Ctrl K</span>
@@ -20,12 +22,11 @@
   <main>
     <aside class="sessions" id="sessions"></aside>
     <section class="ws" id="ws"><div id="terminal"></div></section>
+    <section class="routeview" id="routeview" hidden></section>
   </main>
-  <section class="routeview" id="routeview" hidden></section>
 
   <footer class="glass">
     <div class="dock" id="dock"></div>
-    <div class="keyhints" id="keyhints" aria-hidden="true" title="Press ? outside the terminal for every key"><span><kbd>Alt+1-9</kbd> session</span><span><kbd>Ctrl+Tab</kbd> pane</span><span><kbd>Ctrl+K</kbd> palette</span><span><kbd>Ctrl+Shift+F</kbd> search</span><span><kbd>Ctrl+=/-</kbd> zoom</span><span><kbd>Ctrl+,</kbd> settings</span><span><kbd>?</kbd> all keys</span></div>
     <div class="tray" id="tray"></div>
     <div class="conn" id="conn"></div>
   </footer>

@@ -78,7 +78,7 @@ const KIND_TARGET=Object.freeze({
   scout:'scout',
   run:'runs',runs:'runs',tailrun:'runs',log:'logs',logs:'logs',
   hunyuan:'hunyuan',comfy:'comfy',images:'review',review:'review',llm:'llm',
-  codexdiff:'codexdiff',codexqueue:'codexqueue',agents:'agenttree',agenttree:'agenttree',
+  codexdiff:'codexdiff',codexqueue:'codexqueue',jobqueue:'jobqueue',agents:'agenttree',agenttree:'agenttree',
   checkpoint:'cptimeline',cptimeline:'cptimeline',core:'core',core_activity:'core',
 });
 

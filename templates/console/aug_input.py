@@ -3,7 +3,9 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 import fcntl
+import importlib.util
 import json
+import locale
 import math
 import os
 import re
@@ -13,6 +15,10 @@ import subprocess
 import tempfile
 import threading
 import time
+
+
+HARNESS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SESSION_API = None
 
 
 def list_refs(items, query):
@@ -159,23 +165,48 @@ class TmuxSendError(Exception):
         self.reason = 'permission' if isinstance(cause, PermissionError) else 'tmux'
 
 
-def send_text(pane: str, text: str, run=subprocess.run) -> None:
+def _session_api():
+    global _SESSION_API
+    if _SESSION_API is None:
+        for directory in (os.path.join(HARNESS_DIR, 'harness'), HARNESS_DIR):
+            path = os.path.join(directory, 'session_api.py')
+            if os.path.isfile(path):
+                spec = importlib.util.spec_from_file_location('_aug_input_session_api', path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                _SESSION_API = module
+                break
+        else:
+            raise FileNotFoundError('session_api.py not found')
+    return _SESSION_API
+
+
+def _run_tmux(*args, input=None, run=None):
+    result = _session_api().raw_bytes(*args, input=input, timeout=5, run=run)
+    # Injected runners may signal failure by raising and return no exit status.
+    returncode = getattr(result, 'returncode', None)
+    if isinstance(returncode, int) and returncode:
+        raise subprocess.CalledProcessError(returncode, getattr(result, 'args', args))
+
+
+def send_text(pane: str, text: str, run=None) -> None:
     """Paste one message, then submit it. Caller must hold the writer lock."""
     text = text.replace('\r\n', '\n').replace('\r', '\n')
     text = ''.join(c for c in text if c in '\n\t' or (ord(c) >= 32 and ord(c) != 127))
     pasted = False
     try:
-        run(['tmux', 'load-buffer', '-b', 'hxaug', '-'], input=text, text=True, check=True)
-        run(['tmux', 'paste-buffer', '-p', '-d', '-b', 'hxaug', '-t', pane], check=True)
+        _run_tmux('load-buffer', '-b', 'hxaug', '-',
+                  input=text.encode(locale.getpreferredencoding(False)), run=run)
+        _run_tmux('paste-buffer', '-p', '-d', '-b', 'hxaug', '-t', pane, run=run)
         pasted = True
         time.sleep(0.15)
-        run(['tmux', 'send-keys', '-t', pane, 'Enter'], check=True)
+        _run_tmux('send-keys', '-t', pane, 'Enter', run=run)
     except (subprocess.CalledProcessError, OSError) as exc:
         raise TmuxSendError(exc, pasted) from exc
 
 
-def interrupt(pane: str, run=subprocess.run) -> None:
-    run(['tmux', 'send-keys', '-t', pane, 'Escape'], check=True)
+def interrupt(pane: str, run=None) -> None:
+    _run_tmux('send-keys', '-t', pane, 'Escape', run=run)
 
 
 class Sender:

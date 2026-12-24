@@ -11,7 +11,16 @@ const paneItems=buildItems({panes:Object.keys(mod.TITLES)});
 assert.equal(paneItems.filter(i=>i.label==='Review').length,1);
 assert.ok(!paneItems.some(i=>i.label==='Images'||i.action?.pane==='images'));
 assert.equal(paneItems.find(i=>i.label==='Review').action.pane,'review');
+// The queue is a pane: the palette lists it once, as 'Queue'.
+assert.equal(mod.TITLES.jobqueue,'Queue');
+assert.equal(paneItems.filter(i=>i.action?.pane==='jobqueue').length,1);
 assert(source.includes("doc.dispatchEvent(new CustomEvent('hx:newsession'))"));
+// Import folder as session item has action type newsession and mode import
+const importItem=buildItems({}).find(i=>i.label==='Import folder as session');
+assert.ok(importItem);
+assert.equal(importItem.group,'Console');
+assert.equal(importItem.action.type,'newsession');
+assert.equal(importItem.action.mode,'import');
 
 let failed=0;
 function check(name,fn){
